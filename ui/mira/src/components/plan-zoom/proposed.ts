@@ -19,19 +19,20 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
   for (const p of proposed) if (!latest.get(p.id)?.ticket) latest.set(p.id, p)
   const keys = new Set<string>()
   latest.forEach((p) => {
-    // One box for a filed ticket, however often the host lists it.
+    // One box for a filed ticket, however often the host lists it. Only a drawn one takes the key.
     if (p.ticket && keys.has(p.ticket)) return
-    if (p.ticket) keys.add(p.ticket)
     // Only a place of the given set, or its New Work group, which stands for it.
     const source = graph.nodes.get(p.place) ?? [...graph.nodes.values()].find((n) => newWorkId(n.id) === p.place)
     // Once a read holds the filed ticket, that box carries the chip, wherever it now sits.
     const under = source ? itemsOf(graph, source) : []
     const read = p.ticket ? [...under, ...graph.items.values()].find((t) => t.name === p.ticket) : undefined
     if (read) {
+      keys.add(p.ticket!)
       items.set(read.key, { ...read, proposed: "filed", proposalId: p.id })
       return
     }
     if (!source) return
+    if (p.ticket) keys.add(p.ticket)
     let place = nodes.get(source.id)!
     const key = `new:${p.id}`
     items.set(key, {

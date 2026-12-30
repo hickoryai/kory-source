@@ -1,7 +1,6 @@
 /** Zoom state, motion and input. Holds no React; the component listens for changes. */
 import { Painter, readPalette } from "./draw"
-import { bundles, chipTarget, clamp, holder, makePose, panelTop, stageHeight, related, SLOT_GAP, type Box, type Chip, type Panel, type Point, type Pose, type SlotRoom } from "./layout"
-import { placeTags, type Tag } from "./tags"
+import { bundles, chipTarget, clamp, holder, makePose, panelTop, stageHeight, related, SLOT_GAP, type Box, type Chip, type Panel, type Point, type Pose, type SlotRoom, type Tag } from "./layout"
 import { heldId, itemId, itemKeyOf, itemPath, pathTo } from "./model"
 import type { ZoomGraph } from "./types"
 
@@ -311,7 +310,7 @@ export class ZoomController {
     if (!settled || !this.W || this.atItem) return none
     const P = this.pose(this.level)
     const rect = ({ x, y, w, h }: Rect): Rect => ({ x, y, w, h })
-    const tags = placeTags(P, this.painter.measure)
+    const tags = P.tags
     const whole: Rect = { x: 0, y: 0, w: this.W, h: this.full }
     const panelOf = (place: string) => {
       const id = holder(this.graph, place, (n) => n !== P.focus && P.by.has(n))

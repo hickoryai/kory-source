@@ -290,10 +290,12 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
           <span
             key={t.key}
             data-zoom-tag
-            className="pointer-events-none absolute z-10 truncate rounded-[4px] border bg-popover px-1 text-[10.5px] leading-[14px] font-semibold whitespace-nowrap"
+            className="pointer-events-none absolute z-10 overflow-hidden rounded-[4px] border bg-popover px-1 text-[10.5px] leading-[14px] font-semibold whitespace-nowrap"
             style={{ left: t.x, top: t.y, width: t.w, height: t.h }}
           >
-            {t.text}
+            {t.lines.map((line, i) => (
+              <span key={i} className="block truncate">{line}</span>
+            ))}
           </span>
         ))}
         {slot && slotPlace && (

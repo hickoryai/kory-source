@@ -168,8 +168,8 @@ export class Painter {
     g.setLineDash([])
     if (w < 58 || h < 20) return
     const s = STATE_MARK[b.item.state]
-    // A proposed ticket has no state or key yet: its chip says "New".
-    if (!unfiled) this.text(this.cut(`${s.mark} ${b.item.name}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
+    // A proposed or just filed box has its label on this line.
+    if (!b.item.proposed) this.text(this.cut(`${s.mark} ${b.item.name}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
     const lines = Math.floor((h - 22) / 14)
     if (lines > 0) this.wrap(b.item.title, w - 13, 11.5, Math.min(3, lines)).forEach((line, i) => this.text(line, x + 7, y + 19 + i * 14, 11.5, this.palette.ink))
   }

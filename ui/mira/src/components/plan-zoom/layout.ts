@@ -57,6 +57,15 @@ export interface Link {
   id?: string
   soft?: boolean
 }
+/** What says "New" or "Filed KEY": on a card's own top line, else in room kept under a panel's boxes. */
+export interface Tag {
+  key: string
+  lines: string[]
+  x: number
+  y: number
+  w: number
+  h: number
+}
 export interface Pose {
   focus: string
   width: number
@@ -65,6 +74,7 @@ export interface Pose {
   panels: Panel[]
   boxes: Box[]
   chips: Chip[]
+  tags: Tag[]
   rows: (Bands & { y: number })[]
   anchors: Map<string, Point[]>
   by: Map<string, Panel>
@@ -162,10 +172,10 @@ function cells(P: Pose, p: Panel, band: "why" | "where" | "how", y: number, h: n
   }
 }
 
-function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, leaf: boolean, phone: boolean) {
+function arrange(p: Panel, x: number, y: number, w: number, h: number, leaf: boolean, phone: boolean): Box[] {
   const list = orderItems(p.items, Boolean(p.node.loose))
   const n = list.length
-  if (!n) return
+  if (!n) return []
   const cardCols = Math.max(1, Math.min(Math.floor(w / (phone ? 150 : 190)), Math.ceil(Math.sqrt((n * w) / h / 2.2))))
   let cc = cardCols
   while (leaf && Math.ceil(n / cc) * 46 > h && w / (cc + 1) >= 110) cc++
@@ -181,11 +191,54 @@ function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, le
     cols = f.cols
     bw = bh = f.s
   }
-  list.forEach((item, i) => {
-    const b: Box = { item, x: x + (i % cols) * bw, y: y + Math.floor(i / cols) * bh, w: bw, h: bh, age: p.node.loose && item.age !== null ? ageBand(Math.max(0, item.age)) : -1, panel: p.id }
+  return list.map((item, i) => ({ item, x: x + (i % cols) * bw, y: y + Math.floor(i / cols) * bh, w: bw, h: bh, age: p.node.loose && item.age !== null ? ageBand(Math.max(0, item.age)) : -1, panel: p.id }))
+}
+
+/** A card this large writes its own words, and its top line is free for the label of a proposed box. */
+export const written = (b: Box) => b.w - 6 >= 58 && b.h - 6 >= 20
+
+const TAG_LINE = 14
+/** Extra height a panel needs before it can keep room for labels. */
+const TAG_ROOM = 2 * TAG_LINE + 4
+const tagText = (items: ZoomItem[]) => {
+  const news = items.filter((t) => t.proposed === "new").length
+  const keys = items.filter((t) => t.proposed === "filed").map((t) => t.name)
+  return [news ? (news > 1 ? `${news} New` : "New") : "", keys.length ? `Filed ${keys.join(", ")}` : ""].filter(Boolean).join(" · ")
+}
+
+/** `text` on lines of `w`, no more than `most`; the last says how many words did not fit. */
+function lines(text: string, w: number, most: number, measure: Measure): string[] {
+  const out: string[] = []
+  const words = text.split(" ")
+  let line = ""
+  for (let i = 0; i < words.length; i++) {
+    const next = line ? `${line} ${words[i]}` : words[i]!
+    if (!line || measure(next, 10.5, 600) <= w) line = next
+    else if (out.length < most - 1) {
+      out.push(line)
+      line = words[i]!
+    } else return [...out, `${line} +${words.length - i}`]
+  }
+  return [...out, line]
+}
+
+function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, leaf: boolean, phone: boolean, measure: Measure) {
+  let list = arrange(p, x, y, w, h, leaf, phone)
+  const unread = p.items.filter((t) => t.proposed && !list.some((b) => b.item === t && written(b)))
+  if (unread.length) {
+    // The labels get room of their own under the boxes, so they cover nothing.
+    const said = lines(tagText(unread), w - 10, Math.max(1, Math.floor((h - 12) / TAG_LINE)), measure)
+    const tall = said.length * TAG_LINE + 2
+    list = arrange(p, x, y, w, Math.max(1, h - tall - 2), leaf, phone)
+    const wide = Math.min(w, Math.ceil(Math.max(...said.map((s) => measure(s, 10.5, 600)))) + 10)
+    P.tags.push({ key: p.id, lines: said, x, y: y + h - tall, w: wide, h: tall })
+  }
+  for (const b of list) {
+    if (b.item.proposed && written(b) && !unread.includes(b.item))
+      P.tags.push({ key: `${p.id}|${b.item.key}`, lines: [tagText([b.item])], x: b.x + 7, y: b.y + 5, w: Math.min(b.w - 14, Math.ceil(measure(tagText([b.item]), 10.5, 600)) + 10), h: TAG_LINE + 2 })
     P.boxes.push(b)
-    anchor(P, itemId(item.key), b.x + bw / 2, b.y + bh / 2)
-  })
+    anchor(P, itemId(b.item.key), b.x + b.w / 2, b.y + b.h / 2)
+  }
 }
 
 const TALLEST_LOOSE = 380
@@ -220,7 +273,8 @@ const TALLEST_STAGE = 6000
 /** `base`, or taller when a level has so many groups that their panels would be crushed. */
 export function stageHeight(graph: ZoomGraph, focus: string, W: number, base: number, phone: boolean): number {
   let H = base
-  while (H < TALLEST_STAGE && grid(graph, focus, W, H, phone).rh < SHORTEST_PANEL) H += 40
+  const least = SHORTEST_PANEL + ([...graph.items.values()].some((t) => t.proposed) ? TAG_ROOM : 0)
+  while (H < TALLEST_STAGE && grid(graph, focus, W, H, phone).rh < least) H += 40
   return H
 }
 
@@ -241,7 +295,7 @@ export const SLOT_GAP = 6
 
 export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure, slot?: SlotRoom): Pose {
   const { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh } = grid(graph, focus, W, H, phone)
-  const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], rows: [], anchors: new Map(), by: new Map() }
+  const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], tags: [], rows: [], anchors: new Map(), by: new Map() }
   const leaf = !node.children.length
 
   const panel = (id: string, x: number, y: number, w: number, h: number) => {
@@ -260,7 +314,7 @@ export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, 
     let cy = y + B.hd
     cells(P, p, "why", cy, B.why, measure)
     cy += B.why
-    boxes(P, p, x + 3, cy + 2, w - 6, B.what - 4, leaf, phone)
+    boxes(P, p, x + 3, cy + 2, w - 6, B.what - 4, leaf, phone, measure)
     cy += B.what
     cells(P, p, "where", cy, B.where, measure)
     cy += B.where

@@ -4,11 +4,10 @@ import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { ZoomController } from "@/components/plan-zoom/controller"
-import { makePose, SLOT_GAP } from "@/components/plan-zoom/layout"
-import { countStates, itemsOf } from "@/components/plan-zoom/model"
+import { makePose, SLOT_GAP, stageHeight } from "@/components/plan-zoom/layout"
+import { countStates, heldId, itemsOf } from "@/components/plan-zoom/model"
 import { PlanZoom, type PlanZoomProps } from "@/components/plan-zoom/plan-zoom"
 import { newWorkId, withProposed } from "@/components/plan-zoom/proposed"
-import { placeTags, written, type Area } from "@/components/plan-zoom/tags"
 import type { ZoomGraph, ZoomItem, ZoomNode } from "@/components/plan-zoom/types"
 
 // A made-up library.
@@ -233,15 +232,10 @@ describe("a proposed ticket", () => {
     expect(marks(container)[0]!.textContent).toBe(`Pointed out: LB-3 · ${ask.title}`)
   })
 
-  it("keeps the chips of neighbouring boxes apart", () => {
-    const many = [3, 4, 5, 6].map((n) => ({ id: `p${n}`, place: "shelve", title: `Shelf ${n}`, ticket: `LB-${n}` }))
-    const { container } = mount({ proposed: many })
-    const rects = [...container.querySelectorAll<HTMLElement>("[data-zoom-tag]")].map((e) => {
-      const [x, y, w, h] = [e.style.left, e.style.top, e.style.width, e.style.height].map(parseFloat) as [number, number, number, number]
-      return { x, y, w, h }
-    })
-    expect(chips(container).sort()).toEqual(["Filed LB-3", "Filed LB-4", "Filed LB-5", "Filed LB-6"])
-    for (const a of rects) for (const b of rects) if (a !== b) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y).toBe(true)
+  it("names several unwritten boxes of a panel in one label", () => {
+    const many = [3, 4, 5].map((n) => ({ id: `p${n}`, place: "lend", title: `Shelf ${n}`, ticket: `LB-${n}` }))
+    const { container } = mount({ proposed: [...many, { id: "n", place: "lend", title: "Later" }] })
+    expect(chips(container)).toEqual(["New · Filed LB-3, LB-4, LB-5"])
   })
 
   it("keeps its chip on the filed ticket when its place is gone from a new read", () => {
@@ -283,19 +277,35 @@ describe("a proposed ticket", () => {
   it.each([
     [390, 600],
     [960, 600],
-    [960, 180],
-  ])("writes chips that cover no title, band or each other, on a %d by %d stage", (width, height) => {
-    const many = [3, 4, 5, 6, 7, 8].map((n) => ({ id: `p${n}`, place: "shelve", title: `Shelf ${n}`, ticket: `LB-${n}` }))
+    [960, 100],
+  ])("keeps every label clear of titles, bands and other boxes, on a %d by %d stage", (width, height) => {
+    const many = [3, 4, 5].map((n) => ({ id: `p${n}`, place: "shelve", title: `Shelf ${n}`, ticket: `LB-${n}` }))
+    const graph = withProposed(library(), [...many, { id: "l", place: "lend", title: "Later" }])
     const measure = (s: string, size: number) => s.length * size * 0.55
-    const pose = makePose(withProposed(library(), many), "r", width, height, width < 660, measure)
-    const tags = placeTags(pose, measure)
-    const meets = (a: Area, b: Area) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-    for (const t of tags) {
-      expect(t.y >= 0 && t.y + t.h <= height && t.x >= 0 && t.x + t.w <= width).toBe(true)
-      expect(written(pose).filter((r) => meets(t, r))).toEqual([])
-      expect(tags.filter((o) => o !== t && meets(t, o))).toEqual([])
+    const pose = makePose(graph, "r", width, Math.max(height, stageHeight(graph, "r", width, height, width < 660)), width < 660, measure)
+    expect(pose.tags.length).toBeGreaterThan(0)
+    const meets = (a: { x: number; y: number; w: number; h: number }, b: typeof a) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    for (const t of pose.tags) {
+      const own = t.key.split("|")[1]
+      const panel = pose.by.get(t.key.split("|")[0]!)!
+      // Inside its panel's What band, so under no title and over no Why, Where or How.
+      expect(t.y).toBeGreaterThanOrEqual(panel.bands.why.y + panel.B.why)
+      expect(t.y + t.h).toBeLessThanOrEqual(panel.bands.where.y)
+      expect(t.x >= panel.x && t.x + t.w <= panel.x + panel.w).toBe(true)
+      expect(pose.boxes.filter((b) => b.item.key !== own && meets(t, b))).toEqual([])
+      expect(pose.tags.filter((o) => o !== t && meets(t, o))).toEqual([])
     }
-    for (const n of [3, 4, 5, 6, 7, 8]) expect(tags.some((t) => new RegExp(`LB-${n}\\b`).test(t.text))).toBe(true)
+    const said = pose.tags.flatMap((t) => t.lines).join(" ")
+    for (const word of ["New", "LB-3", "LB-4", "LB-5"]) expect(said).toContain(word)
+  })
+
+  it("lets a later entry take a filed key that an entry with no place could not", () => {
+    const graph = withProposed(library(), [{ ...ask, id: "a", place: "gone", ticket: "LB-3" }, { ...ask, id: "b", ticket: "LB-3" }])
+    expect(graph.items.get("new:b")!.proposed).toBe("filed")
+  })
+
+  it("takes no ticket for a proposal that has no id to match", () => {
+    expect(heldId(library(), "t:new:undefined")).toBe("t:new:undefined")
   })
 
   it("has no page to open", () => {
