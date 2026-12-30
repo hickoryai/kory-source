@@ -509,8 +509,9 @@ def test_the_note_is_about_the_request_that_was_sent(reader, later, clean):
         assert "Other" not in told and "cannot be read" not in told
 
 
-def test_a_fault_before_the_call_is_told_after_it(agent):
-    call = agent.post({"title": TITLE, "body": BODY})
+@pytest.mark.parametrize("route", ["single", "script"])
+def test_a_fault_before_the_call_is_told_after_it(agent, route):
+    call = filing_calls(agent)[route]
     checks = (agent.root / HOOK).with_name("text_checks.py")
     good = checks.read_text()
     checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('sentinel')\n")
@@ -520,6 +521,24 @@ def test_a_fault_before_the_call_is_told_after_it(agent):
     assert "check of plans and tickets broke" in told and "sentinel" not in told
     assert "Went on without a finished" in told  # The usual note comes too.
     assert "broke" not in agent.flagged(call)
+
+
+@pytest.mark.parametrize("age", [0, 20 * 60])
+def test_a_fallback_fault_expires_before_matching(claude, age):
+    call = claude.post({"title": TITLE, "body": BODY})
+    checks = (claude.root / HOOK).with_name("text_checks.py")
+    good = checks.read_text()
+    checks.write_text(good + "\n\ndef refuse(*_):\n    raise RuntimeError('boom')\n")
+    assert claude.denied(call) is None
+    state = claude.home / ".local/state/kory-source-hooks"
+    [mark] = state.glob("*.fallback.broken")
+    earlier = time.time() - age
+    os.utime(mark, (earlier, earlier))
+    checks.write_text(good)
+    told = note(claude.fire("PostToolUse", **call))
+    assert ("check of plans and tickets broke" in told) == (age == 0)
+    assert not mark.exists()
+    assert "broke" not in note(claude.fire("PostToolUse", **call))
 
 
 def test_an_identified_failure_survives_the_overlap_window(claude):

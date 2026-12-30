@@ -39,6 +39,7 @@ _FILES = re.compile(
     r"|file as shown|\blinear\b.*\b(?:create|api)\b",
     re.I | re.S,
 )
+_WORK_TICKET = re.compile(r"\bfile_ticket\.py\b")
 _SAVES = re.compile(r"put_decision|complete_text_decision_check|resolve_conflict", re.I)
 # A command that may send a message to a worker. No note follows one, so its gap goes in the log.
 _MESSAGE = re.compile(r"[^\s/]/message(?![\w.-])")
@@ -119,7 +120,7 @@ def _start_report(root: Path, client: str) -> str:
 def _asks_or_files(payload) -> bool:  # noqa: ANN001 - payload loads later
     """Whether this call looks like one that offers or files a plan or ticket."""
     if payload.command is not None:
-        return bool(_FILES.search(payload.command))
+        return bool(_FILES.search(payload.command) or _WORK_TICKET.search(payload.command))
     asked = json.dumps(payload.input)
     return bool(_ASKS.search(asked) and _FILES.search(asked))
 
@@ -185,11 +186,11 @@ def _remember_fault(payload) -> None:  # noqa: ANN001 - payload loads later
 
 def _consume_fault(payload) -> bool:  # noqa: ANN001 - payload loads later
     folder, prefix = _fault_prefix(payload)
+    _reap_fallback_faults(folder)
     for mark in folder.glob(f"{prefix}*.broken"):
         with contextlib.suppress(FileNotFoundError):
             mark.unlink()
             return True
-    _reap_fallback_faults(folder)
     return False
 
 

@@ -70,8 +70,8 @@ export function formatDecisions(input) {
   ];
   const lines = ["## Decisions", ""];
   if (notes.length > 0) lines.push(notes.join("\n\n"));
-  else if (hidden) lines.push(waiting ? SOME_SMALL : ONLY_SMALL);
-  else if (!waiting) lines.push("No decision changes.");
+  if (hidden) lines.push(notes.length > 0 ? "\n" + SOME_SMALL : waiting ? SOME_SMALL : ONLY_SMALL);
+  if (!notes.length && !hidden && !waiting) lines.push("No decision changes.");
   if (waiting) lines.push(lines[lines.length - 1] === "" ? NOT_SCREENED : "\n" + NOT_SCREENED);
   return { section: lines.join("\n"), findings: findings.join("\n\n") };
 }
@@ -103,11 +103,17 @@ function additionStops() {
 function stops(row) {
   const steps = field(row.screening);
   if (!validSteps(steps) && (CHECKS_ON || !knownStop(steps))) return CHECKS_ON;
-  const real = steps.same_subject === true && steps.both_hold === false;
-  if (!real || !(steps.standing_rule || steps.prohibits_exact_action)) return false;
+  if (!realConflict(steps)) return false;
   if (PROTECTED.has(steps.protected)) return true;
   if (row.passed === true) return false;
   return steps.prohibits_exact_action === true || (CHECKS_ON && steps.stakes.length > 0);
+}
+
+function realConflict(steps) {
+  return (
+    steps.same_subject === true && steps.both_hold === false &&
+    (steps.standing_rule === true || steps.prohibits_exact_action === true)
+  );
 }
 
 // Whether steps that are not complete still show a protected rule or a prohibition. Such a
@@ -139,8 +145,7 @@ function screenedOut(row) {
   const steps = field(row.screening);
   if (CHECKS_ON || !validSteps(steps)) return false;
   return (
-    !steps.same_subject || steps.both_hold ||
-    !(steps.standing_rule || steps.prohibits_exact_action) ||
+    !realConflict(steps) ||
     (steps.protected === "none" && !steps.prohibits_exact_action && steps.stakes.length === 0)
   );
 }
@@ -199,7 +204,8 @@ function mergeAddition(notes, row) {
 
 function conflictNote(note) {
   const title = `ℹ️ Decision note (${note.stops ? BLOCKS : NO_EFFECT})`;
-  return [title, ...conflictFacts(note)].join(HARD_BREAK);
+  const next = note.stops ? [] : ["Next: go on with the work."];
+  return [title, ...conflictFacts(note), ...next].join(HARD_BREAK);
 }
 
 function conflictFacts(note) {

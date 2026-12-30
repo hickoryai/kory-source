@@ -265,10 +265,12 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
         options, rest = _options(args[2:], _LETTERS.get(action, _OTHER_LETTERS))
         # The last one counts.
         named = [value for name, value in options if name in ("F", "body-file")][-1:]
-        texts = {"b", "body", "subject"}
+        texts = {"b": "body", "body": "body", "subject": "subject"}
         if action == "merge":
-            texts.add("t")
-        inline = [value for name, value in options if name in texts]
+            texts["t"] = "subject"
+        elif action in ("create", "new", "edit"):
+            texts.update({"t": "title", "title": "title"})
+        inline = list({texts[name]: value for name, value in options if name in texts}.values())
     elif group == "api":
         options, rest = _options(args[1:], _LETTERS["api"])
         named = [value for name, value in options if name == "input"][-1:]

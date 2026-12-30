@@ -413,12 +413,16 @@ def log(payload: Payload, about: str, note: str) -> None:
     folder = _state_folder()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     file = folder / NOTES
-    with contextlib.suppress(OSError):
-        if file.stat().st_size > _LARGEST_LOG:
-            os.replace(file, file.with_suffix(".old"))
     line = {"at": int(time.time()), "session": payload.session, "about": about, "note": note}
-    with file.open("a", encoding="utf-8") as out:
-        out.write(json.dumps(line) + "\n")
+    # The lock stays in place through rotation and is outside the pruner's *.* glob.
+    with (folder / "notes-lock").open("a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        with contextlib.suppress(OSError):
+            if file.stat().st_size > _LARGEST_LOG:
+                os.replace(file, file.with_suffix(".old"))
+        with file.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(line) + "\n")
 
 
 def start_turn(payload: Payload) -> str | None:

@@ -63,6 +63,21 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
     assert fire(f"gh pr create --draft --body-file {OWN}/body.md", client) is None
 
 
+@pytest.mark.parametrize("action", ["pr create", "pr edit 7", "issue create", "issue edit 7"])
+@pytest.mark.parametrize("flag", ["--title", "-t"])
+def test_inline_title_uses_the_same_file_provenance_as_the_body(fire, action, flag):
+    other = "/tmp/kory-session-other/title.md"
+    assert other in fire(f'gh {action} {flag} "$(cat {other})"')
+    assert fire(f'gh {action} {flag} "$(cat {OWN}/title.md)"') is None
+
+
+@pytest.mark.parametrize("last", ["--body", "-b"])
+def test_only_the_last_inline_body_value_is_checked(fire, last):
+    other = "/tmp/kory-session-other/body.md"
+    assert fire(f'gh pr edit 7 --body "$(cat {other})" {last} example') is None
+    assert other in fire(f'gh pr edit 7 --body example {last} "$(cat {other})"')
+
+
 @pytest.mark.parametrize(
     "command",
     [

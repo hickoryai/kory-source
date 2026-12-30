@@ -218,7 +218,7 @@ Fields:
 - `requested` — `true` when a ticket, a session, a pull request, or a question pick shows that a person asked for this behavior. Otherwise `false`.
 - `major_change` — required on an `extrapolates` row: its kind, such as `service`. `none` prints nothing.
 - `earlier` — the earlier decision on a `contradicted-without-approval` row: `person` (a name, or `the coding agent, not a person` for an agent record), `date` (`YYYY-MM-DD`), `source` (`Kory Code`, `Linear`, or `GitHub`), `quote` (a short verbatim quote), and `url` (a link to that source, not to a registry object).
-- `screening` — on a `contradicted-without-approval` row, the answers to the [screening steps](references/review-verdicts.md#screening-steps). Without them the row blocks only while the decision checks are on, which is the default.
+- `screening` — on a `contradicted-without-approval` row, supply every answer to the [screening steps](references/review-verdicts.md#screening-steps). With checks on, absent or incomplete screening blocks. With checks off, absent screening never blocks. Partial screening can still block when the answers establish a conflict on the same subject with a protected standing rule or an explicit prohibition of the exact action.
 - `chosen_by` — who chose this pull request's version: `kind` (`person` or `agent`), `person` and `date` and `url` for a person, `model` for the coding agent.
 - `closest_request` — on an extrapolation row, the closest thing a person asked for, with the same fields as `earlier`. Omit it when there is none.
 
