@@ -6,6 +6,7 @@ import { TimeWindow, usePlanWindow } from "@/components/plan-zoom/time-window"
 import { Skeleton } from "@/components/ui/skeleton"
 import { usePlanGraph } from "@/lib/api/plan-graph"
 import { roadmapApi } from "@/lib/api/roadmap"
+import { localDay } from "@/lib/date-window"
 import { useAsync } from "@/lib/hooks"
 
 import { TicketPage } from "./processes-zoom"
@@ -38,7 +39,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
     )
   }
   const { graph, folded } = built
-  const asOf = new Date(data.as_of * 1000).toISOString().slice(0, 10)
+  const asOf = localDay(new Date(data.as_of * 1000))
   return (
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />

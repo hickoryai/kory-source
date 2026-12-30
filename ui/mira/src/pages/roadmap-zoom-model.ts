@@ -1,6 +1,7 @@
 /** The planning graph as the Roadmap zooms it: company initiative, initiative, item, epic, ticket. */
 import type { ZoomGraph, ZoomStatus } from "@/components/plan-zoom/types"
 import { rowId, type PlanGraph, type PlanRoadmap } from "@/lib/api/plan-graph"
+import { localDay } from "@/lib/date-window"
 
 import { fmt } from "./roadmap-model"
 import { jobNodeId, planParts } from "./processes-model"
@@ -72,7 +73,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const oldEpics = data.epics.filter((e) => !sentRows.has(rowId(e)))
   const chosen = data.roadmaps.find((r) => r.key === roadmap)
   const initiatives = new Map((chosen?.initiatives ?? []).map((i) => [i.key, i]))
-  const asOf = new Date(data.as_of * 1000).toISOString().slice(0, 10)
+  const asOf = localDay(new Date(data.as_of * 1000))
   const milestoneOf = new Map((milestones ?? []).map((m) => [m.key, m]))
 
   const childrenOf = new Map<string, Initiative[]>()
@@ -108,17 +109,20 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
       else inItem.set(ref, [key])
     }
   }
-  const earlier = olderIndex(data, older)
   const openBoxes = (ids: string[], rows: PlanGraph["tickets"] | undefined) =>
     openedIn(older, ids, rows).map((t) => addTicket(t, older!.full!.decisions))
+  const oldKeys = new Set(oldEpics.map(rowId))
+  const earlier = olderIndex(data, older)
+  // Where each old epic is, and whether it is still finished: the later read once there is one.
+  const heldEpics = older?.full ? earlier.rows.filter((t) => oldKeys.has(rowId(t))) : oldEpics
   const windowed = (held: Item[]) => new Set(held.flatMap((i) => inItem.get(i.key) ?? []))
   const epicsIn = (held: Item[]) => {
     const refs = new Set(held.map((i) => i.key))
-    return oldEpics.filter((e) => e.items?.some((r) => refs.has(r))).map(rowId)
+    return heldEpics.filter((e) => e.items?.some((r) => refs.has(r))).map(rowId)
   }
 
   const days = Number(data.window)
-  const cutoff = days ? new Date((data.as_of - days * 86_400) * 1000).toISOString().slice(0, 10) : ""
+  const cutoff = days ? localDay(new Date((data.as_of - days * 86_400) * 1000)) : ""
   const waitsForMilestone = (item: Item) => {
     if (!item.milestone) return false
     const held = milestoneOf.get(item.milestone)
@@ -139,7 +143,6 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const hidden = new Set(unfolded ? [] : folded.map((i) => i.key))
 
   // An old finished epic that the view shows, as a box or as a named group, is not hidden.
-  const oldKeys = new Set(oldEpics.map(rowId))
   const namedEpics = (ids: string[], out = new Set<string>()) => {
     for (const id of ids) {
       const node = nodes.get(id)!
@@ -241,7 +244,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
   const noPlace = { empty: "Serves no roadmap item" }
   const offBoxes = openBoxes([OFF_ROADMAP], earlier.rows.filter((t) => !t.items?.length))
   const offKeys = [...offRoadmap, ...offBoxes]
-  const offEpics = oldEpics.filter((e) => !e.items?.length).map(rowId)
+  const offEpics = heldEpics.filter((e) => !e.items?.length).map(rowId)
   add({
     id: OFF_ROADMAP,
     level: "group",
@@ -276,7 +279,7 @@ export function roadmapGraph(data: PlanGraph, { roadmap, milestones, older, unfo
           return atTop(i.left_out ?? 0, rowsOf(held), epicsIn(held))
         }),
       )
-    : atTop(data.left_out.total, () => earlier.rows.map(rowId), oldEpics.map(rowId))
+    : atTop(data.left_out.total, () => earlier.rows.map(rowId), heldEpics.map(rowId))
   add({
     id: ROOT,
     level: "view",

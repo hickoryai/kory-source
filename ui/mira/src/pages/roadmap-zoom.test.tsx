@@ -229,6 +229,41 @@ describe("older work in the zoom graphs", () => {
     expect(counts("m:lib/two")).toEqual([0, 0, 0, 0])
   })
 
+  it("places an old epic by the full read once it is there", () => {
+    const [chosen] = DATA.roadmaps
+    const data: PlanGraph = {
+      ...DATA,
+      tickets: [],
+      epics: [{ ...done("LB-30", { items: ["lib/one"] }), left_out: 0 }],
+      roadmaps: [{ ...chosen!, initiatives: [{ key: "a", name: "Lending", left_out: 0 }], items: [item("one", "a"), item("two", "a")] }],
+      left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+    }
+    const full = { ...FULL, tickets: [done("LB-30", { items: ["lib/two"] })] }
+    const counts = (opened: string) => {
+      const { graph } = build({ older: { full, opened: new Set([opened]) } }, data)
+      return ["m:lib/one", "m:lib/two", "i:a", "r"].map((id) => graph.nodes.get(id)!.leftOut)
+    }
+    expect(counts("m:lib/one")).toEqual([0, 1, 1, 1])
+    expect(counts("m:lib/two")).toEqual([0, 0, 0, 0])
+    const reopened = { ...full, tickets: [ticket("LB-30", { items: ["lib/two"] })] }
+    expect(build({ older: { full: reopened, opened: new Set(["m:lib/one"]) } }, data).graph.nodes.get("r")!.leftOut).toBe(0)
+  })
+
+  it("takes today and the window start from the viewer's calendar near midnight", () => {
+    vi.stubEnv("TZ", "America/Denver")
+    // 03:00 UTC on April 20 is still April 19 in Denver, and the window starts on January 19, not the UTC 20th.
+    const [chosen] = DATA.roadmaps
+    const data: PlanGraph = {
+      ...DATA,
+      as_of: Date.parse("2031-04-20T03:00:00Z") / 1000,
+      roadmaps: [{ ...chosen!, initiatives: [{ key: "signs", name: "New signs", left_out: 0 }], items: [item("paint", "signs", { ...shipped, date: "2031-01-19" })] }],
+    }
+    expect(build({}, data).folded).toEqual([])
+    const onMilestone = { ...data, roadmaps: [{ ...data.roadmaps[0]!, items: [item("paint", "signs", { ...shipped, milestone: "m1" })] }] }
+    expect(build({ milestones: [{ key: "m1", name: "Opening", date: "2031-04-19" }] }, onMilestone).folded).toEqual([])
+    vi.unstubAllEnvs()
+  })
+
   it("counts a folded company in the total of several roadmaps", () => {
     const roadmaps = [...DATA.roadmaps, { ...DATA.roadmaps[0]!, key: "other", initiatives: [], items: [] }]
     const data = { ...DATA, roadmaps: [{ ...roadmaps[0]!, initiatives: [{ key: "signs", name: "New signs", left_out: 1 }], items: [item("paint", "signs", { ...shipped, left_out: 1 })] }, roadmaps[1]!] }
