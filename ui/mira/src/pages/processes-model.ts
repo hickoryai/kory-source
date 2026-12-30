@@ -2,6 +2,8 @@
 import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
 import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "@/lib/api/plan-graph"
 
+import { openedIn, type Older } from "./zoom-older-rows"
+
 export const ROOT = "r"
 export const UNPLACED = "u"
 /** Past this many epics in one job, the small ones share a group. */
@@ -51,9 +53,7 @@ export function planParts(data: PlanGraph) {
   const jobNames = new Map<string, string>()
   for (const m of data.maps) for (const j of m.jobs) jobNames.set(j.id, j.title)
 
-  const unplaced: string[] = []
-  for (const t of data.tickets) {
-    const jobs = (t.jobs ?? []).filter((j) => jobNames.has(j))
+  const addTicket = (t: PlanTicket, decisions = data.decisions) => {
     const key = rowId(t)
     items.set(key, {
       key,
@@ -64,10 +64,15 @@ export function planParts(data: PlanGraph) {
       moved: t.moved ?? null,
       parent: t.parent,
       prUrl: webUrl(t.pr?.url),
-      decisionIds: data.decisions[key] ?? [],
-      links: [...jobs.map(jobNodeId), ...(t.items ?? []).map(itemChip)],
+      decisionIds: decisions[key] ?? [],
+      links: [...(t.jobs ?? []).filter((j) => jobNames.has(j)).map(jobNodeId), ...(t.items ?? []).map(itemChip)],
     })
-    if (!jobs.length) unplaced.push(key)
+    return key
+  }
+  const unplaced: string[] = []
+  for (const t of data.tickets) {
+    const key = addTicket(t)
+    if (!t.jobs?.some((j) => jobNames.has(j))) unplaced.push(key)
   }
 
   // An old finished ticket with children is sent only as an epic. It has no box,
@@ -130,11 +135,11 @@ export function planParts(data: PlanGraph) {
     )
   }
 
-  return { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups }
+  return { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket }
 }
 
-export function processesGraph(data: PlanGraph): ZoomGraph {
-  const { items, nodes, unplaced, old, oldIn, oldUnplaced, add, epicGroups } = planParts(data)
+export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
+  const { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket } = planParts(data)
   const inJob = new Map<string, string[]>()
   for (const t of data.tickets)
     for (const j of t.jobs ?? []) {
@@ -142,6 +147,12 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
       if (held) held.push(rowId(t))
       else inJob.set(j, [rowId(t)])
     }
+
+  // Each job's older boxes, where the reader opened it.
+  const openedOf = new Map(
+    [...jobNames.keys()].map((j) => [j, openedIn(data, older, [jobNodeId(j)], (t) => Boolean(t.jobs?.includes(j))).map((t) => addTicket(t, older!.full!.decisions))]),
+  )
+  const opened = (jobs: string[]) => new Set(jobs.flatMap((j) => openedOf.get(j) ?? []))
 
   const processes: string[] = []
   for (const map of data.maps) {
@@ -158,27 +169,30 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     }
     const ids = list.map((p) => {
       const id = `p:${map.key}/${p.id}`
-      const keys = [...new Set(p.jobs.flatMap((j) => inJob.get(j.id) ?? []))]
+      const shown = opened(p.jobs.map((j) => j.id))
+      const keys = [...new Set([...p.jobs.flatMap((j) => inJob.get(j.id) ?? []), ...shown])]
       const jobs = p.jobs.map((j) => {
         const jobId = jobNodeId(j.id)
         const held = inJob.get(j.id) ?? []
         const where = { text: [map.name, j.activity].filter(Boolean).join(" · ") }
-        const older = j.left_out + oldIn([j.id])
+        const boxes = openedOf.get(j.id) ?? []
+        const older = Math.max(0, j.left_out + oldIn([j.id]) - boxes.length)
         add({
           id: jobId,
           level: "job",
           title: j.title,
           parent: id,
-          items: held,
+          items: [...held, ...boxes],
           where,
           leftOut: older,
+          quiet: !held.length,
           emptyNote: emptyNote(older),
         })
-        nodes.get(jobId)!.children = epicGroups(jobId, held, () => where, false)
+        nodes.get(jobId)!.children = epicGroups(jobId, [...held, ...boxes], () => where, false)
         return jobId
       })
       jobs.sort((a, b) => nodes.get(b)!.items.length - nodes.get(a)!.items.length)
-      const older = p.left_out + oldIn(p.jobs.map((j) => j.id))
+      const older = Math.max(0, p.left_out + oldIn(p.jobs.map((j) => j.id)) - shown.size)
       add({
         id,
         level: "process",
@@ -221,7 +235,7 @@ export function processesGraph(data: PlanGraph): ZoomGraph {
     children: [...processes, UNPLACED],
     items: [...items.keys()],
     where: {},
-    leftOut: data.left_out.total + old.length,
+    leftOut: Math.max(0, data.left_out.total + old.length - opened([...jobNames.keys()]).size),
   })
 
   return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }

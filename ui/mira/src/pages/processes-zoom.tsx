@@ -13,11 +13,13 @@ import { decisionPath, workPath } from "@/lib/decision-links"
 import { useAsync } from "@/lib/hooks"
 
 import { jobNodeId, placedShare, processesGraph } from "./processes-model"
+import { useOlder } from "./zoom-older"
 
 export function ProcessesZoom() {
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error } = usePlanGraph(chosen)
-  const graph = useMemo(() => (data ? processesGraph(data) : null), [data])
+  const { older, all, open, error: olderError } = useOlder(data)
+  const graph = useMemo(() => (data ? processesGraph(data, older) : null), [data, older])
   if (!data || !graph) {
     return (
       <div className="space-y-2" aria-busy={loading}>
@@ -43,6 +45,7 @@ export function ProcessesZoom() {
     <div className="space-y-2" aria-busy={loading}>
       <TimeWindow value={chosen} onChange={choose} shown={data.window} />
       {error && <p className="text-sm text-destructive" role="alert">Could not load that time window. {error}</p>}
+      {olderError && <p className="text-sm text-destructive" role="alert">Could not load the older work. {olderError}</p>}
       {share.open > 0 && (
         <p className="text-[13px] text-muted-foreground">
           <b className="font-mono text-foreground">{share.placed.toLocaleString("en-US")}</b> of{" "}
@@ -52,7 +55,8 @@ export function ProcessesZoom() {
       <PlanZoom
         graph={graph}
         label="Zoomable map of processes and their work"
-        renderItem={(item) => <TicketPage item={item} graph={graph} data={data} />}
+        onOlder={open}
+        renderItem={(item) => <TicketPage item={item} graph={graph} data={all!} />}
       />
     </div>
   )

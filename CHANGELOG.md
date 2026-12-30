@@ -18,6 +18,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   person's own answer confirms a change to another author's decision. A held decision
   counts as saved only once it is stored. See
   `docs/shared-tooling.md`.
+- **A zoomable Roadmap view and the quiet look.** The Roadmap gains a Zoom view beside its
+  other views: company initiatives, initiatives, items, epics and tickets, with the rest under
+  Not on the Roadmap. It shares the time window of the other zoom views. A Roadmap or
+  Processes group with no work in that time is muted, and a tap on its count opens its older
+  tickets. Initiatives that finished earlier fold into one row. No job is hidden. It reads
+  existing routes and writes nothing.
 - **A zoomable Work view.** A Zoom switch on the Work page, kept in the address as
   `show=zoom`, shows every ticket as a box under In Progress, In Review, Not Started,
   Done and No Place Yet. The list stays the default. Zooming out past the top opens

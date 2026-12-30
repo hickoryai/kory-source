@@ -1,5 +1,5 @@
 /** Where everything on one level sits. Pure: text is measured by the caller. */
-import { ageBand, countStates, decisionsOf, healthOf, itemId, itemKeyOf, itemsOf, many, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
+import { ageBand, countStates, decisionsOf, healthOf, itemId, itemKeyOf, itemsOf, many, olderCount, olderWords, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
 import type { BandKey, ZoomBand, ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "./types"
 
 export type Measure = (text: string, size: number, weight?: number) => number
@@ -92,12 +92,16 @@ function bandHeights(h: number, phone: boolean): Bands {
   return { hd, why: side, what: h - hd - side * 3, where: side, how: side }
 }
 
-function howBand(items: ZoomItem[], id: string): ZoomBand & { bar?: Record<ZoomState, number> } {
-  if (!items.length) return { empty: "No tickets" }
+function howBand(items: ZoomItem[], node: ZoomNode): ZoomBand & { bar?: Record<ZoomState, number> } {
+  const id = node.id
+  const older = olderCount(node)
+  // First, so a narrow band still shows it.
+  const earlier = older ? [{ id: `#older:${id}`, label: `${olderWords(older)} ›` }] : []
+  if (!items.length) return older ? { chips: earlier } : { empty: "No tickets" }
   const n = countStates(items)
   const prs = items.filter((t) => t.prUrl).length
   const decisions = decisionsOf(items).size
-  const chips = [{ id: `#states:${id}`, label: STATE_ORDER.filter((s) => n[s]).map((s) => `${STATE_MARK[s].mark} ${n[s]}`).join("  ") }]
+  const chips = [...earlier, { id: `#states:${id}`, label: STATE_ORDER.filter((s) => n[s]).map((s) => `${STATE_MARK[s].mark} ${n[s]}`).join("  ") }]
   if (prs) chips.push({ id: `#pulls:${id}`, label: many(prs, "pull request") })
   if (decisions) chips.push({ id: `#decisions:${id}`, label: many(decisions, "decision") })
   return { chips, bar: n }
@@ -229,7 +233,7 @@ export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, 
     const child = graph.nodes.get(id)!
     const B = bandHeights(h, phone)
     const items = itemsOf(graph, child)
-    const how = howBand(items, id)
+    const how = howBand(items, child)
     const p: Panel = {
       id, node: child, x, y, w, h, B, items,
       health: healthOf(child, items, graph.asOf),

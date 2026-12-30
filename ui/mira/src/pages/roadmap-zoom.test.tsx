@@ -1,0 +1,181 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { MemoryRouter } from "react-router"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { makePose } from "@/components/plan-zoom/layout"
+import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { roadmapApi } from "@/lib/api/roadmap"
+
+import { processesGraph } from "./processes-model"
+import { RoadmapZoomView } from "./roadmap-zoom"
+import { roadmapGraph, type RoadmapMilestone } from "./roadmap-zoom-model"
+
+// A made-up library. The read is on 2031-04-20.
+const NOW = Date.parse("2031-04-20T12:00:00Z") / 1000
+const DAY = 86_400
+
+const ticket = (key: string, over: Partial<PlanTicket> = {}): PlanTicket => ({
+  key, title: `Work ${key}`, state: "progress", moved: NOW - DAY, age: 3, ...over,
+})
+
+type Item = PlanGraph["roadmaps"][number]["items"][number]
+const item = (key: string, initiative: string, over: Partial<Item> = {}): Item => ({
+  key: `lib/${key}`, initiative, title: `Item ${key}`, kind: "checkpoint", state: "to_come", word: "To come",
+  date: "2031-06-01", left_out: 0, ...over,
+})
+const shipped = { state: "shipped", word: "Shipped", date: "2030-03-01" }
+
+const DATA: PlanGraph = {
+  window: "90",
+  as_of: NOW,
+  tickets: [
+    ticket("LB-1", { items: ["lib/cards"], jobs: ["desk/j1"] }),
+    ticket("LB-2", { state: "todo" }),
+  ],
+  epics: [],
+  maps: [{ key: "desk", name: "Front Desk", processes: [], jobs: [
+    { id: "desk/j1", title: "Lend a book", decisions: 0, left_out: 0 },
+    { id: "desk/j2", title: "Shelve returns", decisions: 0, left_out: 2 },
+  ] }],
+  roadmaps: [{
+    key: "lib", name: "River Libraries",
+    initiatives: [
+      { key: "lending", name: "Easy borrowing", left_out: 2, track: { word: "Behind" } },
+      { key: "desk", name: "Quick front desk", parent: "lending", left_out: 2 },
+      { key: "signs", name: "New signs", left_out: 3 },
+    ],
+    items: [
+      item("cards", "desk", { word: "Building", state: "building" }),
+      item("queue", "desk", { ...shipped, left_out: 2 }),
+      item("later", "desk", { date: "2032-01-01" }),
+      item("paint", "signs", { ...shipped, left_out: 3 }),
+    ],
+  }],
+  decisions: {},
+  left_out: { total: 5, no_epic: 5, no_job: 3, no_item: 0 },
+}
+
+const FULL: PlanGraph = {
+  ...DATA,
+  window: "all",
+  tickets: [
+    ...DATA.tickets,
+    ...["LB-3", "LB-4"].map((k) => ticket(k, { state: "done", items: ["lib/queue"], jobs: ["desk/j2"], moved: NOW - 300 * DAY })),
+    ...["LB-5", "LB-6", "LB-7"].map((k) => ticket(k, { state: "done", items: ["lib/paint"], moved: NOW - 300 * DAY })),
+  ],
+  left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+}
+
+const build = (over: Partial<Parameters<typeof roadmapGraph>[1]> = {}, data = DATA) =>
+  roadmapGraph(data, { roadmap: "lib", milestones: [], ...over })
+
+describe("the roadmap zoom graph", () => {
+  it("goes company initiative, initiative, item, epic, with the server's words", () => {
+    const { graph } = build()
+    expect(graph.nodes.get("r")!.children).toEqual(["i:lending", "u"])
+    expect(graph.nodes.get("i:lending")!.children).toEqual(["i:desk"])
+    expect(graph.nodes.get("i:desk")!.children[0]).toBe("m:lib/cards")
+    expect(graph.nodes.get("m:lib/cards")!.children).toEqual(["g:m:lib/cards|"])
+    expect(graph.nodes.get("m:lib/cards")!.status!.word).toBe("Building")
+    expect(graph.nodes.get("i:lending")!.status!.word).toBe("Behind")
+    expect(graph.nodes.get("u")!.items).toEqual(["LB-2"])
+    expect(graph.nodes.get("u")!.title).toBe("Not on the Roadmap")
+  })
+
+  it("mutes a group with no work in the window and counts what the read left out", () => {
+    const { graph } = build()
+    const queue = graph.nodes.get("m:lib/queue")!
+    expect([queue.quiet, queue.leftOut]).toEqual([true, 2])
+    expect(graph.nodes.get("m:lib/cards")!.quiet).toBe(false)
+    expect(graph.nodes.get("i:desk")!.quiet).toBe(false)
+    const pose = makePose(graph, "i:desk", 1200, 640, false, (s, size) => s.length * size * 0.55)
+    expect(pose.chips.map((c) => c.label)).toContain("2 finished earlier ›")
+  })
+
+  it("keeps a late group's word when it is muted", () => {
+    const [chosen] = DATA.roadmaps
+    const late = build({}, { ...DATA, roadmaps: [{ ...chosen!, items: [...chosen!.items, item("slip", "desk", { word: "Late", late_days: 4 })] }] })
+    const slip = late.graph.nodes.get("m:lib/slip")!
+    expect([slip.quiet, slip.status!.word]).toEqual([true, "Late"])
+  })
+
+  it("opens the older boxes of that group only", () => {
+    const { graph } = build({ older: { full: FULL, opened: new Set(["m:lib/queue"]) } })
+    expect(graph.nodes.get("m:lib/queue")!.items).toEqual(["LB-3", "LB-4"])
+    expect(graph.nodes.get("m:lib/queue")!.leftOut).toBe(0)
+    expect(graph.nodes.get("i:lending")!.leftOut).toBe(0)
+    expect(graph.nodes.get("r")!.leftOut).toBe(DATA.left_out.total - 2)
+    expect(graph.items.has("LB-5")).toBe(false)
+  })
+
+  it("folds an initiative that finished before the window, until it is asked for", () => {
+    const { graph, folded } = build()
+    expect(folded).toEqual([{ key: "signs", name: "New signs" }])
+    expect(graph.nodes.has("i:signs")).toBe(false)
+    expect(build({ unfolded: true }).graph.nodes.get("i:signs")!.leftOut).toBe(3)
+    expect(build({}, { ...DATA, window: "all" }).folded).toEqual([])
+  })
+
+  it("never folds a future item, or an item on a milestone still to come", () => {
+    const [chosen] = DATA.roadmaps
+    const onMilestone: PlanGraph = {
+      ...DATA,
+      roadmaps: [{ ...chosen!, items: chosen!.items.map((i) => (i.initiative === "signs" ? { ...i, milestone: "m1" } : i)) }],
+    }
+    const ahead: RoadmapMilestone[] = [{ key: "m1", name: "Spring opening", date: "2031-05-01" }]
+    expect(build({ milestones: ahead }, onMilestone).folded).toEqual([])
+    expect(build({ milestones: null }, onMilestone).folded).toEqual([])
+    expect(build({ milestones: [{ ...ahead[0]!, date: "2031-01-01" }] }, onMilestone).folded).toHaveLength(1)
+    expect(build().graph.nodes.has("m:lib/later")).toBe(true)
+  })
+})
+
+describe("jobs in the Processes zoom graph", () => {
+  it("mutes a job with no work in the window and hides none", () => {
+    const graph = processesGraph(DATA)
+    expect(graph.nodes.get("j:desk/j1")!.quiet).toBe(false)
+    expect([graph.nodes.get("j:desk/j2")!.quiet, graph.nodes.get("j:desk/j2")!.leftOut]).toEqual([true, 2])
+    const opened = processesGraph(DATA, { full: FULL, opened: new Set(["j:desk/j2"]) })
+    expect(opened.nodes.get("j:desk/j2")!.items).toEqual(["LB-3", "LB-4"])
+  })
+})
+
+describe("the Roadmap zoom view", () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    vi.spyOn(planGraphApi, "graph").mockImplementation((w) => Promise.resolve({ ...DATA, window: w ?? "90" }))
+    vi.spyOn(roadmapApi, "milestones").mockResolvedValue({
+      roadmap: { key: "lib", name: "River Libraries", starts_on: "2031-01-01" },
+      milestones: [{ key: "m1", name: "Spring opening", date: "2031-05-01" }],
+    } as unknown as Awaited<ReturnType<typeof roadmapApi.milestones>>)
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => null)
+  })
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  const open = () => render(<MemoryRouter><RoadmapZoomView roadmap="lib" /></MemoryRouter>)
+
+  it("says which window is in effect, keeps the choice and always lists milestones", async () => {
+    open()
+    expect(await screen.findByText(/last 90 days/)).toBeTruthy()
+    expect(await screen.findByText(/Spring opening/)).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "1 Year" }))
+    await waitFor(() => expect(screen.getByText(/last year/)).toBeTruthy())
+    expect(planGraphApi.graph).toHaveBeenLastCalledWith("365")
+    expect(window.localStorage.getItem("kory-plan-window")).toBe("365")
+    expect(screen.getByText(/Spring opening/)).toBeTruthy()
+    cleanup()
+    open()
+    expect(await screen.findByText(/last year/)).toBeTruthy()
+  })
+
+  it("opens the Finished earlier row", async () => {
+    open()
+    const row = await screen.findByRole("button", { name: /Finished earlier · 1 initiative/ })
+    expect(row.getAttribute("aria-expanded")).toBe("false")
+    fireEvent.click(row)
+    expect(screen.getByText(/New signs/)).toBeTruthy()
+  })
+})

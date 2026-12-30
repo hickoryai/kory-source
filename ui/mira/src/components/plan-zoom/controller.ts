@@ -82,6 +82,8 @@ export class ZoomController {
   /** Under reduced motion: the gesture under way has stepped, and where it last was. */
   private took = false
   private wheelAt: Point = [0, 0]
+  /** A tap on a quiet group's count of older work. */
+  onOlder: (id: string) => void = () => {}
   /** The stage is taller than the window asks, to fit a level with many groups. */
   private grown = false
   private dead = false
@@ -379,6 +381,7 @@ export class ZoomController {
   open(h: Hit | undefined) {
     if (!h) return
     if (h.chip?.all) return this.onSheet({ kind: "chips", id: h.chip.panel, chips: h.chip.all, band: h.chip.band })
+    if (h.id.startsWith("#older:")) return this.onOlder(chipTarget(h.id))
     if (h.id.startsWith("#decisions:")) return this.onSheet({ kind: "decisions", id: chipTarget(h.id) })
     if (h.id.startsWith("#pulls:")) return this.onSheet({ kind: "pulls", id: chipTarget(h.id) })
     const focus = this.graph.nodes.get(this.path[this.level]!)
