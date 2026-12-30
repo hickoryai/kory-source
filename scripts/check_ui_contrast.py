@@ -25,7 +25,11 @@ def _blocks(css: str) -> dict[str, dict[str, str]]:
     # A token may name another one: `--tone-agent: var(--attention-text)`.
     for tok in out.values():
         for key, value in tok.items():
+            chain = [key]
             while m := re.fullmatch(r"var\(--([\w-]+)\)", value.strip()):
+                if m.group(1) in chain:
+                    raise ValueError("token cycle: " + " -> ".join([*chain, m.group(1)]))
+                chain.append(m.group(1))
                 value = tok[m.group(1)]
             tok[key] = value
     return out
