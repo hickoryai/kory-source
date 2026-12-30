@@ -121,8 +121,10 @@ export class ZoomController {
     this.depth = this.path.length - 1
     this.anim = null
     this.selected = this.hover = null
-    // A wheel step gathered on the old node set must not move the new one.
-    this.stepped = 0
+    // A wheel gesture begun on the old node set must not carry into the new one.
+    this.halt()
+    this.endBurst()
+    this.past = 0
     this.poses.clear()
     this.resize()
   }

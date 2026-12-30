@@ -816,18 +816,40 @@ describe("the Processes view", () => {
     expect(starts).not.toContainEqual(first)
   })
 
-  it("drops a wheel step gathered on the graph that was replaced", async () => {
+  /** A controller alone, so the graph can be replaced in the middle of a wheel gesture. */
+  const bare = () => {
     const stage = document.createElement("div")
     const canvas = document.createElement("canvas")
     stage.append(canvas)
-    let path: string[] = []
-    const zoom = new ZoomController(canvas, stage, processesGraph(DATA), (v) => { path = v.path }, () => {})
+    const seen = { path: [] as string[] }
+    const zoom = new ZoomController(canvas, stage, processesGraph(DATA), (v) => { seen.path = v.path }, () => {})
     zoom.resize()
-    zoom.wheel(new WheelEvent("wheel", { deltaY: -100, clientX: 100, clientY: 40 }))
-    zoom.setGraph(processesGraph(DATA))
-    await new Promise((done) => setTimeout(done, 200))
-    expect(path).toEqual(["r"])
-    zoom.destroy()
+    const wheel = (deltaY: number, ctrlKey = false) => zoom.wheel(new WheelEvent("wheel", { deltaY, ctrlKey, clientX: 100, clientY: 40 }))
+    return { zoom, seen, wheel, replace: () => zoom.setGraph(processesGraph(DATA)) }
+  }
+
+  it("drops a wheel step gathered on the graph that was replaced", async () => {
+    for (const replaced of [false, true]) {
+      const { zoom, seen, wheel, replace } = bare()
+      wheel(-100)
+      if (replaced) replace()
+      await new Promise((done) => setTimeout(done, 200))
+      expect(seen.path).toEqual(replaced ? ["r"] : ["r", "p:bakery/p1"])
+      zoom.destroy()
+    }
+  })
+
+  it("starts a new pinch after the graph is replaced", () => {
+    for (const replaced of [false, true]) {
+      const { zoom, wheel, replace } = bare()
+      zoom.beyond = vi.fn()
+      // Each half is short of leaving the page; together they pass it.
+      wheel(30, true)
+      if (replaced) replace()
+      wheel(30, true)
+      expect(zoom.beyond).toHaveBeenCalledTimes(replaced ? 0 : 1)
+      zoom.destroy()
+    }
   })
 
   it("opens the panel of the picked chip after the canvas changes width", async () => {
