@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
@@ -43,6 +43,34 @@ CARRIED_NOTE = (
 # What ``required_decisions.anchor`` puts before the text of a finding it moved.
 _MOVED = re.compile(r"\AThis finding is about `[^`\n]*`\. It is posted on this line [^\n]*\n\n")
 _PLACE = re.compile(r"^(?P<path>[^\s:]+):(?P<first>\d+)(?:-(?P<last>\d+))?$")
+
+
+def _word_char(char: str) -> bool:
+    return char.isalnum() or char == "_" or ("a" + char).isidentifier()
+
+
+def _literal_matches(text: str, clause: str) -> Iterator[int]:
+    """Yield overlapping starts of a nonempty clause using Knuth–Morris–Pratt."""
+    # Each entry is the longest proper prefix that is also a suffix at that position.
+    prefixes = [0] * len(clause)
+    matched = 0
+    for index in range(1, len(clause)):
+        char = clause[index]
+        while matched and char != clause[matched]:
+            matched = prefixes[matched - 1]
+        if char == clause[matched]:
+            matched += 1
+        prefixes[index] = matched
+
+    matched = 0
+    for index, char in enumerate(text):
+        while matched and char != clause[matched]:
+            matched = prefixes[matched - 1]
+        if char == clause[matched]:
+            matched += 1
+        if matched == len(clause):
+            yield index + 1 - matched
+            matched = prefixes[matched - 1]
 
 
 class Place(NamedTuple):
@@ -116,20 +144,31 @@ class DiffLines:
         if place is None or not _WORD.search(clause):
             return place, ""
         extra = clause.count("\n")
+        starts_with_word = _word_char(clause[0])
+        ends_with_word = _word_char(clause[-1])
         for start, lines in self.files.get(place.path, []):
             if not start <= place.first <= place.last < start + len(lines):
                 continue
             lead = max(0, place.first - start - extra)
             text = "\n".join(lines[lead : place.last - start + extra + 1])
             anchored = None
-            for match in re.finditer(r"(?=" + re.escape(clause) + ")", text):
-                first = start + lead + text.count("\n", 0, match.start())
+            previous = 0
+            first = start + lead
+            for match in _literal_matches(text, clause):
+                end = match + len(clause)
+                if starts_with_word and match > 0 and _word_char(text[match - 1]):
+                    continue
+                if ends_with_word and end < len(text) and _word_char(text[end]):
+                    continue
+                first += text.count("\n", previous, match)
+                previous = match
                 last = first + extra
                 if first > place.last or last < place.first:
                     continue
-                if anchored is not None:
+                candidate = Place(place.path, min(first, place.first), max(last, place.last))
+                if anchored is not None and anchored != candidate:
                     return place, ""
-                anchored = Place(place.path, min(first, place.first), max(last, place.last))
+                anchored = candidate
             if anchored is not None:
                 return anchored, clause
             break

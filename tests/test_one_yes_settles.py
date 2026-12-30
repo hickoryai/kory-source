@@ -412,6 +412,22 @@ async def test_a_multiline_quote_and_single_line_anchor_keep_the_same_finding(
 
 
 @pytest.mark.parametrize("settled", [False, True])
+async def test_repeated_quotes_with_the_same_range_keep_the_same_finding(
+    pull: Pull, registry: Registry, settled: bool
+) -> None:
+    lines = [*QUEUE[:5], INSERT, *QUEUE[5:]]
+    first_call = _place(lines, INSERT)
+    row = _addition(f"{first_call}-16")
+    diff = _diff(lines)
+    [original] = (await pull.review(HEADS[0], diff, [row])).comments
+    key = original.decision_key
+    if settled:
+        pull.settle(HEADS[0], key, _record(registry, branch="feature"))
+    result = await pull.review(HEADS[1], diff, [{**row, "repeats": key}])
+    assert [comment.decision_key for comment in result.comments] == ([] if settled else [key])
+
+
+@pytest.mark.parametrize("settled", [False, True])
 async def test_a_quote_elsewhere_in_the_hunk_does_not_change_the_finding(
     pull: Pull, registry: Registry, settled: bool
 ) -> None:
@@ -833,6 +849,44 @@ async def test_with_the_checks_off_only_what_this_review_finds_blocks(
 
 def _at(lines: list[str], index: int) -> Place:
     return Place("app/store.py", 11 + index, 11 + index)
+
+
+@pytest.mark.parametrize(
+    ("clause", "line", "verified"),
+    [
+        ("events.insert", "events.insert(row); archived_events.insert(row)", True),
+        ("events.insert", "archived_events.insert(row)", False),
+        ("events.insert", "events.insert_many(rows)", False),
+        ("events.insert", "events.insert\u0301(row)", False),
+        ("events.insert", "a\u0301events.insert(row)", False),
+        ("events.insert\u0301", "events.insert\u0301(row)", True),
+        ("events.insert\u0301", "events.insert\u0301_many(rows)", False),
+    ],
+)
+def test_a_quote_must_respect_identifier_boundaries(clause: str, line: str, verified: bool) -> None:
+    lines = [line]
+    place = _at(lines, 0)
+    assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause if verified else "")
+
+
+def test_overlapping_quotes_that_expand_the_anchor_in_different_directions_are_ambiguous() -> None:
+    lines = ["send()"] * 3
+    place = _at(lines, 1)
+    assert DiffLines(_diff(lines)).anchor(place, "send()\nsend()") == (place, "")
+
+
+def test_a_long_quote_with_a_repeated_prefix_is_found() -> None:
+    clause = "." * 30_000 + "abc"
+    lines = ["." * 60_000 + "abc"]
+    place = _at(lines, 0)
+    assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause)
+
+
+def test_dense_overlapping_quotes_on_the_same_line_are_verified() -> None:
+    clause = "abc;" * 15_000
+    lines = ["abc;" * 30_000]
+    place = _at(lines, 0)
+    assert DiffLines(_diff(lines)).anchor(place, clause) == (place, clause)
 
 
 def test_lines_that_occur_twice_cannot_carry() -> None:
