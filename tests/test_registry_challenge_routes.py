@@ -215,10 +215,15 @@ def test_replacement_authorship_is_independent_of_comparison_budget(
     old = put(reg, "Log the oven-temperature reading at closing.", ALEX, anchors=[])
     title = "Write the kitchen reading in the overnight logbook."
     _typed_decision(reg, ALEX, "Write the kitchen overnight logbook.")
-    statement = "Save the logbook." if index == "plain" else "Save the reading."
+    statement = "Save the reading." if index == "ready" else "Save the logbook."
     own = _typed_decision(reg, SAM, statement)
     if index == "stale":
-        reg.db.execute("UPDATE registry_search_docs SET updated_at = 0 WHERE object_id = ?", (own,))
+        current = "Save the reading."
+        reg.db.execute(
+            "UPDATE registry_decisions SET title = ?, body = ?, updated_at = updated_at + 1 "
+            "WHERE id = ?",
+            (current, current, own),
+        )
     if index == "plain":
         reg.db.execute(
             "UPDATE registry_decisions SET plain_title = ? WHERE id = ?",
