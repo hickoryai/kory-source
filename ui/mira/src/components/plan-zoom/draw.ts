@@ -208,7 +208,7 @@ export class Painter {
           const short = loud ? flag.mark : `${flag.mark}${flag.word.split(" ")[0]}`
           const fits = (t: string, f: string) => width(t) + width(f) + (t ? 6 : 0) <= room
           const forms: [string, string][] = [[tag, extra], [health.mark, extra], [health.mark, short], ["", short]]
-          ;[tag, extra] = forms.find(([t, f]) => fits(t, f)) ?? ["", short]
+          ;[tag, extra] = forms.find(([t, f]) => fits(t, f)) ?? ["", width(short) <= w - 10 ? short : flag.mark]
         }
         const tw = width(tag)
         const fw = extra ? width(extra) + (tag ? 6 : 0) : 0

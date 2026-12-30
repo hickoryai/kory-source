@@ -53,7 +53,6 @@ class Links:
     session: bool = False  # a live agent session works on it
     held: bool = False  # unreleased work in a switched-off repository keeps it from shipping
     off_released: float = 0.0  # the last release there, which still dates a shipment
-    off_linked: bool = False  # a pull request there is linked to it
 
     def facts(self) -> list[rs.Pull]:
         return [rs.Pull(p["state"], p["deployed_at"]) for p in self.pulls]
@@ -206,7 +205,6 @@ def links(
                 and not (pulls[k]["state"] == rs.PULL_MERGED and pulls[k]["deployed_at"])
                 for k in keys & off
             ),
-            off_linked=any(k in pulls for k in keys & off),
             off_released=max((pulls[k]["deployed_at"] for k in keys & off), default=0.0),
             ticket_flying=bool(own & flying),
             ticket_linked=any(work in stands for work in own),

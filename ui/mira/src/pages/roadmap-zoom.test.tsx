@@ -106,13 +106,6 @@ describe("the Idle signal", () => {
     expect(build().graph.flags).toEqual([])
   })
 
-  it("counts the 30 days from the roadmap's own day", () => {
-    const row = item("edge", "desk", { idle: true, date: "2031-05-20" })
-    const strength = (today: string) =>
-      build({}, { ...DATA, roadmaps: [{ ...chosen!, today, items: [row] }] }).graph.nodes.get("m:lib/edge")!.flag!.strength
-    expect([strength("2031-04-19"), strength("2031-04-20")]).toEqual([1, 2])
-  })
-
   it.each([105, 160, 200, 450])("keeps the mark inside a box %i wide", (width) => {
     const drawn: [string, number][] = []
     const g = new Proxy({ fillText: (s: string, x: number) => drawn.push([s, x]), measureText: (s: string) => ({ width: s.length * 6 }) } as Record<string, unknown>, {
@@ -128,6 +121,23 @@ describe("the Idle signal", () => {
     expect(mark[1]).toBeGreaterThanOrEqual(panel!.x)
     expect(mark[1] + mark[0].length * 6).toBeLessThanOrEqual(panel!.x + panel!.w)
     if (width === 450) expect(mark[0]).toBe("! Idle")
+  })
+
+  it("keeps a long count inside a header too narrow for it", () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => item(`n${i}`, "desk", { idle: true }))
+    const { graph } = build({}, { ...DATA, roadmaps: [{ ...chosen!, items: rows }] })
+    const drawn: string[] = []
+    const g = new Proxy({ fillText: (s: string) => drawn.push(s), measureText: (s: string) => ({ width: s.length * 8 }) } as Record<string, unknown>, {
+      get: (target, key: string) => target[key] ?? (() => {}),
+      set: () => true,
+    }) as unknown as CanvasRenderingContext2D
+    const painter = new Painter(g)
+    painter.palette = readPalette(document.body)
+    const pose = makePose(graph, "i:lending", 1200, 640, false, painter.measure)
+    // The box mid-way through a move, 36 px wide.
+    painter.panels(pose, 1, (x, y) => [x * (36 / pose.panels[0]!.w), y], 1200, 640)
+    expect(drawn).toContain("!")
+    expect(drawn).not.toContain("!1000")
   })
 
   it("draws the word on the box, beside the status", () => {

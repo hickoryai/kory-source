@@ -40,8 +40,6 @@ export interface PlanMap {
 export interface PlanRoadmap {
   key: string
   name: string
-  /** The day of the read in the roadmap's calendar. */
-  today?: string
   initiatives: { key: string; name: string; parent?: string; track?: unknown; target?: unknown; jobs?: string[]; left_out: number }[]
   items: {
     key: string

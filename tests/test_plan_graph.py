@@ -354,27 +354,27 @@ def test_an_item_is_idle_when_its_linked_tickets_are_all_finished(reg, status, i
 
 
 @pytest.mark.parametrize("with_ticket", [False, True])
-def test_a_switched_off_repositorys_open_pull_request_links_an_item_and_keeps_it_from_idle(
+def test_a_switched_off_repositorys_pull_request_changes_neither_idle_nor_unlinked(
     reg, monkeypatch, with_ticket
 ):
     world(reg)
     reg.db.execute("UPDATE registry_work SET status_name = 'Done' WHERE id = 'lib-3'")
     if not with_ticket:
         reg.db.execute("DELETE FROM roadmap_work_links WHERE work_id = 'lib-3'")
-    pull(reg, 7, "open", "lib-3")
-    if not with_ticket:
-        reg.db.execute(
-            "INSERT INTO roadmap_pr_refs (repo, pr_number, kind, ref, origin) "
-            "VALUES ('example/widget', 7, 'item', 'library/dl-holds', 'body')"
-        )
-    monkeypatch.setattr(
-        roadmap_signals, "disabled_repositories", lambda: {("github", "example/widget")}
-    )
     monkeypatch.setattr(roadmap_signals, "record_visible", lambda record, disabled: False)
-    [library] = [r for r in read(reg)["roadmaps"] if r["key"] == "library"]
-    held = by_key(library["items"])["library/dl-holds"]
-    assert "idle" not in held and "unlinked" not in held
-    assert library["today"] == "2031-04-20"
+
+    def flags():
+        [library] = [r for r in read(reg)["roadmaps"] if r["key"] == "library"]
+        row = by_key(library["items"])["library/dl-holds"]
+        return row.get("idle", False), row.get("unlinked", False)
+
+    before = flags()
+    pull(reg, 7, "open", "lib-3")
+    reg.db.execute(
+        "INSERT INTO roadmap_pr_refs (repo, pr_number, kind, ref, origin) "
+        "VALUES ('example/widget', 7, 'item', 'library/dl-holds', 'body')"
+    )
+    assert before == flags() == ((True, False) if with_ticket else (False, True))
 
 
 def pull(reg, number, state, *works, deployed=0):
