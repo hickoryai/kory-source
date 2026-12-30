@@ -6,7 +6,8 @@
 -- ``outcome`` is 'candidate' (a clear preference of ``owner``), 'product',
 -- 'no_known_owner' or 'unclear', and ``reason`` a fixed code. ``state`` is empty until
 -- a candidate is applied: 'applied', 'skipped_changed', 'refused' or 'undone'.
--- Rows are never deleted. This changes no decision.
+-- A preview's rows are deleted when it was applied, discarded or left for 30 days. Only
+-- 'applied' ones stay, as the receipts that an undo needs. This changes no decision.
 CREATE TABLE IF NOT EXISTS registry_scope_backfill (
     id TEXT PRIMARY KEY,
     corpus_id TEXT NOT NULL,

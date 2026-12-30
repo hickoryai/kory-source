@@ -35,7 +35,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from mira.registry.access import (
@@ -517,7 +517,13 @@ class OwnerCorrections:
         return True
 
 
-def worker_provider(registry: Any, run: dict, model: str, decisions: tuple[str, ...]) -> Any:
+def worker_provider(
+    registry: Any,
+    run: dict,
+    model: str,
+    decisions: tuple[str, ...],
+    still: Callable[[], bool] | None = None,
+) -> Any:
     """One completion about ``decisions``, answered by an import worker of this admitted run."""
     from mira.config import load_config
     from mira.llm.kory import KoryProvider
@@ -534,7 +540,7 @@ def worker_provider(registry: Any, run: dict, model: str, decisions: tuple[str, 
     return KoryProvider(
         config,
         transport=ImportWorkStore(registry).transport(
-            run["run_id"], run["corpus_id"], lambda: end, decisions
+            run["run_id"], run["corpus_id"], lambda: end, decisions, still
         ),
         relay=False,
     )

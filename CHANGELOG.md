@@ -10,9 +10,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **An operator command marks older decisions Personal where they are one person's
   preference.** `python -m mira.registry.scope_backfill` sorts shared decisions in a
-  preview that changes none, prints a report for the owner, applies exactly that preview,
-  and can undo it with the history kept (migration 056). Unclear decisions stay shared and
-  are listed. Nothing runs it on its own. See `docs/personal-scope-backfill.md`.
+  preview that changes none, prints a report, applies exactly that preview once each owner
+  recorded their approval, and can undo it with the history kept (migration 056). Unclear
+  decisions stay shared and are listed. What a preview kept is dropped after it is applied,
+  discarded or 30 days old. It is off until the corpus policy sets `scope_backfill`, and
+  nothing runs it on its own. See `docs/personal-scope-backfill.md`.
 - **Plans and tickets are compared with other authors' decisions too.**
   `check_text_decisions` adds up to 8 shared decisions in areas that the person did not
   build. The finding names the author, and only the person's own answer confirms the

@@ -10,13 +10,14 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 from mira.registry.access import (
     SHARED_SQL,
     AccessDenied,
+    CorpusPolicy,
     current_policy,
     operator_context,
     require_import,
@@ -36,8 +37,7 @@ CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
 CORRECTION_SYSTEM = "owner_corrections"
 SCOPE_EXTRACTOR = "kory-source.scope-backfill"
 SCOPE_SYSTEM = "scope_backfill"
-# The passes over stored decisions, by source system. Their work names its decisions,
-# and the policy admits all of them with its one ``owner_corrections`` switch.
+# The passes over stored decisions, by source system. Their work names its decisions.
 _PASSES = {CORRECTION_SYSTEM: CORRECTION_EXTRACTOR, SCOPE_SYSTEM: SCOPE_EXTRACTOR}
 # PostgreSQL advisory lock serializing claims. No other lock may use this key.
 _CLAIM_LOCK = 1282_5004
@@ -49,6 +49,16 @@ def correction_stream(corpus_id: str) -> str:
 
 def scope_stream(corpus_id: str) -> str:
     return f"{SCOPE_SYSTEM}:{corpus_id}"
+
+
+def _pass_streams(policy: CorpusPolicy) -> tuple[str, ...]:
+    """The streams of the passes that the policy has switched on, each by its own switch."""
+    streams: tuple[str, ...] = ()
+    if policy.owner_corrections != "off":
+        streams += (correction_stream(policy.corpus_id),)
+    if policy.scope_backfill:
+        streams += (scope_stream(policy.corpus_id),)
+    return streams
 
 
 def _worker_detail(raw: str | None) -> str:
@@ -122,7 +132,7 @@ class ImportWorkStore:
                 and channel_scope[2] in policy.slack_channels
             )
         elif source in _PASSES:
-            in_scope = stream == f"{source}:{corpus}" and policy.owner_corrections != "off"
+            in_scope = stream == f"{source}:{corpus}" and stream in _pass_streams(policy)
         elif source == "session_history":
             in_scope = (
                 stream.startswith("session:")
@@ -292,8 +302,7 @@ class ImportWorkStore:
             )
             streams = tuple("repository:" + repo for pair in policy.repositories for repo in pair)
             streams += tuple("session:" + subject for subject in policy.session_subjects)
-            if policy.owner_corrections != "off":
-                streams += (correction_stream(policy.corpus_id), scope_stream(policy.corpus_id))
+            streams += _pass_streams(policy)
             if not operators or not streams:
                 return None
 
@@ -440,8 +449,18 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(self, run_id: str, corpus_id: str, deadline, decisions: Sequence[str] = ()):
-        """Completes through an import worker, for text of ``decisions`` that are all shared."""
+    def transport(
+        self,
+        run_id: str,
+        corpus_id: str,
+        deadline,
+        decisions: Sequence[str] = (),
+        still: Callable[[], bool] | None = None,
+    ):
+        """Completes through an import worker, for text of ``decisions`` that are all shared.
+
+        ``still`` says, under their locks, whether that text is as it was read.
+        """
 
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
@@ -449,6 +468,8 @@ class ImportWorkStore:
             with self.registry._object_locks(decisions):
                 if not self._all_shared(decisions):
                     raise AccessDenied("a decision of this work became personal")
+                if still is not None and not still():
+                    raise AccessDenied("a decision of this work changed")
                 # After the wait for the locks, which the deadline includes.
                 remaining = (
                     deadline() - time.monotonic()

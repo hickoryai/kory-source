@@ -124,6 +124,10 @@ class CorpusPolicy:
     # ``github:<node id>``). Ids only: a display name never maps to the owner.
     owner_corrections: str = "off"
     owner_identities: frozenset[str] = frozenset()
+    # Whether an operator may run the scope backfill (``scope_backfill``), whose preview
+    # shows import workers the public wording of shared decisions. Its own switch: the one
+    # for owner corrections does not allow it.
+    scope_backfill: bool = False
     # Every signed-in dashboard account reads the corpus, listed or not.
     readers_all_dashboard_accounts: bool = False
     # (stable id, lower-case owner/name). Accounts that can write to one of these
@@ -307,6 +311,9 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
     all_dashboard = data.get("readers_all_dashboard_accounts", False)
     if not isinstance(all_dashboard, bool):
         raise PolicyError("readers_all_dashboard_accounts must be true or false")
+    scope_backfill = data.get("scope_backfill", False)
+    if not isinstance(scope_backfill, bool):
+        raise PolicyError("scope_backfill must be true or false")
     write_repositories = tuple(dict.fromkeys((rid, name.lower()) for rid, name in repositories))
     if "github_write_access_repository" in data:
         only = data["github_write_access_repository"]
@@ -332,6 +339,7 @@ def parse_policy(raw: str | Mapping[str, Any]) -> CorpusPolicy:
         raw=data,
         slack_channels=tuple(channels),
         readers_all_dashboard_accounts=all_dashboard,
+        scope_backfill=scope_backfill,
         github_access_repositories=write_repositories,
         **_owner_corrections(data.get("owner_corrections")),
     )

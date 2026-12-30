@@ -2,7 +2,8 @@
 
 Decisions recorded before the Personal scope existed are all shared
 (`docs/decision-scope.md`). `python -m mira.registry.scope_backfill` makes the ones that
-are clearly one person's own preference Personal, after the owner has read a preview.
+are clearly one person's own preference Personal, after that person has read a preview and
+approved it.
 
 It is dormant: no server, schedule or request handler imports it. It runs only as the
 import operator (`REGISTRY_IMPORT_OPERATOR`) that the corpus policy lists. The policy is
@@ -12,15 +13,36 @@ checked again before each decision.
 | --- | --- | --- |
 | `preview` | No | The preview run id, its status and counts |
 | `report --run R [--format json]` | No | What the owner reads, and the digest |
-| `apply --preview-run R --confirm DIGEST` | Yes | The apply run id and counts |
-| `undo --run A` | Yes | Counts |
+| `apply --preview-run R --confirm DIGEST --approval D` | Yes | The apply run id and counts |
+| `undo --run A --approval D` | Yes | Counts |
+| `discard --run R` | No | How many rows it dropped |
+
+The corpus policy must also switch it on, with `"scope_backfill": true`. The default is off,
+and the switch for owner corrections (`owner_corrections`) does not count. While it is off,
+`preview` and `apply` refuse to run and import workers get no text of this pass.
 
 ## Order of work
 
 1. Run `preview`. If its status is `incomplete`, run it again: it goes on where it stopped.
-2. Run `report` and give it to the owner. Wait for their yes.
-3. Run `apply` with the preview run id and the digest from that report.
-4. If it was wrong, run `undo` with the apply run id.
+2. Run `report` and give it to each owner of a candidate.
+3. An owner who agrees records the decision that the report ends with (see Approval).
+4. Run `apply` with the preview run id, the digest and the id of that decision. Run it once
+   for each owner who agreed.
+5. If nobody else will agree, run `discard`.
+6. If it was wrong, the owner approves the undo, and you run `undo` with the apply run id.
+
+## Approval
+
+`--approval` names a live decision that says only `Approve scope backfill DIGEST`, or for an
+undo `Approve scope backfill undo A`. It counts only when a person typed it under their own
+sign-in. An agent's record does not count. Neither does one that an agent worded for a
+person, even with a matching quote, because the person may have said yes to something else.
+The registry knows which account signed in, not who sat at it: a tool that holds a person's
+own sign-in could record one too.
+
+It covers that exact preview or apply run, and only the decisions of the person who gave it.
+Those of other people are counted `not_approved` and wait. It is read again before each
+change, so retiring it stops the rest.
 
 ## Preview
 
@@ -31,20 +53,22 @@ registry itself. Each gets one outcome, and the first rule that fits decides:
 | --- | --- | --- |
 | `no_known_owner` | The registry does not name exactly one owner | Stays shared |
 | `product` | It has a code anchor, a pull request or a merge commit | Stays shared |
-| `unclear` | It replaces or is replaced by a decision, has an open conflict or area question, its scope was changed before, another person recorded the same text, or nobody else may read its wording | Stays shared, listed |
+| `unclear` | It replaces or is replaced by a decision, has an open conflict or area question, its scope was changed before, another person's shared decision says the same in public, or nobody else may read its wording | Stays shared, listed |
 | `product` or `unclear` | The classifier says so, is under 0.9 sure, or gives an unreadable answer | Stays shared; `unclear` is listed |
 | `candidate` | The classifier says personal preference, at 0.9 or more | `apply` makes it Personal |
 
 The classifier gets only the wording that anyone may read. An import worker answers it, as
-for owner corrections, so the policy's `owner_corrections.mode` must not be `off`. A
+for owner corrections, once the policy switches `scope_backfill` on. A
 decision without public wording is not sent. Three calls in a row that fail stop the
-preview. The same text by another person counts only when the operator may read that record.
+preview. The same text by another person counts only as far as its public wording shows: a
+match of hidden words is not reported.
 
 One preview of a corpus runs at a time. A second one stops at once. If a preview crashes,
 its lock expires 15 minutes after its last write.
 
 A decision that a finished preview of the same corpus, model and rules sorted is not sorted
-again unless its revision, its words or its public wording changed.
+again unless its revision, its words or its public wording changed, or that preview's rows
+were dropped (see What is stored).
 
 ## Report
 
@@ -53,13 +77,13 @@ the least sure), every unclear decision, and the digest. The digest names the ex
 changes. An unfinished preview has none and cannot be applied.
 
 The text is read when the report is printed, and only from decisions that are still shared.
-A Personal decision is not in a report at all. A scope change waits while the report reads
-that decision. Titles and summaries are escaped, so the Markdown shows them literally.
+A Personal decision is not in a report at all. A scope change of a decision that the report
+names waits until the report is printed, so write a long one to a file, not to a pager. Titles and summaries are escaped, so the Markdown shows them literally.
 
 ## Apply
 
-It asks no model. The policy must still admit it: with `owner_corrections.mode` at `off`,
-nothing more changes. It locks each candidate and tests it again: the same revision, words,
+It asks no model. The policy must still admit it: with `scope_backfill` off, nothing more
+changes. It locks each candidate and tests it again: the same revision, words,
 public wording, scope and owner, and none of the rules above. One that fails is counted
 `skipped_changed` and stays shared. The rest change as the page's Scope control changes
 them, with the same checks, evidence audience and `scope_changed` history. The history
@@ -72,13 +96,23 @@ It gives each decision of that apply run its earlier scope back, with one more
 `scope_changed` event and the conflict check that a switch to shared queues. It leaves a
 decision Personal, counted `skipped_changed`, when anyone changed it, recorded evidence for
 it or linked it to code since, or when its repository is switched off. It works with
-`owner_corrections.mode` at `off`, so a change can always be taken back. One that a Personal decision replaced is `refused`, as on the page. A new
+`scope_backfill` off, so a change can always be taken back. One that a Personal decision
+replaced is `refused`, as on the page. A new
 preview lists undone decisions as `unclear`, so they do not become Personal again.
 
 ## What is stored
 
 `registry_scope_backfill` (migration 056) has one row per sorted decision: ids, revision, a
-digest of the words and of their public copy, outcome, reason code, owner, earlier scope, confidence, model and what
-was done. It holds no wording, and its rows are never deleted. The preview also has a row in
-`registry_import_runs`, and its classifier prompts are in `registry_import_work`, like those
-of every import.
+digest of the words and of their public copy, outcome, reason code, owner, earlier scope,
+confidence, model and what was done. It holds no wording. The rows are temporary:
+
+- When `apply` leaves no candidate waiting, only the rows of decisions it changed stay.
+  `undo` needs them.
+- `discard` does the same at once, for a preview nobody will apply.
+- A preview that was not written to for 30 days is dropped the same way by the next command.
+- `undo` drops the row of each decision it restores, once no candidate waits.
+
+A later preview sorts a decision whose row was dropped again. The classifier prompts in
+`registry_import_work` are deleted when the preview ends. What stays for good is the
+`scope_changed` history of each changed decision, and one `registry_import_runs` row per
+preview, with counts and no decision's owner.
