@@ -116,14 +116,16 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   let earliest = Infinity
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
+      const completeEdge = at + seen.length - 1
       const coversMost = first.score > seen.length / 2
-      // One or two matching rows can be lookalikes. A longer ordered match at the
-      // edge is enough to keep the earlier boundary when a complete copy follows.
-      const reachesEdge = first.index === seen.length - 1 && first.score > 2
+      // A suffix can be a run of lookalikes. Weigh its ordered matches against
+      // how much closer the complete page ends to the count-adjusted edge.
+      const completeAdvantage = Math.abs(first.at - expected) - Math.abs(completeEdge - expected)
+      const reachesEdge = first.index === seen.length - 1 && (coversMost || first.score > Math.max(2, completeAdvantage))
       if (reachesEdge || (coversMost && (first.startsAtLead || edgeAcrossGap)) || continuesAcrossGap) {
         return { ...first, beforeGap: true }
       }
-      return { index: seen.length - 1, at: at + seen.length - 1, sure: true, tied: false }
+      return { index: seen.length - 1, at: completeEdge, sure: true, tied: false }
     }
     if (rows[at].key === edgeKey) edgeAcrossGap = true
     const indexes = continuation.get(rows[at].key)

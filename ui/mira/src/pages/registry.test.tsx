@@ -656,6 +656,7 @@ it.each([
   { from: 0, to: 2, total: 400 },
   { from: 98, to: 100, total: 400 },
   { from: 98, to: 100, total: 402 },
+  { from: 97, to: 100, total: 400 },
   { from: 20, to: 80, total: 400 },
 ])("Next finds the intact page after lookalikes for rows $from to $to ($total rows)", async ({ from, to, total }) => {
   const list = range(0, 400).map(indexed)
