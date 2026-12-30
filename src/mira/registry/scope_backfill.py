@@ -695,7 +695,7 @@ class ScopeBackfill:
         if self._anchored(object_id):
             return True
         evidence = self.registry.relationships(object_id, direction="in", type="verifies")
-        return any(link["id"] not in event["evidence"] for link in evidence)
+        return not {link["id"] for link in evidence} <= set(event["evidence"])
 
 
 def _literal(value: Any) -> str:
