@@ -135,11 +135,15 @@ export function planParts(data: PlanGraph) {
     )
   }
 
-  return { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket }
+  /** The mark the Why chips carry, for the legend of a node set that has any. */
+  const roadmapMarks = () =>
+    [...nodes.values()].some((n) => n.why.chips?.length) ? [{ mark: "▢", word: "Roadmap item a box's tickets serve" }] : []
+
+  return { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket, roadmapMarks }
 }
 
 export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
-  const { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket } = planParts(data)
+  const { items, nodes, jobNames, unplaced, old, oldIn, oldUnplaced, add, epicGroups, addTicket, roadmapMarks } = planParts(data)
   const inJob = new Map<string, string[]>()
   for (const t of data.tickets)
     for (const j of t.jobs ?? []) {
@@ -243,7 +247,7 @@ export function processesGraph(data: PlanGraph, older?: Older): ZoomGraph {
     leftOut: Math.max(0, data.left_out.total + old.length - opened([...jobNames.keys()]).size),
   })
 
-  return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }
+  return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, marks: roadmapMarks() }
 }
 
 /** How many open tickets have a job. */

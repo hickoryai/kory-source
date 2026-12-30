@@ -1,5 +1,5 @@
 /** Where everything on one level sits. Pure: text is measured by the caller. */
-import { ageBand, countStates, decisionsOf, healthOf, itemId, itemKeyOf, itemsOf, many, olderCount, olderWords, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
+import { ageBand, countStates, decisionsOf, filed, healthOf, itemId, itemKeyOf, itemsOf, many, olderCount, olderWords, orderItems, STATE_MARK, STATE_ORDER, type Health } from "./model"
 import type { BandKey, ZoomBand, ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "./types"
 
 export type Measure = (text: string, size: number, weight?: number) => number
@@ -97,7 +97,7 @@ function howBand(items: ZoomItem[], node: ZoomNode): ZoomBand & { bar?: Record<Z
   const older = olderCount(node)
   // First, so a narrow band still shows it.
   const earlier = older ? [{ id: `#older:${id}`, label: `${olderWords(older)} ›` }] : []
-  if (!items.length) return older ? { chips: earlier } : { empty: "No tickets" }
+  if (!filed(items).length) return older ? { chips: earlier } : { empty: "No tickets" }
   const n = countStates(items)
   const prs = items.filter((t) => t.prUrl).length
   const decisions = decisionsOf(items).size
@@ -224,7 +224,22 @@ export function stageHeight(graph: ZoomGraph, focus: string, W: number, base: nu
   return H
 }
 
-export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure): Pose {
+/** Room kept under one place for a host's content. */
+export interface SlotRoom {
+  place: string
+  height: number
+}
+
+/** The panel that is this place or holds it, among those `has` knows. */
+export function holder(graph: ZoomGraph, place: string, has: (id: string) => boolean): string | null {
+  for (let n = graph.nodes.get(place); n; n = n.parent ? graph.nodes.get(n.parent) : undefined) if (has(n.id)) return n.id
+  return null
+}
+
+/** The space above and below a slot. */
+export const SLOT_GAP = 6
+
+export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, phone: boolean, measure: Measure, slot?: SlotRoom): Pose {
   const { node, gutter, gap, loose, main, looseH, gh, gw, n, cols, rows, rh } = grid(graph, focus, W, H, phone)
   const P: Pose = { focus, width: W, height: H, gutter, panels: [], boxes: [], chips: [], rows: [], anchors: new Map(), by: new Map() }
   const leaf = !node.children.length
@@ -252,16 +267,23 @@ export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, 
     cells(P, p, "how", cy, B.how, measure, how.bar)
   }
 
+  // Everything below the slot's panel moves down to leave it room: it covers nothing.
+  const under = slot && holder(graph, slot.place, (id) => id !== focus && (main.includes(id) || loose.includes(id)))
+  const room = slot && (under || slot.place === focus) ? slot.height + SLOT_GAP * 2 : 0
+  const slotRow = under && main.includes(under) ? Math.floor(main.indexOf(under) / cols) : rows
   for (let r = 0; r < rows; r++) {
     const inRow = main.slice(r * cols, (r + 1) * cols)
     const cw = (gw - gap * (cols - 1)) / cols
-    inRow.forEach((id, c) => panel(id, gutter + c * (cw + gap), r * (rh + gap), n === 1 ? gw : cw, rh))
-    P.rows.push({ y: r * (rh + gap), ...bandHeights(rh, phone) })
+    const y = r * (rh + gap) + (r > slotRow ? room : 0)
+    inRow.forEach((id, c) => panel(id, gutter + c * (cw + gap), y, n === 1 ? gw : cw, rh))
+    P.rows.push({ y, ...bandHeights(rh, phone) })
   }
   for (const id of loose) {
-    panel(id, gutter, gh + gap, gw, looseH)
-    P.rows.push({ y: gh + gap, ...bandHeights(looseH, phone) })
+    const y = gh + gap + (slotRow < rows ? room : 0)
+    panel(id, gutter, y, gw, looseH)
+    P.rows.push({ y, ...bandHeights(looseH, phone) })
   }
+  P.height = H + room
   return P
 }
 

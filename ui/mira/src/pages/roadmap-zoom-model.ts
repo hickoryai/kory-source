@@ -102,7 +102,7 @@ function latest(read: PlanGraph, older?: Older): PlanGraph {
 
 export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfolded }: RoadmapZoomOptions): RoadmapZoom {
   const data = latest(read, older)
-  const { items, nodes, jobNames, add, epicGroups, addTicket } = planParts(data)
+  const { items, nodes, jobNames, add, epicGroups, addTicket, roadmapMarks } = planParts(data)
   // An old finished ticket with children is sent only as an epic, with no box.
   const sentRows = new Set(data.tickets.map(rowId))
   const epicById = new Map(data.epics.map((e) => [rowId(e), e]))
@@ -379,5 +379,12 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
     ...(shown.some((f) => f.tone === "idle") ? IDLE_LEGEND : []),
     ...(shown.includes(UNLINKED) ? [UNLINKED] : []),
   ]
-  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, flags }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name, parent: i.parent })) }
+  const dated = chosen?.items ?? []
+  const marks = [
+    ...roadmapMarks(),
+    ...(dated.some((i) => i.kind === "deliverable") ? [{ mark: "▢", word: "before a date: a deliverable" }] : []),
+    ...(dated.some((i) => i.kind !== "deliverable") ? [{ mark: "○", word: "before a date: a checkpoint" }] : []),
+    ...(milestones?.length || dated.some((i) => i.milestone) ? [{ mark: "◇", word: "a milestone" }] : []),
+  ]
+  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, flags, marks }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name, parent: i.parent })) }
 }

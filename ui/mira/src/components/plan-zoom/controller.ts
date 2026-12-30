@@ -1,6 +1,6 @@
 /** Zoom state, motion and input. Holds no React; the component listens for changes. */
 import { Painter, readPalette } from "./draw"
-import { bundles, chipTarget, clamp, makePose, panelTop, stageHeight, related, type Box, type Chip, type Panel, type Point, type Pose } from "./layout"
+import { bundles, chipTarget, clamp, holder, makePose, panelTop, stageHeight, related, SLOT_GAP, type Box, type Chip, type Panel, type Point, type Pose, type SlotRoom } from "./layout"
 import { itemId, itemKeyOf, itemPath, pathTo } from "./model"
 import type { ZoomGraph } from "./types"
 
@@ -31,7 +31,24 @@ export interface ZoomView {
   height: number
   /** The stage's own width, which picks the layout. */
   width: number
+  /** Outlines of the marked place, on the stage. */
+  marked: Rect[]
+  /** Chips of the proposed and just filed tickets drawn. */
+  tags: (Rect & { key: string; text: string })[]
+  /** Where the host's slot goes, when its place is drawn. */
+  slot: Rect | null
 }
+export interface Rect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** A slot under a narrow panel is still this wide. */
+const SLOT_WIDTH = 280
+/** A marked box smaller than this is outlined at this size. */
+const SMALLEST_MARK = 10
 
 /** What one input, the wheel or a touch pinch, has gathered toward a step under reduced motion. */
 interface Gesture {
@@ -40,6 +57,8 @@ interface Gesture {
   at: Point
 }
 const gesture = (): Gesture => ({ stepped: 0, took: false, at: [0, 0] })
+
+export const inSlot = (target: EventTarget | null) => target instanceof Element && target.closest("[data-zoom-slot]") !== null
 
 const lerp = (a: number, b: number, u: number) => a + (b - a) * u
 const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
@@ -100,6 +119,11 @@ export class ZoomController {
   private grown = false
   private stageTop = 0
   private dead = false
+  /** A node id, or `t:KEY`, the host wants pointed out. */
+  private marking = ""
+  private slot: SlotRoom | null = null
+  /** The stage's height with the slot's room. */
+  private full = 0
 
   private canvas: HTMLCanvasElement
   private stage: HTMLElement
@@ -131,8 +155,13 @@ export class ZoomController {
     const keep = this.path.slice(0, this.level + 1)
     const gone = keep.findIndex((id) => (itemKeyOf(id) === null ? !graph.nodes.has(id) : !graph.items.has(itemKeyOf(id)!)))
     this.path = gone < 0 ? keep : gone === 0 ? [graph.root] : keep.slice(0, gone)
+    // A ticket that moved to another group keeps its page.
+    const open = itemKeyOf(keep[keep.length - 1]!)
+    const under = graph.nodes.get(keep[keep.length - 2]!)
+    if (open !== null && graph.items.has(open) && !under?.items.includes(open)) this.path = itemPath(graph, open, keep)
     this.depth = this.path.length - 1
     this.anim = null
+    const picked = this.selected
     this.selected = this.hover = null
     // What a gesture gathered on the old node set does not carry into the new one. A wheel
     // gesture keeps its marks, and the timers that end it.
@@ -146,6 +175,32 @@ export class ZoomController {
     }
     this.poses.clear()
     this.resize()
+    // The pick stays where the new set still draws it.
+    this.selected = picked
+    this.selected = this.repick()
+    this.emit()
+  }
+
+  /** Points out a place or `t:KEY`; an empty string points out nothing. */
+  mark(id: string) {
+    if (id === this.marking) return
+    this.marking = id
+    this.emit()
+  }
+
+  /** Keeps `height` free under `place` for a host's content. */
+  makeRoom(slot: SlotRoom | null) {
+    if (slot?.place === this.slot?.place && slot?.height === this.slot?.height) return
+    this.slot = slot
+    this.poses.clear()
+    this.resize()
+    this.selected = this.repick()
+    this.emit()
+  }
+
+  /** The ids from the root to the place on screen. */
+  get place(): string[] {
+    return this.path.slice(0, this.level + 1)
   }
 
   restyle() {
@@ -177,17 +232,20 @@ export class ZoomController {
       : Math.round(clamp(window.innerHeight - this.stageTop - 130, 520, 900))
     const H = stageHeight(this.graph, focus.id, W, base, this.phone)
     this.grown = H > base
-    if (W !== this.W || H !== this.H) {
-      this.W = W
-      this.H = H
+    const resized = W !== this.W || H !== this.H
+    if (resized) this.poses.clear()
+    this.W = W
+    this.H = H
+    const full = this.pose(this.canvasLevel).height
+    if (resized || full !== this.full) {
+      this.full = full
       // A very tall stage draws at a lower density rather than not at all.
-      const dpr = Math.min(2, window.devicePixelRatio || 1, MAX_BITMAP / W, MAX_BITMAP / H)
+      const dpr = Math.min(2, window.devicePixelRatio || 1, MAX_BITMAP / W, MAX_BITMAP / full)
       this.canvas.width = Math.floor(W * dpr)
-      this.canvas.height = Math.floor(H * dpr)
+      this.canvas.height = Math.floor(full * dpr)
       this.canvas.style.width = `${W}px`
-      this.canvas.style.height = `${H}px`
+      this.canvas.style.height = `${full}px`
       this.painter.g?.setTransform(dpr, 0, 0, dpr, 0, 0)
-      this.poses.clear()
       this.selected = this.repick()
       this.hover = null
     }
@@ -233,7 +291,7 @@ export class ZoomController {
     const focus = this.path[i]!
     let P = this.poses.get(focus)
     if (!P) {
-      P = makePose(this.graph, focus, this.W, this.H, this.phone, this.painter.measure)
+      P = makePose(this.graph, focus, this.W, this.H, this.phone, this.painter.measure, this.slot ?? undefined)
       this.poses.set(focus, P)
       if (this.poses.size > 30) this.poses.delete(this.poses.keys().next().value!)
     }
@@ -241,8 +299,48 @@ export class ZoomController {
   }
 
   private emit() {
-    this.onView({ path: this.path.slice(0, this.level + 1), settled: !this.anim && this.depth === this.level, selected: this.selected, height: this.H, width: this.W })
+    const settled = !this.anim && this.depth === this.level
+    this.onView({ path: this.place, settled, selected: this.selected, height: this.full || this.H, width: this.W, ...this.overlays(settled) })
     this.ask()
+  }
+
+  /** What the host's marks look like on the level at rest. An item's page covers them all. */
+  private overlays(settled: boolean): Pick<ZoomView, "marked" | "tags" | "slot"> {
+    const none = { marked: [], tags: [], slot: null }
+    if (!settled || !this.W || this.atItem) return none
+    const P = this.pose(this.level)
+    const rect = ({ x, y, w, h }: Rect): Rect => ({ x, y, w, h })
+    const tags = P.boxes
+      .filter((b) => b.item.proposed)
+      .map((b) => ({ ...rect(b), key: `${b.panel}|${b.item.key}`, text: b.item.proposed === "new" ? "New" : `Filed ${b.item.name}` }))
+    const whole: Rect = { x: 0, y: 0, w: this.W, h: this.full }
+    const panelOf = (place: string) => {
+      const id = holder(this.graph, place, (n) => n !== P.focus && P.by.has(n))
+      return id ? P.by.get(id)! : null
+    }
+    let marked: Rect[] = []
+    const key = itemKeyOf(this.marking)
+    if (key !== null)
+      marked = P.boxes
+        .filter((b) => b.item.key === key)
+        .map((b) => ({ x: b.x, y: b.y, w: Math.max(SMALLEST_MARK, b.w), h: Math.max(SMALLEST_MARK, b.h) }))
+    else if (this.marking === P.focus) marked = [whole]
+    else {
+      const p = panelOf(this.marking)
+      if (p) marked = [rect(p)]
+    }
+    let slot: Rect | null = null
+    if (this.slot) {
+      const p = panelOf(this.slot.place)
+      if (p || this.slot.place === P.focus) {
+        const w = Math.min(this.W, Math.max(SLOT_WIDTH, p?.w ?? this.W - P.gutter))
+        const x = clamp(p?.x ?? P.gutter, 0, this.W - w)
+        // Under the whole row of its panel; under the drawing for the open place.
+        const y = (p ? p.y + p.h : this.full - this.slot.height - SLOT_GAP * 2) + SLOT_GAP
+        slot = { x, y, w, h: this.slot.height }
+      }
+    }
+    return { marked, tags, slot }
   }
 
   private ask() {
@@ -279,7 +377,7 @@ export class ZoomController {
   private arrived() {
     if (this.depth === this.level) this.path.length = this.level + 1
     const focus = this.path[this.canvasLevel]!
-    if (this.phone || this.grown || stageHeight(this.graph, focus, this.W, this.H, this.phone) > this.H) this.resize()
+    if (this.phone || this.grown || this.slot || stageHeight(this.graph, focus, this.W, this.H, this.phone) > this.H) this.resize()
     else this.emit()
   }
 
@@ -385,7 +483,7 @@ export class ZoomController {
     }
     if (!node.children.length) {
       const b = this.hitBox(P, x ?? this.W / 2, y ?? this.H / 2, this.W)
-      return b ? itemId(b.item.key) : null
+      return b && !b.item.noPage ? itemId(b.item.key) : null
     }
     if (x === undefined) return P.panels[0]?.id ?? null
     return this.panelAt(P, x, y!)?.id ?? null
@@ -430,6 +528,7 @@ export class ZoomController {
     if (key !== null) {
       // A box too small to aim at opens its group instead.
       if (h.box && h.box.w < 8 && focus.children.length && h.panel) return this.push(h.panel.id)
+      if (this.graph.items.get(key)?.noPage) return
       const under = this.path.slice(0, this.level + 1)
       if (h.panel && h.panel.id !== focus.id) under.push(h.panel.id)
       return this.jump(itemPath(this.graph, key, under), true)
@@ -444,7 +543,9 @@ export class ZoomController {
   /** Travel to a node or an item from outside the canvas. */
   travel(id: string) {
     const key = itemKeyOf(id)
-    this.jump(key === null ? pathTo(this.graph, id) : itemPath(this.graph, key, this.path.slice(0, this.level + 1)))
+    if (key === null) return this.jump(pathTo(this.graph, id))
+    const item = this.graph.items.get(key)
+    if (item && !item.noPage) this.jump(itemPath(this.graph, key, this.place))
   }
 
   openSelected() {
@@ -603,13 +704,15 @@ export class ZoomController {
   }
 
   wheel = (e: WheelEvent) => {
+    // The host's slot keeps its own scrolling.
+    if (inSlot(e.target)) return
     const unit = e.deltaMode === 1 ? WHEEL_LINE : e.deltaMode === 2 ? WHEEL_PAGE : 1
     const d = -clamp(e.deltaY * unit, -160, 160) * (e.ctrlKey ? 0.012 : 0.0032)
     // On an item's page a plain wheel scrolls; only a pinch (ctrl) zooms.
     // Part way through a zoom is not yet on the page.
     const onPage = this.atItem && this.depth === this.level
     // A stage taller than the window scrolls the same way, to reach what is below.
-    const tall = this.depth === this.level && this.H > window.innerHeight
+    const tall = this.depth === this.level && this.full > window.innerHeight
     // A plain wheel ends a pinch, so two short pinches never add up to leaving.
     if (!e.ctrlKey) this.endBurst()
     if (!d || ((onPage || tall) && !e.ctrlKey)) return
@@ -706,7 +809,7 @@ export class ZoomController {
     const g = this.painter.g
     if (!g) return
     const { painter, W, H, phone } = this
-    g.clearRect(0, 0, W, H)
+    g.clearRect(0, 0, W, Math.max(H, this.full))
     const i = Math.floor(this.depth + 1e-6)
     const f = this.depth - i
     const atItem = itemKeyOf(this.path[i]!) !== null

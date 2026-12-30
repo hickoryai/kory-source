@@ -13,6 +13,8 @@
   --pz-late: var(--destructive);
   /* Never the attention amber. */
   --pz-idle: var(--destructive);
+  /* The highlight of the place a host points out. */
+  --pz-mark: var(--attention);
   --pz-age0: #006d77;
   --pz-age1: #2a8f98;
   --pz-age2: #6fb3ba;
@@ -54,8 +56,22 @@
   }
 }
 
+.plan-zoom .pz-marked {
+  border: 2px solid var(--pz-mark);
+  border-radius: 6px;
+  box-shadow: 0 0 6px 1px color-mix(in srgb, var(--pz-mark) 35%, transparent);
+  animation: pz-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes pz-pulse {
+  50% {
+    box-shadow: 0 0 11px 3px color-mix(in srgb, var(--pz-mark) 45%, transparent);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .plan-zoom *,
+  .plan-zoom .pz-marked,
   .plan-zoom canvas.pz-leap {
     animation: none;
     transition: none;

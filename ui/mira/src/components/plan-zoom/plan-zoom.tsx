@@ -3,20 +3,22 @@
  * A host gives it a width and nothing else: the layout follows that width, and
  * the side list is drawn inside the engine.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import type { PlanGraph } from "@/lib/api/plan-graph"
 import { cn } from "@/lib/utils"
 
-import { ZoomController, type SheetRequest, type ZoomView } from "./controller"
+import { inSlot, ZoomController, type SheetRequest, type ZoomView } from "./controller"
 import { DecisionRows, MoreRows, SHEET_ROWS } from "./decision-rows"
 import { chipTarget, itemsFor } from "./layout"
+import { Legend } from "./legend"
+import { withProposed } from "./proposed"
 import { TravelContext } from "./travel"
 import { useVisibleSlice } from "./visible-slice"
-import { AGE_BANDS, countStates, decisionsOf, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
-import { BANDS, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
+import { countStates, decisionsOf, filed, HEALTH, healthOf, itemKeyOf, itemsOf, many, olderCount, olderWords, STATE_MARK, STATE_ORDER } from "./model"
+import { BANDS, type ProposedTicket, type ZoomGraph, type ZoomItem, type ZoomNode } from "./types"
 import "./plan-zoom.css"
 
 export interface PlanZoomProps {
@@ -29,26 +31,40 @@ export interface PlanZoomProps {
   beyond?: () => void
   /** Open the older finished work of a quiet group. */
   onOlder?: (id: string) => void
-  /** A node or item to travel to, once for each `startVisit` that asks for it. */
+  /** Where to start: a node or `t:KEY`, travelled to once for each `startVisit` that asks for it. */
   start?: string
   startVisit?: string
   /** What the decision list shows of each decision, by id. */
   decisions?: PlanGraph["decision_rows"]
+  /** The engine's controller, to steer it from outside; null when the engine goes. Read at mount. */
+  onController?: (controller: ZoomController | null) => void
+  /** A node id or `t:KEY` to point out, with the usual highlight and a faint pulse. */
+  mark?: string
+  /** Tickets to draw at a place before, and just after, the host files them. */
+  proposed?: ProposedTicket[]
+  /** Host content kept under one place. */
+  slot?: { place: string; content: ReactNode }
 }
 
-const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
-
-const SWATCH_WASH = { 1: 10, 2: 22, 3: 100 }
+/** A slot is this wide until its place is drawn, so that it can be measured. */
+const SLOT_MEASURE = 280
 
 /** An engine narrower than this keeps its header to one row of path and one of status. */
 const NARROW_HEADER = 480
 
-export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, startVisit, decisions }: PlanZoomProps) {
+export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, start, startVisit, decisions, onController, mark, proposed, slot }: PlanZoomProps) {
+  // By value: a host that builds the list on each render must not replace the node set each time.
+  const asked = JSON.stringify(proposed ?? [])
+  const graph = useMemo(() => withProposed(read, JSON.parse(asked) as ProposedTicket[]), [read, asked])
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const controller = useRef<ZoomController | null>(null)
-  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560, width: 0 })
+  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560, width: 0, marked: [], tags: [], slot: null })
+  const [slotBox, setSlotBox] = useState<HTMLDivElement | null>(null)
+  const [slotHeight, setSlotHeight] = useState(0)
+  const slotPlace = slot && graph.nodes.has(slot.place) ? slot.place : undefined
+  const exposed = useRef(onController)
   const [sheet, setSheet] = useState<SheetRequest | null>(null)
   // Where focus goes back to when the side list closes.
   const opener = useRef<HTMLElement | null>(null)
@@ -69,6 +85,8 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
     const c = new ZoomController(canvas.current!, stage.current!, graph, setView, openSheet)
     controller.current = c
     c.resize()
+    const expose = exposed.current
+    expose?.(c)
     const resize = () => c.resize()
     window.addEventListener("resize", resize)
     const sized = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null
@@ -86,11 +104,24 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
       sized?.disconnect()
       themed.disconnect()
       c.destroy()
+      expose?.(null)
     }
     // A new node set goes to the same controller below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => controller.current?.setGraph(graph), [graph])
+  useEffect(() => controller.current?.mark(mark ?? ""), [mark])
+  useLayoutEffect(() => {
+    if (!slotBox) return
+    const measure = () => setSlotHeight(slotBox.offsetHeight)
+    measure()
+    const sized = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
+    sized?.observe(slotBox)
+    return () => sized?.disconnect()
+  }, [slotBox])
+  useEffect(() => {
+    controller.current?.makeRoom(slotPlace ? { place: slotPlace, height: slotHeight } : null)
+  }, [slotPlace, slotHeight])
   useEffect(() => {
     if (start) controller.current?.travel(start)
   }, [start, startVisit])
@@ -152,7 +183,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const el = e.target as HTMLElement
-    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return
+    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || inSlot(el)) return
     if (!controller.current?.key(e.key, el === canvas.current)) return
     e.preventDefault()
     // A key that leaves an item's page takes focus back to the canvas.
@@ -160,13 +191,15 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
   }
 
   const counts = countStates(items)
+  const tickets = filed(items).length
   const health = node ? (node.status ?? HEALTH[healthOf(node, items, graph.asOf)]) : null
   const selected = view.selected && itemKey === null ? view.selected : null
   // The group whose lists have buttons: the picked one, else the open one.
   const picked = selected ? graph.nodes.get(selected.id) : undefined
   const listed = itemKey === null ? (picked ?? node) : undefined
   // The open group itself can be picked; there is nothing further to open.
-  const openable = selected !== null && selected.id !== here
+  const pickedKey = selected ? itemKeyOf(selected.id) : null
+  const openable = selected !== null && selected.id !== here && !(pickedKey !== null && graph.items.get(pickedKey)?.noPage)
   // The legend's words for the picked box's flag; a count of flags has its own.
   const flag = selected ? picked?.flag : undefined
   const flagWords = (flag?.strength && graph.flags?.find((f) => f.tone === flag.tone && f.strength === flag.strength)?.word) || flag?.word
@@ -174,7 +207,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
     ? `${titleOf(selected.id)}.${flagWords ? ` ${flagWords}.` : ""}${openable ? " Press Enter to open." : ""}`
     : item
       ? titleOf(here)
-      : `${node?.title ?? ""}, ${many(items.length, "ticket")}`
+      : `${node?.title ?? ""}, ${many(tickets, "ticket")}`
 
   return (
     <div className="plan-zoom relative min-w-0 space-y-1.5" ref={root} onKeyDown={onKeyDown} data-zoom-narrow={narrow || undefined}>
@@ -214,7 +247,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
               <span className="font-semibold" style={{ color: `var(--pz-${node.flag.tone})` }}>{node.flag.mark} {node.flag.word}</span>
             )}
             <span className="text-muted-foreground">
-              {many(items.length, "ticket")}
+              {many(tickets, "ticket")}
               {STATE_ORDER.filter((s) => counts[s]).map((s) => ` · ${STATE_MARK[s].mark} ${counts[s].toLocaleString("en-US")} ${STATE_MARK[s].word}`)}
               {node?.leftOut ? ` · ${node.leftOutAtLeast ? "at least " : ""}${many(node.leftOut, "older finished ticket")} not shown` : ""}
             </span>
@@ -227,7 +260,8 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
         ref={stage}
         className="relative w-full"
         style={{ height: view.height }}
-        onPointerDown={(e) => controller.current?.pointerDown(e.nativeEvent)}
+        // A press in the host's slot is not the canvas's. A release there still ends a canvas press.
+        onPointerDown={(e) => !inSlot(e.target) && controller.current?.pointerDown(e.nativeEvent)}
         onPointerMove={(e) => controller.current?.pointerMove(e.nativeEvent)}
         onPointerUp={(e) => controller.current?.pointerUp(e.nativeEvent)}
         onPointerCancel={(e) => controller.current?.pointerUp(e.nativeEvent)}
@@ -239,6 +273,33 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
           role="application"
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
         />
+        {mark && view.marked.map((r, i) => (
+          <div key={i} className="pz-marked pointer-events-none absolute" data-zoom-mark style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
+            {i === 0 && <span className="sr-only">Pointed out: {titleOf(mark)}</span>}
+          </div>
+        ))}
+        {view.tags.map((t) => (
+          <span
+            key={t.key}
+            data-zoom-tag
+            className="pointer-events-none absolute z-10 max-w-[160px] truncate rounded-[4px] border bg-popover px-1 text-[10.5px] leading-[15px] font-semibold whitespace-nowrap"
+            // Above a small box so it stays seen, astride the edge of a card; kept on the stage.
+            style={{ left: `min(${t.x + 2}px, calc(100% - ${t.text.length * 7 + 10}px))`, top: Math.max(0, t.y - (t.w > 40 ? 8 : 17)) }}
+          >
+            {t.text}
+          </span>
+        ))}
+        {slot && slotPlace && (
+          <div
+            key={slotPlace}
+            ref={setSlotBox}
+            data-zoom-slot={slotPlace}
+            className="absolute overflow-hidden"
+            style={{ left: view.slot?.x ?? 0, top: view.slot?.y ?? 0, width: view.slot?.w ?? SLOT_MEASURE, visibility: view.slot ? undefined : "hidden" }}
+          >
+            {slot.content}
+          </div>
+        )}
         {item && view.settled && (
           <div key={item.key} ref={handBack} className="@container absolute inset-0 overflow-auto rounded-[6px] border bg-card" data-zoom-item={item.key}>
             <TravelContext value={travel}>{renderItem(item)}</TravelContext>
@@ -261,44 +322,7 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
 
       {listed && <GroupLists node={listed} items={itemsOf(graph, listed)} open={openSheet} older={onOlder} />}
 
-      <div className="flex flex-wrap gap-x-3.5 gap-y-1 rounded-[6px] border bg-card px-2.5 py-2 text-[11.5px]" aria-label="Legend">
-        {STATE_ORDER.map((s) => (
-          <span key={s} className="inline-flex items-center gap-1.5">
-            <i
-              className="inline-block size-[11px] rounded-[2px]"
-              style={
-                s === "todo"
-                  ? { border: `1.5px solid var(--pz-${SWATCH[s]})` }
-                  : { background: `var(--pz-${SWATCH[s]})`, opacity: s === "done" ? 0.55 : s === "canceled" ? 0.35 : 1 }
-              }
-            />
-            {STATE_MARK[s].mark} {STATE_MARK[s].word}
-          </span>
-        ))}
-        {graph.flags?.map((f) => (
-          <span key={f.word} className="inline-flex items-center gap-1.5">
-            {f.strength && (
-              <i
-                className="inline-block h-[12px] w-[14px] rounded-[2px]"
-                style={{ border: `${f.strength}px solid var(--pz-${f.tone})`, background: `color-mix(in srgb, var(--pz-${f.tone}) ${SWATCH_WASH[f.strength]}%, transparent)` }}
-              />
-            )}
-            {f.mark} {f.word}
-          </span>
-        ))}
-        {[...graph.nodes.values()].some((n) => n.quiet) && <span className="text-muted-foreground">Muted panel: no work in the time window.</span>}
-        {loose && (
-          <span className="flex basis-full flex-wrap gap-x-3.5 gap-y-1">
-            <span className="text-muted-foreground">{unplaced}, by age:</span>
-            {AGE_BANDS.map(([, words], i) => (
-              <span key={words} className="inline-flex items-center gap-1.5">
-                <i className="inline-block size-[11px] rounded-[2px]" style={{ background: `var(--pz-age${i})` }} />
-                {words}
-              </span>
-            ))}
-          </span>
-        )}
-      </div>
+      <Legend graph={graph} loose={loose} unplaced={unplaced} pointing={Boolean(mark)} />
 
       <div ref={setDrawer} className="pointer-events-none absolute inset-y-0 right-0 z-20 !mt-0 w-full max-w-[400px] [clip-path:inset(0_0_0_-3rem)]" />
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>
