@@ -3,6 +3,7 @@ supports repo + search filtering."""
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -14,6 +15,7 @@ from mira.core.repository_control import RepositoryKey
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import core
+from mira.index.review_window import ReviewWindow
 from mira.index.store import IndexStore
 from tests.server_db import BACKENDS, fresh_database
 
@@ -564,6 +566,42 @@ def test_timing_uses_the_exact_local_day(patched_db):
         ("1970-01-01", 1, 1000, 1000, 10_000, {"kind-1": 1}),
         ("1970-01-02", 1, 2000, 2000, 20_000, {"kind-2": 1}),
     ]
+
+
+def test_timing_just_before_midnight_stays_on_the_day(patched_db):
+    at = math.nextafter(86400.0, 0.0)
+    patched_db.register_repo("acme", "web")
+    _round(AutoReviewStore(patched_db), 1, "posted", at - 10, at)
+    with closing(IndexStore.open("acme", "web")) as store:
+        event = store.record_review(1, "Example", "", 1, 0, 1, duration_ms=1000, created_at=at)
+        store.add_review_comments(event.id, 1, "", [{"category": "bug"}])
+    first, second = core.get_timeseries(start=0, end=2 * 86400, timezone="UTC")
+    assert (first.date, first.reviews, first.categories) == ("1970-01-01", 1, {"bug": 1})
+    assert (first.p95_review_ms, first.p95_wait_ms) == (1000, 10_000)
+    assert (second.reviews, second.p95_review_ms, second.p95_wait_ms) == (0, None, None)
+
+
+def test_dated_totals_and_p95_read_the_reviews_once(patched_db, monkeypatch):
+    patched_db.register_repo("acme", "web")
+    with closing(IndexStore.open("acme", "web")) as store:
+        for second in range(20):
+            store.record_review(
+                second, "Example", "", 0, 0, 0, duration_ms=second * 1000, created_at=second + 1
+            )
+    queries = []
+    original = ReviewWindow.__init__
+
+    def traced(self, fetch, *args, **kwargs):
+        def run(sql, params):
+            queries.append(sql)
+            return fetch(sql, params)
+
+        original(self, run, *args, **kwargs)
+
+    monkeypatch.setattr(ReviewWindow, "__init__", traced)
+    [point] = core.get_timeseries(start=0, end=86400, timezone="UTC")
+    assert (point.reviews, point.avg_review_ms, point.p95_review_ms) == (20, 9500, 18_000)
+    assert len([sql for sql in queries if "review_comments" not in sql]) == 1
 
 
 @pytest.mark.parametrize("kind", BACKENDS)

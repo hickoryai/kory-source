@@ -49,22 +49,25 @@ class ReviewWindow:
         # SQLite truncates positive timestamps, PostgreSQL rounds integer casts.
         return self.whole.format(f"e.created_at / {seconds}")
 
-    def slots(self, seconds: int = 900) -> list[ReviewSlot]:
+    def slots(self) -> list[ReviewSlot]:
+        """Totals for each quarter hour."""
         rows = self.fetch(
-            f"SELECT {self._slot(seconds)}, COUNT(*), SUM(comments_posted), SUM(blockers), "  # noqa: S608
+            f"SELECT {self._slot(900)}, COUNT(*), SUM(comments_posted), SUM(blockers), "  # noqa: S608
             "SUM(warnings), SUM(suggestions), SUM(files_reviewed), SUM(lines_changed), "
             f"SUM(tokens_used), SUM(duration_ms) FROM review_events e WHERE {self.where} GROUP BY 1",
             self.params,
         )
-        return [ReviewSlot(int(slot) * seconds, *map(int, values)) for slot, *values in rows]
+        return [ReviewSlot(int(slot) * 900, *map(int, values)) for slot, *values in rows]
 
-    def durations(self) -> list[tuple[float, int]]:
-        """Exact time and duration in ms of each review."""
+    def reviews(self) -> list[ReviewSlot]:
+        """One slot for each review, at its whole second."""
         rows = self.fetch(
-            f"SELECT e.created_at, duration_ms FROM review_events e WHERE {self.where}",  # noqa: S608
+            f"SELECT {self._slot(1)}, 1, comments_posted, blockers, warnings, suggestions, "  # noqa: S608
+            "files_reviewed, lines_changed, tokens_used, duration_ms "
+            f"FROM review_events e WHERE {self.where}",
             self.params,
         )
-        return [(float(created), int(duration)) for created, duration in rows]
+        return [ReviewSlot(*map(int, row)) for row in rows]
 
     def categories(self, seconds: int = 900) -> list[tuple[int, str, int]]:
         # Event categories are deduplicated. Count the actual comment rows separately

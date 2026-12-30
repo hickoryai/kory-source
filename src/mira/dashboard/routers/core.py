@@ -173,12 +173,11 @@ def _metrics(window: Dates, period: str, fill: bool = True):
     durations: dict[str, int] = {}
     review_times: dict[str, list[float]] = {}
     files = 0
-    # A local day starts on a whole second, but not always on a quarter hour.
-    slot_seconds = 1 if fill else 900
     for platform, owner, repo in sorted(_review_repos()):
         with closing(IndexStore.open(owner, repo, platform=platform, strict=True)) as store:
             reviews = store.review_window(window.start, window.end)
-            for slot in reviews.slots(slot_seconds):
+            # A local day starts on a whole second, but not always on a quarter hour.
+            for slot in reviews.reviews() if fill else reviews.slots():
                 last_sample = max(last_sample, slot.timestamp)
                 key = bucket(window.day(slot.timestamp), period)
                 point = points.setdefault(key, TimeSeriesPoint(date=key))
@@ -191,18 +190,14 @@ def _metrics(window: Dates, period: str, fill: bool = True):
                 point.tokens_used += slot.tokens
                 durations[key] = durations.get(key, 0) + slot.duration
                 files += slot.files
-            if fill:
-                for timestamp, duration in reviews.durations():
-                    key = bucket(window.day(timestamp), period)
-                    review_times.setdefault(key, []).append(duration)
-            for timestamp, category, count in reviews.categories(slot_seconds):
+                if fill:
+                    review_times.setdefault(key, []).append(slot.duration)
+            for timestamp, category, count in reviews.categories(1 if fill else 900):
                 point = points[bucket(window.day(timestamp), period)]
                 point.categories[category] = point.categories.get(category, 0) + count
     if fill:
         for key, times in review_times.items():
-            points.setdefault(key, TimeSeriesPoint(date=key)).p95_review_ms = percentile(
-                times, 0.95
-            )
+            points[key].p95_review_ms = percentile(times, 0.95)
         waits: dict[str, list[float]] = {}
         queue = AutoReviewStore(_api._app_db)
         for timestamp, seconds in queue.wait_samples(window.start, window.end):
