@@ -783,6 +783,27 @@ it("Next rechecks the stored path if the surviving edge moves between reads", as
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it("Previous rechecks the stored path of a boundary found by key", async () => {
+  const list = range(0, 250).map(indexed)
+  const anchors = serve(list)
+  await openAt(200, 250)
+  const edge = list[200]
+  const copies = list.slice(200).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  const adjacent = { ...edge, path: "copy/adjacent.py" }
+  list.splice(0, 60)
+  list.splice(150, 1)
+  list.splice(140, 0, ...copies, indexed(1000))
+  anchors.mockClear()
+  anchors.mockImplementation(async (limit, offset) => {
+    if (anchors.mock.calls.length === 2) list.splice(191, 0, adjacent)
+    return { items: list.slice(offset, offset + limit), total: list.length }
+  })
+  await turn("Previous")
+  expect(screen.queryAllByText(/^example\/widget /).at(-1)?.textContent).toContain(adjacent.path)
+  expect(shown().slice(-2)).toEqual([1000, 200])
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)
