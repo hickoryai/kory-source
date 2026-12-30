@@ -384,7 +384,7 @@ function Section({ data, all, onPerson, onBack }: SectionProps) {
           )
         })}
         {!data.next_items.length && (
-          <p className="quiet pad-x">{data.items.length ? "Every item is in use." : `Assign an ${TOP} to ${name} to fill this list.`}</p>
+          <p className="quiet pad-x">{data.items.length ? "Every item is in use." : `Assign an open roadmap item to ${name} to fill this list.`}</p>
         )}
       </div>
       <div className="card tb">

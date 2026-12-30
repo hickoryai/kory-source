@@ -147,7 +147,7 @@ and neither does being a dashboard admin.
 
 | Change | Who |
 |---|---|
-| Owner of an item or of a sub initiative | The leader, or the sponsor of its initiative. |
+| Owner of an item or of a sub initiative | The leader, or the sponsor of the top-level initiative that contains the item or sub initiative. |
 | Sponsor of an initiative | The leader. |
 | Item date | Owner side. A reason is required. |
 | Milestone date | The leader. A reason is required. |
