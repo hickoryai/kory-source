@@ -542,7 +542,7 @@ def test_timing_p95_ranks_individual_times_across_repositories(patched_db):
     assert (week.p95_review_ms, week.p95_wait_ms) == (20_000, 20_000)
 
 
-def test_timing_p95_uses_the_exact_local_day(patched_db):
+def test_timing_uses_the_exact_local_day(patched_db):
     # Monrovia's day began at 00:44:30 UTC in 1970, inside a quarter hour.
     midnight = 86400 + 44 * 60 + 30
     queue = AutoReviewStore(patched_db)
@@ -550,20 +550,24 @@ def test_timing_p95_uses_the_exact_local_day(patched_db):
     for number, at in ((1, midnight - 1), (2, midnight + 1)):
         _round(queue, number, "posted", at - number * 10, at)
         with closing(IndexStore.open("acme", "web")) as store:
-            store.record_review(
-                number, "Example", "", 0, 0, 0, duration_ms=number * 1000, created_at=at
+            event = store.record_review(
+                number, "Example", "", 1, 0, 1, duration_ms=number * 1000, created_at=at
             )
+            store.add_review_comments(event.id, number, "", [{"category": f"kind-{number}"}])
     points = core.get_timeseries(
         start=midnight - 86400, end=midnight + 86400, timezone="Africa/Monrovia"
     )
-    assert [(p.date, p.p95_review_ms, p.p95_wait_ms) for p in points] == [
-        ("1970-01-01", 1000, 10_000),
-        ("1970-01-02", 2000, 20_000),
+    assert [
+        (p.date, p.reviews, p.avg_review_ms, p.p95_review_ms, p.p95_wait_ms, p.categories)
+        for p in points
+    ] == [
+        ("1970-01-01", 1, 1000, 1000, 10_000, {"kind-1": 1}),
+        ("1970-01-02", 1, 2000, 2000, 20_000, {"kind-2": 1}),
     ]
 
 
 @pytest.mark.parametrize("kind", BACKENDS)
-def test_wait_samples_skip_excluded_repositories_in_the_query(kind, tmp_path):
+def test_wait_samples_skip_disabled_repositories(kind, tmp_path):
     with nullcontext(str(tmp_path / "app.db")) if kind == "sqlite" else fresh_database(kind) as url:
         db = AppDatabase(url=url, admin_password="admin")
         assert db._backend == kind
@@ -580,6 +584,15 @@ def _check_wait_samples(queue: AutoReviewStore) -> None:
     # Same name on another platform, and a repository that was never registered.
     _round(queue, 6, "posted", 100, 107, repo="Hidden", platform="gitlab")
     _round(queue, 7, "posted", 100, 109, repo="unknown")
-    hidden = {RepositoryKey("github", "acme", "hidden"), RepositoryKey("github", "acme", "other")}
-    assert sorted(queue.wait_samples(0, 500, hidden)) == [(107, 7), (109, 9)]
     assert len(queue.wait_samples(0, 500)) == 7
+    # More disabled repositories than one Postgres query can take as parameters.
+    names = ["hidden", *(f"other-{n}" for n in range(21_845))]
+    with queue._cursor() as cur:
+        for at in range(0, len(names), 1000):
+            batch = names[at : at + 1000]
+            cur.execute(
+                "INSERT INTO repository_controls (platform, owner, repo, enabled) VALUES "
+                + ", ".join(["('github', 'acme', ?, 0)"] * len(batch)),
+                tuple(batch),
+            )
+    assert sorted(queue.wait_samples(0, 500)) == [(107, 7), (109, 9)]

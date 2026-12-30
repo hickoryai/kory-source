@@ -173,10 +173,12 @@ def _metrics(window: Dates, period: str, fill: bool = True):
     durations: dict[str, int] = {}
     review_times: dict[str, list[float]] = {}
     files = 0
+    # A local day starts on a whole second, but not always on a quarter hour.
+    slot_seconds = 1 if fill else 900
     for platform, owner, repo in sorted(_review_repos()):
         with closing(IndexStore.open(owner, repo, platform=platform, strict=True)) as store:
             reviews = store.review_window(window.start, window.end)
-            for slot in reviews.slots():
+            for slot in reviews.slots(slot_seconds):
                 last_sample = max(last_sample, slot.timestamp)
                 key = bucket(window.day(slot.timestamp), period)
                 point = points.setdefault(key, TimeSeriesPoint(date=key))
@@ -193,7 +195,7 @@ def _metrics(window: Dates, period: str, fill: bool = True):
                 for timestamp, duration in reviews.durations():
                     key = bucket(window.day(timestamp), period)
                     review_times.setdefault(key, []).append(duration)
-            for timestamp, category, count in reviews.categories():
+            for timestamp, category, count in reviews.categories(slot_seconds):
                 point = points[bucket(window.day(timestamp), period)]
                 point.categories[category] = point.categories.get(category, 0) + count
     if fill:
@@ -202,9 +204,8 @@ def _metrics(window: Dates, period: str, fill: bool = True):
                 times, 0.95
             )
         waits: dict[str, list[float]] = {}
-        disabled = _api._app_db.disabled_repository_keys()
         queue = AutoReviewStore(_api._app_db)
-        for timestamp, seconds in queue.wait_samples(window.start, window.end, disabled):
+        for timestamp, seconds in queue.wait_samples(window.start, window.end):
             last_sample = max(last_sample, timestamp)
             waits.setdefault(bucket(window.day(timestamp), period), []).append(seconds * 1000)
         for key, times in waits.items():

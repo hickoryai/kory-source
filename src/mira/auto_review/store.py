@@ -35,7 +35,6 @@ from mira.auto_review import queue_metrics
 from mira.auto_review.diagnostics import validated_failure_reason
 from mira.auto_review.queue_metrics import QueueSnapshot
 from mira.auto_review.reviewer_routing import prompt_models, router_line_cut
-from mira.core.repository_control import RepositoryKey
 from mira.dashboard.db import AppDatabase
 from mira.db.write_log import write_transaction
 from mira.tracing import datadog
@@ -995,22 +994,16 @@ class AutoReviewStore:
             )
             return [StatusFinding(*row) for row in cur.fetchall()]
 
-    def wait_samples(
-        self, since: float, until: float, excluded: Collection[RepositoryKey] = ()
-    ) -> list[tuple[float, float]]:
-        """Return start time and wait seconds of each started round outside ``excluded``."""
-        skip = ""
-        if excluded:
-            # SQLite reads a list of rows only as VALUES. Keys are lower case already.
-            values = "VALUES " if self._db._backend == "sqlite" else ""
-            rows = ", ".join(["(?, ?, ?)"] * len(excluded))
-            skip = f" AND (LOWER(platform), LOWER(owner), LOWER(repo)) NOT IN ({values}{rows})"
-        names = [part for key in excluded for part in (key.platform, key.owner, key.repo)]
+    def wait_samples(self, since: float, until: float) -> list[tuple[float, float]]:
+        """Return start time and wait seconds of each round, without disabled repositories."""
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT started_at, {_WAIT_SECONDS} FROM {_REQUEST_HISTORY} AS history "
-                f"WHERE started_at >= ? AND started_at < ?{skip}",
-                (since, until, *names),
+                "WHERE started_at >= ? AND started_at < ? AND NOT EXISTS ("
+                "SELECT 1 FROM repository_controls rc WHERE rc.enabled = 0 "
+                "AND rc.platform = LOWER(history.platform) AND rc.owner = LOWER(history.owner) "
+                "AND rc.repo = LOWER(history.repo))",
+                (since, until),
             )
             return [
                 (float(start), float(wait)) for start, wait in cur.fetchall() if wait is not None
