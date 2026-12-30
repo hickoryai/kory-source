@@ -1,5 +1,5 @@
 /** The planning graph as the Roadmap zooms it: company initiative, initiative, item, epic, ticket. */
-import type { ZoomGraph, ZoomStatus } from "@/components/plan-zoom/types"
+import type { ZoomFlag, ZoomGraph, ZoomStatus } from "@/components/plan-zoom/types"
 import { rowId, type PlanEpic, type PlanGraph, type PlanRoadmap } from "@/lib/api/plan-graph"
 import { localDay } from "@/lib/date-window"
 
@@ -41,6 +41,24 @@ const WORD_STATUS: Record<string, Omit<ZoomStatus, "word">> = {
 }
 const status = (word: string | undefined): ZoomStatus | undefined =>
   word ? { word, ...(WORD_STATUS[word] ?? { mark: "○", tone: "mute" }) } : undefined
+
+const IDLE = { mark: "!", tone: "idle" } as const
+/** Idle is louder this many days before the item's date, and loudest after it. */
+const SOON_DAYS = 30
+const UNLINKED: ZoomFlag = { mark: "⌀", word: "Not linked yet", tone: "mute" }
+const IDLE_LEGEND: ZoomFlag[] = [
+  { ...IDLE, word: "Idle: linked work, none open", strength: 1 },
+  { ...IDLE, word: `Idle, due within ${SOON_DAYS} days`, strength: 2 },
+  { ...IDLE, word: "Idle, past its date", strength: 3 },
+]
+
+/** The server says whether an item is idle; the date says how loud that is. */
+function itemFlag(item: Item, asOf: string): ZoomFlag | undefined {
+  if (item.unlinked) return UNLINKED
+  if (!item.idle) return undefined
+  const days = (Date.parse(item.date) - Date.parse(asOf)) / 86_400_000
+  return { ...IDLE, word: "Idle", strength: item.late_days ? 3 : days <= SOON_DAYS ? 2 : 1 }
+}
 
 /** States the server gives a finished item. */
 const FINISHED_ITEM = ["shipped", "in_use", "met"]
@@ -262,13 +280,14 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
       why: { text: [`${item.kind === "deliverable" ? "▢" : "○"} ${fmt(item.date, asOf)}`, milestone && `◇ ${milestone}`].filter(Boolean).join(" · ") },
       where,
       status: status(item.word),
+      flag: itemFlag(item, asOf),
       quiet: !held.length,
     })
     const node = nodes.get(id)!
     node.children = epicNodes(id, keys, () => where, false, epicsOf.get(item.key) ?? [])
     const boxed = new Set(keys)
     node.leftOut = hiddenRows(item.left_out, rowsOf([item]), boxed)
-    node.emptyNote = emptyNote(node.leftOut, node.children.length > 0, "No ticket linked yet")
+    node.emptyNote = item.unlinked ? UNLINKED.word : emptyNote(node.leftOut, node.children.length > 0, "No ticket to show")
     return id
   }
 
@@ -287,6 +306,7 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
     const left = hiddenRows(ini.left_out ?? 0, rowsOf(held), boxed)
     const parent = initiatives.get(ini.parent ?? "")
     const track = ini.track as { word?: string } | undefined
+    const idle = held.filter((i) => i.idle).length
     add({
       id,
       level: parent ? "initiative" : "company",
@@ -297,6 +317,7 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
       why: { text: parent ? parent.name : `${chosen!.name} roadmap` },
       where: jobChips(keys, ini.jobs),
       status: status(track?.word),
+      flag: idle ? { ...IDLE, word: `${idle} Idle` } : undefined,
       leftOut: left,
       quiet: !inWindow.size,
       emptyNote: emptyNote(left, held.some((i) => epicsOf.has(i.key)), "No ticket linked yet"),
@@ -352,5 +373,10 @@ export function roadmapGraph(read: PlanGraph, { roadmap, milestones, older, unfo
   })
 
   const detail = { ...data, tickets: [...data.tickets, ...earlier.rows] }
-  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name })) }
+  const shown = [...nodes.values()].flatMap((n) => n.flag ?? [])
+  const flags = [
+    ...(shown.some((f) => f.tone === "idle") ? IDLE_LEGEND : []),
+    ...(shown.includes(UNLINKED) ? [UNLINKED] : []),
+  ]
+  return { graph: { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, flags }, detail, folded: folded.map((i) => ({ key: i.key, name: i.name })) }
 }

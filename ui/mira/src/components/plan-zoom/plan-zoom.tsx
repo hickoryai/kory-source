@@ -27,6 +27,8 @@ export interface PlanZoomProps {
 
 const SWATCH: Record<string, string> = { progress: "doing", review: "review", todo: "todo", done: "done", canceled: "todo" }
 
+const SWATCH_WASH = { 1: 10, 2: 22, 3: 100 }
+
 export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoomProps) {
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
@@ -170,6 +172,9 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoom
         {health && (
           <>
             <span className="font-semibold" style={{ color: `var(--pz-${health.tone})` }}>{health.mark} {health.word}</span>
+            {node?.flag && (
+              <span className="font-semibold" style={{ color: `var(--pz-${node.flag.tone})` }}>{node.flag.mark} {node.flag.word}</span>
+            )}
             <span className="text-muted-foreground">
               {many(items.length, "ticket")}
               {STATE_ORDER.filter((s) => counts[s]).map((s) => ` · ${STATE_MARK[s].mark} ${counts[s].toLocaleString("en-US")} ${STATE_MARK[s].word}`)}
@@ -230,6 +235,17 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder }: PlanZoom
               }
             />
             {STATE_MARK[s].mark} {STATE_MARK[s].word}
+          </span>
+        ))}
+        {graph.flags?.map((f) => (
+          <span key={f.word} className="inline-flex items-center gap-1.5">
+            {f.strength && (
+              <i
+                className="inline-block h-[12px] w-[14px] rounded-[2px]"
+                style={{ border: `${f.strength}px solid var(--pz-${f.tone})`, background: `color-mix(in srgb, var(--pz-${f.tone}) ${SWATCH_WASH[f.strength]}%, transparent)` }}
+              />
+            )}
+            {f.mark} {f.word}
           </span>
         ))}
         {[...graph.nodes.values()].some((n) => n.quiet) && <span className="text-muted-foreground">Muted panel: no work in the time window.</span>}

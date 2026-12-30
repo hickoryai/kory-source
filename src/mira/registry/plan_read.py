@@ -345,6 +345,8 @@ def _roadmaps(
                         "state": z.state,
                         "word": z.word,
                         "late_days": z.late_days or None,
+                        "idle": z.idle or None,
+                        "unlinked": None if z.linked else True,
                         "date": item.due_on.isoformat(),
                         "milestone": item.milestone,
                         "jobs": jobs(view.item_ids[item_key]),

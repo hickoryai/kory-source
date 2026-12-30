@@ -42,6 +42,16 @@ export interface ZoomStatus {
   tone: string
 }
 
+/** A second mark on a box, beside its status. */
+export interface ZoomFlag {
+  mark: string
+  word: string
+  /** `idle` is drawn on the box itself; `mute` is said in words only. */
+  tone: "idle" | "mute"
+  /** How loud the box's edge and header are. Without it the flag is text only. */
+  strength?: 1 | 2 | 3
+}
+
 export interface ZoomNode {
   id: string
   /** Key into the level list. */
@@ -69,6 +79,7 @@ export interface ZoomNode {
   /** Shown in the What band when the node holds nothing. */
   emptyNote?: string
   status?: ZoomStatus
+  flag?: ZoomFlag
   /** No work inside the time window: drawn muted. `leftOut` of it can then be opened. */
   quiet?: boolean
 }
@@ -86,6 +97,8 @@ export interface ZoomGraph {
   levels: ZoomLevel[]
   /** When the node set was read, epoch seconds. */
   asOf: number
+  /** Legend entries of this node set's flags. */
+  flags?: ZoomFlag[]
 }
 
 export type BandKey = "why" | "what" | "where" | "how"

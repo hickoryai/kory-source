@@ -11,6 +11,8 @@
   --pz-todo: var(--state-idle);
   --pz-stall: var(--attention);
   --pz-late: var(--destructive);
+  /* Never the attention amber. */
+  --pz-idle: var(--destructive);
   --pz-age0: #006d77;
   --pz-age1: #2a8f98;
   --pz-age2: #6fb3ba;

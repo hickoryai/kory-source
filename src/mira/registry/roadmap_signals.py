@@ -48,6 +48,8 @@ class Links:
     works: set[str] = field(default_factory=set)  # work item ids
     pulls: list[dict] = field(default_factory=list)  # repo, number, url, state, deployed_at, works
     ticket_flying: bool = False  # linked work is in progress or in review
+    ticket_linked: bool = False  # linked work that is not retired
+    ticket_open: bool = False  # linked work that is neither done nor canceled
     session: bool = False  # a live agent session works on it
     held: bool = False  # unreleased work in a switched-off repository keeps it from shipping
     off_released: float = 0.0  # the last release there, which still dates a shipment
@@ -119,15 +121,16 @@ def links(
         works = {row_id: own[row_id] | below[row_id].keys() for row_id in items}
     every = set().union(*works.values()) if works else set()
     status = _work_status_sql("w.")
-    flying = {
-        r[0]
-        for r in _select(
+    stands = dict(
+        _select(
             db,
-            "SELECT w.id FROM registry_work w WHERE w.status <> 'retired' "  # noqa: S608
-            f"AND {status} IN ('progress', 'review') AND w.id IN ({{marks}})",
+            f"SELECT w.id, {status} FROM registry_work w "  # noqa: S608
+            "WHERE w.status <> 'retired' AND w.id IN ({marks})",
             every,
         )
-    }
+    )
+    flying = {work for work, group in stands.items() if group in ("progress", "review")}
+    unfinished = {work for work, group in stands.items() if group not in ("done", "canceled")}
 
     refs: dict[tuple[str, str], set[tuple[str, int]]] = {}
     for kind, values in (("work", every), ("item", set(items.values()))):
@@ -204,6 +207,8 @@ def links(
             ),
             off_released=max((pulls[k]["deployed_at"] for k in keys & off), default=0.0),
             ticket_flying=bool(own & flying),
+            ticket_linked=any(work in stands for work in own),
+            ticket_open=bool(own & unfinished),
             session=name in named or bool(own & tickets),
         )
     return out

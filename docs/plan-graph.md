@@ -41,8 +41,14 @@ Empty fields are left out of rows. A job is named `map/job`, an item
 | `tickets` | `key`, `id`, `title`, `state`, `parent`, `jobs`, `items`, `moved` (epoch seconds), `age` (days), `pr` (`url`, `state`) |
 | `epics` | Tickets with children: `key`, `id`, `title`, `state`, `parent`, `jobs`, `items`, `left_out` |
 | `maps` | `key`, `name`, `processes` (`id`, `title`, `group`, `left_out`), `jobs` (`id`, `process`, `activity`, `title`, `decisions`, `left_out`) |
-| `roadmaps` | `key`, `name`, `initiatives` (`key`, `name`, `parent`, `track`, `target`, `jobs`, `left_out`), `items` (`key`, `initiative`, `title`, `kind`, `state`, `word`, `late_days`, `date`, `milestone`, `jobs`, `left_out`) |
+| `roadmaps` | `key`, `name`, `initiatives` (`key`, `name`, `parent`, `track`, `target`, `jobs`, `left_out`), `items` (`key`, `initiative`, `title`, `kind`, `state`, `word`, `late_days`, `idle`, `unlinked`, `date`, `milestone`, `jobs`, `left_out`) |
 | `decisions` | A row's `id`, else its `key`, to the ids of its live decisions, newest first, for the tickets and epics sent |
+
+An item is `idle` when it is not shipped, work is linked to it, none of its linked
+tickets is open and nothing is under way (no live session and no open or unreleased
+pull request). An item with nothing linked is `unlinked` and never `idle`. Both come
+from the Roadmap's state function and count all linked work, as `state` does. A
+pull request or session of a switched-off repository counts for neither.
 
 Two work items can have the same ticket key. Their rows then also carry `id`, the
 stored work id. So does a row whose key is the same text as such an id. A row is identified by `id` when it has one and by `key`

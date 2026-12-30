@@ -59,7 +59,7 @@ export function RoadmapZoomView({ roadmap }: { roadmap: string }) {
         graph={graph}
         label="Zoomable map of the roadmap and its work"
         onOlder={open}
-        renderItem={(item) => <TicketPage item={item} graph={graph} data={detail} />}
+        renderItem={(item) => <TicketPage item={item} graph={graph} data={detail} markIdle />}
       />
       {folded.length > 0 && (
         <div className="rounded-[6px] border bg-card px-2.5 py-2 text-[13px] text-muted-foreground">

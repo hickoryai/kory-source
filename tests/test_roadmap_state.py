@@ -106,6 +106,32 @@ def test_late_is_past_the_date_and_not_shipped(made, late):
 
 
 @pytest.mark.parametrize(
+    ("made", "linked", "idle"),
+    [
+        (item(linked=True), True, True),
+        (item(linked=True, brief=APPROVED, **READY_PLAN), True, True),  # briefed
+        (item(), False, False),  # not linked yet
+        (item(due=ago(9)), False, False),
+        (item(linked=True, ticket_open=True), True, False),
+        (item(linked=True, in_flight=True), True, False),  # under way, brief or not
+        (item(linked=True, in_flight=True, brief=APPROVED, **READY_PLAN), True, False),
+        (item(linked=True, shipped_on=ago(3)), True, False),
+        (used(linked=True), True, False),
+        (used(linked=True, seen=45), True, False),  # stale proof is still shipped
+        (item(linked=True, due=ago(9)), True, True),  # late and idle
+    ],
+)
+def test_idle_is_linked_work_with_none_open_and_nothing_shipped(made, linked, idle):
+    z = roadmap(made).state("a")
+    assert (z.linked, z.idle) == (linked, idle)
+
+
+def test_late_and_its_word_stay_on_an_idle_item():
+    z = roadmap(item(linked=True, due=ago(9))).state("a")
+    assert (z.state, z.late_days, z.word, z.idle) == ("to_come", 9, "Late", True)
+
+
+@pytest.mark.parametrize(
     ("items", "word", "fact"),
     [
         ([item(due=ago(15))], "Off track", "1 late, 15 days"),
