@@ -1171,11 +1171,11 @@ def test_a_twin_confirmed_before_the_second_look_is_found(reg, client, rules, mo
         return area
 
     @contextlib.contextmanager
-    def confirmed_before_it():
+    def confirmed_before_it(**limits):
         if looks:
             looks.clear()
             first[0] = judge(client, first[0], {})["object"]["id"]
-        with reader() as opened:
+        with reader(**limits) as opened:
             yield opened
 
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
