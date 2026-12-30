@@ -299,7 +299,8 @@ def _client(reg):
     @app.middleware("http")
     async def user(request: Request, call_next):
         name = request.headers.get("x-test-user", OTHER)
-        request.state.user = type("U", (), {"id": 1, "username": name, "is_admin": True})()
+        uid = int(request.headers.get("x-test-user-id", "1"))
+        request.state.user = type("U", (), {"id": uid, "username": name, "is_admin": True})()
         return await call_next(request)
 
     install(app)

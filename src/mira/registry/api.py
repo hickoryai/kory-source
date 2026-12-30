@@ -42,6 +42,7 @@ from mira.registry.model import (
     RegistryError,
     SourceWriteFailed,
 )
+from mira.registry.repository_scope import app_db
 from mira.registry.wording import viewer_for_user
 
 
@@ -516,12 +517,22 @@ async def set_scope(object_id: str, body: ScopeBody, request: Request) -> dict:
     ``held`` in the answer: nothing changed yet, because the owner shares it in an area
     that another person built (``challenges.screen_share``).
     """
-    reg, actor, ctx = _reg(), _actor(request), _access(request)
+    reg, actor = _reg(), _actor(request)
     user = request.state.user
     held = await _acall(challenges.screen_share(reg, object_id, body.scope, user, actor))
     if held is not None:
         return {"held": held}
-    return await run_in_threadpool(_call, reg.set_scope, object_id, body.scope, actor, ctx)
+
+    def apply_scope() -> dict:
+        accounts = app_db()
+        current = accounts.get_user(user.id) if accounts is not None else None
+        if current is None or current.username != user.username:
+            raise HTTPException(status_code=403, detail="The dashboard account changed")
+        return _call(
+            reg.set_scope, object_id, body.scope, actor, context_for_dashboard_user(current)
+        )
+
+    return await run_in_threadpool(apply_scope)
 
 
 @router.get("/objects/{object_id}/scope-question")
@@ -531,7 +542,7 @@ def scope_question(object_id: str, request: Request) -> dict:
     ctx = _access(request)
     with _reg().work_reader() as reader:
         _call(reader.get_visible, object_id, ctx)
-        return {"held": challenges.share_question(reader, object_id, ctx)}
+        return {"held": challenges.share_question(reader, object_id, ctx, request.state.user.id)}
 
 
 @router.post("/objects/{object_id}/scope-question", dependencies=[Depends(_json_only)])
@@ -539,7 +550,9 @@ async def answer_scope_question(object_id: str, body: ScopeAnswerBody, request: 
     """The owner shares the decision anyway (``supersede``) or leaves it Personal (``keep``)."""
     ctx = _access(request)
     answer = await _acall(
-        challenges.answer_share(_reg(), object_id, body.id, body.choice, _actor(request), ctx)
+        challenges.answer_share(
+            _reg(), object_id, body.id, body.choice, _actor(request), ctx, request.state.user.id
+        )
     )
     # Not the record itself, which may hold words that this reader may not see.
     return {key: answer[key] for key in ("id", "saved", "challenge", "message") if key in answer}

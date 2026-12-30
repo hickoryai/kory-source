@@ -357,7 +357,12 @@ export function DecisionDetail({
           key={`${readFor}:${held?.question.id ?? ""}:${held?.question.scope ?? ""}`}
           objectId={objectId}
           asked={held?.readFor === readFor ? held.question : null}
-          onDone={onChanged}
+          onDone={() => {
+            setHeld((pending) =>
+              pending?.readFor === readFor && pending.question.id === held?.question.id ? null : pending
+            )
+            onChanged()
+          }}
         />
       )}
 

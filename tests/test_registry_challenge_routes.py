@@ -180,6 +180,17 @@ def test_an_area_with_no_named_author_asks_nobody(reg, client):
     assert supersede(client, put(reg, CHANGE, SAM, anchors=[]), old)["applied"] is True
 
 
+def test_an_anchorless_replacement_recognizes_an_author_by_words(reg, client):
+    old = put(reg, "Only the morning shift bakes bread.", ALEX, anchors=[])
+    title = "The overnight oven-temperature reading belongs in the kitchen log."
+    person = Actor("human", SAM)
+    access = access_rules.context_for_actor(person)
+    fields = {"title": title, "body": title, "repo": REPO, "session": "older", "branch": "b"}
+    asyncio.run(reg.put_object(fields, person, access=access))
+    new = put(reg, title, SAM, anchors=[])
+    assert supersede(client, new, old)["applied"] is True
+
+
 @pytest.mark.parametrize("why", ["slow", "broken"])
 def test_a_check_that_cannot_run_does_not_hold_a_replacement(
     reg, client, rules, new, monkeypatch, why
@@ -464,8 +475,9 @@ def accounts(tmp_path, monkeypatch) -> AppDatabase:
     db = AppDatabase(f"sqlite:///{tmp_path}/accounts.db", "synthetic-password")
     for user in db.list_users():
         db.delete_user(user.id)
-    db._sqlite_conn.execute(
-        "INSERT INTO users (id, username, password_hash) VALUES (1, ?, 'x')", (SAM,)
+    db._sqlite_conn.executemany(
+        "INSERT INTO users (id, username, password_hash, is_admin) VALUES (?, ?, 'x', ?)",
+        [(1, SAM, 0), (2, ALEX, 0), (3, KIM, 1)],
     )
     db._sqlite_conn.commit()
     monkeypatch.setattr(dashboard, "_app_db", db)
@@ -478,7 +490,10 @@ def mine(reg, client, rules, accounts) -> str:
 
 
 def page(client, object_id: str, what: str = "scope", person: str = SAM, code=200, **body):
-    url, headers = f"/api/registry/objects/{object_id}/{what}", {"x-test-user": person}
+    users = dashboard._app_db.list_users()
+    user_id = next((user.id for user in users if user.username == person), 1)
+    url = f"/api/registry/objects/{object_id}/{what}"
+    headers = {"x-test-user": person, "x-test-user-id": str(user_id)}
     sent = (
         client.post(url, json=body, headers=headers) if body else client.get(url, headers=headers)
     )
@@ -624,6 +639,37 @@ def test_a_switch_is_handed_to_no_account_that_differs_only_by_case(
     assert shown["id"] in message
 
 
+def test_case_distinct_accounts_cannot_read_or_answer_the_same_switch(
+    reg, client, mine, accounts, rules
+):
+    other = SAM.capitalize()
+    accounts.create_user(other, "synthetic-password")
+    start(client)
+    shown = page(client, mine, scope="org")["held"]
+    assert question(client, mine, other) is None
+    args = {"job_id": shown["id"]}
+    assert "no such" in call(client, other, "complete_text_decision_check", args, ok=False)
+    reply = call(client, SAM, "complete_text_decision_check", args)
+    asked = judge(client, reply, narrowed(rules))
+    page(client, mine, "scope-question", other, 404, id=asked["id"], choice="keep")
+    assert "no such" in resolve(client, asked, "keep", other, ok=False)
+    assert question(client, mine)["id"] == asked["id"]
+
+
+def test_no_session_fallback_rejects_a_removed_account(reg, client, mine, accounts, monkeypatch):
+    screen = challenges.screen_share
+
+    async def remove_account(*args):
+        result = await screen(*args)
+        assert result is None
+        accounts.delete_user(1)
+        return result
+
+    monkeypatch.setattr(challenges, "screen_share", remove_account)
+    page(client, mine, code=403, scope="org")
+    assert reg.get(mine)["scope"] == "personal" and held(reg) == 0
+
+
 def test_a_workstation_of_a_canonical_owner_in_another_case_gets_no_message(
     reg, client, rules, mine
 ):
@@ -641,7 +687,6 @@ def test_a_workstation_of_a_canonical_owner_in_another_case_gets_no_message(
 def test_the_account_of_a_held_switch_is_read_by_its_id(
     reg, client, rules, mine, accounts, monkeypatch
 ):
-    accounts.create_user(KIM, "synthetic-password")
     start(client)
     page(client, mine, scope="org")
     monkeypatch.setattr(accounts, "list_users", lambda: 1 / 0)
@@ -724,7 +769,7 @@ def test_a_late_answer_keeps_a_switch_from_being_made_unasked(
     assert held(reg) == 1 and reg.get(mine)["scope"] == "personal"
 
 
-def test_an_area_author_shares_at_once(reg, client, rules):
+def test_an_area_author_shares_at_once(reg, client, rules, accounts):
     start(client, ALEX)
     own = put(reg, CHANGE, ALEX, scope="personal")
     assert page(client, own, person=ALEX, scope="repo")["scope"] == "repo"
@@ -847,6 +892,36 @@ def test_a_switch_shows_no_trace_of_another_personal_decision(reg, client, rules
     page(client, mine, scope="repo")
     listed = call(client, KIM, "search_decisions", {"query": "oven", "detail": "full"})
     assert mine not in json.dumps(listed) and notices(client, ALEX) == []
+
+
+def test_confirmation_uses_current_rows_even_with_a_snapshot(reg, client, rules, mine, monkeypatch):
+    if not reg.db.mysql:
+        pytest.skip("exercises MySQL REPEATABLE READ")
+    asked = compared(client, mine, narrowed(rules))
+    with reg.db._conn.raw.cursor() as cursor:
+        cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    ends = reg._replacement_ends
+    edits = []
+    other = reg.db.sibling()
+    try:
+
+        def edit_after_snapshot(object_id):
+            found = ends(object_id)
+            if not edits:
+                other.execute(
+                    "UPDATE registry_decisions SET title = 'Bake every batch twice' WHERE id = ?",
+                    (rules["outage"],),
+                )
+                edits.append(True)
+            return found
+
+        monkeypatch.setattr(reg, "_replacement_ends", edit_after_snapshot)
+        refused = resolve(client, asked, "supersede", ok=False)
+        assert edits and "changed meanwhile" in refused
+        assert reg.get(mine)["scope"] == "personal"
+        assert status(reg, rules["outage"]) == "recorded"
+    finally:
+        other.close()
 
 
 def test_a_decision_edited_meanwhile_is_not_shared(reg, client, rules, mine):

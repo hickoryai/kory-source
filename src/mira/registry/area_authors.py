@@ -83,6 +83,7 @@ def find(
     paths = _paths(obj, fields.get("anchors") or [])
     apart = {obj["id"], old["id"] if old else ""}
     rows = [row for row in _tied(reg, obj, fields, access) if row["id"] not in apart]
+    has_ties = bool(rows)
     if old is not None:
         rows.insert(0, old)
     if _made_one(reg, rows, people):

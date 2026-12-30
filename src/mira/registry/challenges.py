@@ -34,7 +34,7 @@ from mira.registry import access as _access
 from mira.registry import area_authors, busy, decision_notices, text_checks, wording
 from mira.registry import tables as _tables
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
-from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network
+from mira.registry.agent_network import AgentNetwork, claimed_owner, get_network, person_of
 from mira.registry.conflicts import judge_statement
 from mira.registry.decision_evidence import (
     Event,
@@ -201,7 +201,7 @@ class _Caller:
     people: frozenset[str]
     access: AccessContext
     # A change on the page is compared by one of this account's agent sessions, sent a message.
-    account: str | None = None
+    account: dict | None = None
     # A token that may not answer a comparison: its person is asked without one.
     can_compare: bool = True
 
@@ -349,7 +349,7 @@ async def screen_share(
             person=now["scope_owner"],
         )
 
-    caller = _Caller("", "", access.people, access, account=account["username"] or "")
+    caller = _Caller("", "", access.people, access, account=account)
     held = await _held_in_time(reg, ask, caller, SaveBudget(), None)
     return held and _on_page(held, scope)
 
@@ -441,6 +441,12 @@ def _hold(
             return None
         digest, key, scope = canonical_sha256(asked.same), asked.key, asked.obj["scope"]
         waiting = _row(reader, "digest = ?", digest)
+        if (
+            waiting is not None
+            and caller.account
+            and not _account_holds(waiting, caller.account["id"])
+        ):
+            raise _Changed()
         if waiting is not None and _usable(reader, waiting, caller, scope):
             return _state(reader, waiting, access, bytes_left)
         area = area_authors.find(reader, asked.obj, asked.fields, caller.people, access, asked.old)
@@ -468,7 +474,11 @@ def _hold(
     # A message is sent under the agent network's own lock, which has to be the first one.
     alone = network._locked() if network else reg.db.transaction()
     with reg.db.save_limits(limit), alone:
-        session = _own_session(network, caller.account) if network else None
+        session = (
+            _own_session(network, caller.account["username"])
+            if network and caller.account
+            else None
+        )
         if network and session is None:
             return None  # nobody can compare it, so the check does not hold the change
         columns = list(challenge)
@@ -477,6 +487,8 @@ def _hold(
             # Judged as it is now, under its lock: the one of the lookup may have been
             # answered since, and another call may have stored one.
             now = _row(reg, "digest = ?", digest, lock=True)
+            if now is not None and caller.account and not _account_holds(now, caller.account["id"]):
+                raise _Changed()
             if now is not None and _usable(reg, now, caller, scope):
                 break
             # So is the new one: what it was built from may have changed since the lookup.
@@ -519,7 +531,8 @@ def _hold(
 def _usable(reg: Registry, row: dict, caller: _Caller, scope: str) -> bool:
     """Whether this held change is still the one asked for, and ``caller`` can go on with it."""
     return not (
-        _settled(reg, row)
+        (caller.account is not None and not _account_holds(row, caller.account["id"]))
+        or _settled(reg, row)
         or _outdated(reg, row, caller.access)
         or _change(row).get("scope", scope) != scope
         or (row["state"] != _ASK and not caller.can_compare)
@@ -564,15 +577,32 @@ def _writer(row: dict, caller: Actor) -> Actor:
 
 def _reads(row: dict, caller: Actor) -> AccessContext:
     """What the call that sent the change may read, by today's policy."""
-    user = row["payload"].get("user")
-    if user is None:
+    if _change(row)["type"] != _SHARE:
         return context_for_actor(_writer(row, caller))
-    # The account as it is now: one that was removed reads nothing, so it shares nothing.
+    user = _current_account(row)
+    return _as_owner(_account(user)) if user is not None else _access.DENIED
+
+
+def _current_account(row: dict) -> Any:
+    """Look up the original dashboard account by its stable id."""
+    stored = row["payload"].get("user")
     accounts = app_db()
-    now = accounts and accounts.get_user(user["id"])
-    if now is None:
-        return _access.DENIED
-    return _as_owner(_account(now))
+    return accounts.get_user(stored["id"]) if accounts is not None and stored else None
+
+
+def _account_holds(row: dict, user_id: int) -> bool:
+    stored = row["payload"].get("user")
+    return stored is not None and stored["id"] == user_id
+
+
+def _acts_for_account(row: dict, actor: Actor, user_id: int | None = None) -> bool:
+    """Page calls carry an account id. Tokens follow the network's signed-owner rules."""
+    if _change(row)["type"] != _SHARE:
+        return True
+    if user_id is not None:
+        return _account_holds(row, user_id)
+    user = _current_account(row)
+    return user is not None and person_of(actor, get_network().members()) == user.username
 
 
 def _account(user: Any) -> dict:
@@ -761,8 +791,8 @@ def _moved(row: dict, live: dict[str, dict]) -> bool:
     return any(comparison_revision(old) != revisions[i] for i, old in live.items())
 
 
-def _sources_changed(reg: Registry, row: dict, access: AccessContext) -> bool:
-    """Validate the current source rows and keep them locked until the challenge is stored."""
+def _locked_sources(reg: Registry, row: dict) -> tuple[dict[str, dict], set[str]]:
+    """The current source rows and their live shared subset, locked until commit."""
     change = _change(row)
     compared = set(row["payload"]["decisions"])
     ids = compared.copy()
@@ -771,7 +801,7 @@ def _sources_changed(reg: Registry, row: dict, access: AccessContext) -> bool:
     if change["type"] == _REPLACE:
         ids.add(change["old"])
     if not ids:
-        return False
+        return {}, set()
     marks = ", ".join("?" for _ in ids)
     lock = " FOR UPDATE" if reg.db.server else ""  # SQLite already excludes other writers
     # Under MySQL repeatable read an ordinary SELECT could still see a snapshot
@@ -786,12 +816,29 @@ def _sources_changed(reg: Registry, row: dict, access: AccessContext) -> bool:
         sources[source["id"]] = source
         if standing and not _access.is_personal(source):
             live.add(source["id"])
-    if change["type"]:
-        target = sources.get(change["id"])
-        if target is None or not _same_target(row, change, target, access):
-            return True
-        if change["type"] == _REPLACE and change["old"] not in live:
-            return True
+    return sources, live
+
+
+def _target_changed(
+    row: dict, access: AccessContext, sources: dict[str, dict], live: set[str]
+) -> bool:
+    change = _change(row)
+    if not change["type"]:
+        return False
+    target = sources.get(change["id"])
+    return (
+        target is None
+        or not _same_target(row, change, target, access)
+        or (change["type"] == _REPLACE and change["old"] not in live)
+    )
+
+
+def _sources_changed(reg: Registry, row: dict, access: AccessContext) -> bool:
+    """Check the locked source rows before inserting the proposed challenge."""
+    sources, live = _locked_sources(reg, row)
+    if _target_changed(row, access, sources, live):
+        return True
+    compared = row["payload"]["decisions"]
     shared = {
         i: source
         for i, source in sources.items()
@@ -883,6 +930,7 @@ def _take_answers(
             row is None
             or row["principal"] not in ("", actor.sub)
             or row["person"] not in people
+            or not _acts_for_account(row, actor)
             or not _comparable(reg, row, access)
         ):
             raise _missing()
@@ -980,6 +1028,8 @@ async def answer(
     actor: Actor,
     owner: OwnerApproval | None,
     people: frozenset[str] | None = None,
+    *,
+    user_id: int | None = None,
 ) -> dict:
     """The person whose agent sent the decision confirms it, drops it or decides later.
 
@@ -990,7 +1040,7 @@ async def answer(
     if choice not in CHOICES:
         raise RegistryError("choice must be keep, supersede, or defer")
     row, changes = await asyncio.to_thread(
-        _answerable, reg, challenge_id, choice, actor, people or _people(actor), bool(people)
+        _answerable, reg, challenge_id, choice, actor, people or _people(actor), user_id
     )
     if choice == "supersede":
         return await _save(reg, row, changes, actor, owner)
@@ -1014,11 +1064,11 @@ def _answerable(
     choice: str,
     actor: Actor,
     people: frozenset[str],
-    on_page: bool,
+    user_id: int | None,
 ) -> tuple[dict, list[dict]]:
     with reg.db.transaction():
         row = _row(reg, "id = ?", challenge_id, lock=True, late=choice == "keep")
-        if row is None or row["person"] not in people:
+        if row is None or row["person"] not in people or not _acts_for_account(row, actor, user_id):
             raise _missing()
         # The page shows a late comparison until the background job shares the decision.
         shown = _change(row)["type"] == _SHARE and row["state"] != _ASK
@@ -1032,7 +1082,7 @@ def _answerable(
         # Read as the call that was shown them, so that none is left out unsaid.
         found = row["payload"]["changes"]
         live = _live(reg, [c["decision_id"] for c in found], _reads(row, actor))
-        if not on_page and _change(row)["type"] == _SHARE:
+        if user_id is None and _change(row)["type"] == _SHARE:
             # An agent's token may read less than the page, and then showed less.
             live = _live(reg, live, context_for_actor(actor))
         if choice == "supersede" and _standing(reg, row) - live.keys():
@@ -1052,19 +1102,23 @@ def _answerable(
     return row, [c for c in found if c["decision_id"] in live]
 
 
-def _share_row(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
+def _share_row(reg: Registry, object_id: str, access: AccessContext, user_id: int) -> dict | None:
     obj = _own_personal(reg, object_id, access)
     if obj is None:
         return None
     digest = canonical_sha256(_same_share(obj))
     # One whose comparison is late still waits, for the background job that ends it.
     row = _row(reg, "digest = ?", digest, late=True)
-    return None if row is None or (row["state"] == _ASK and row["deadline_at"] <= _now()) else row
+    if row is None or not _account_holds(row, user_id):
+        return None
+    return None if row["state"] == _ASK and row["deadline_at"] <= _now() else row
 
 
-def share_question(reg: Registry, object_id: str, access: AccessContext) -> dict | None:
+def share_question(
+    reg: Registry, object_id: str, access: AccessContext, user_id: int
+) -> dict | None:
     """The state of the reader's own switch of this decision, while it waits."""
-    row = _share_row(reg, object_id, access)
+    row = _share_row(reg, object_id, access, user_id)
     if row is None or _void(reg, row, access):
         return None
     scope = _change(row)["scope"]
@@ -1080,12 +1134,13 @@ async def answer_share(
     choice: str,
     actor: Actor,
     access: AccessContext,
+    user_id: int,
 ) -> dict:
     """``answer``, given on the page of the decision that the question is about."""
-    row = await asyncio.to_thread(_share_row, reg, object_id, access)
+    row = await asyncio.to_thread(_share_row, reg, object_id, access, user_id)
     if row is None or row["id"] != challenge_id:
         raise _missing()
-    return await answer(reg, challenge_id, choice, actor, None, access.people)
+    return await answer(reg, challenge_id, choice, actor, None, access.people, user_id=user_id)
 
 
 def end_expired(reg: Registry) -> None:
@@ -1139,10 +1194,10 @@ async def _save(
         if now is None:
             raise _missing()  # answered on another connection meanwhile
         with reg._object_locks({new["id"], *now["payload"]["decisions"]}):
-            _require_unchanged(reg, now, changes, access)
+            current = _require_unchanged(reg, now, changes, access)
             _delete(reg, row["id"])
-            if changes:
-                _apply(reg, new, row, changes, person, access, owner)
+            if current:
+                _apply(reg, new, row, current, person, access, owner)
         return reg.get(new["id"])
 
     save = SaveBudget()
@@ -1175,15 +1230,28 @@ async def _save(
 
 def _require_unchanged(
     reg: Registry, now: dict, changes: list[dict], access: AccessContext
-) -> None:
+) -> list[dict]:
     """Under the locks: nobody edits these between this check and the commit."""
+    sources, live = _locked_sources(reg, now)
+    named = live.intersection(change["decision_id"] for change in now["payload"].get("changes", []))
+    current = [change for change in changes if change["decision_id"] in live]
+    compared = live.intersection(now["payload"]["decisions"])
     if (
         now["state"] == _COMPARE
-        or not _standing(reg, now) <= {change["decision_id"] for change in changes}
-        or _moved(now, _live(reg, now["payload"]["decisions"], None))
-        or _outdated(reg, now, access)
+        or not named <= {change["decision_id"] for change in current}
+        or any(not _access.visible(sources[i], access) for i in named)
+        or _moved(now, {i: sources[i] for i in compared})
+        or _target_changed(now, access, sources, live)
     ):
         raise _Changed()
+    if now["state"] != _ASK and any(
+        i not in sources
+        or _access.is_personal(sources[i])
+        or not _access.visible(sources[i], access)
+        for i in now["payload"]["decisions"]
+    ):
+        raise _Changed()
+    return current
 
 
 def _carry_out(
@@ -1199,7 +1267,7 @@ def _carry_out(
 
     ``unchecked``: its comparison did not come in time.
     """
-    change, access, writer = _change(row), _reads(row, person), _writer(row, person)
+    change, writer = _change(row), _writer(row, person)
     new_id, share = change["id"], change["type"] == _SHARE
 
     def commit() -> dict:
@@ -1207,17 +1275,28 @@ def _carry_out(
             now = _row(reg, "id = ?", row["id"], lock=True, late=unchecked)
             if now is None or (unchecked and now["deadline_at"] > _now()):
                 raise _missing()  # answered on another connection meanwhile
+            access = _reads(now, person)
             ends = reg._replacement_ends(new_id)
-            with reg._object_locks({new_id, *ends, *now["payload"]["decisions"]}):
+            with reg._object_locks(
+                {
+                    new_id,
+                    *ends,
+                    *now["payload"]["decisions"],
+                    *([change["old"]] if not share else []),
+                }
+            ):
                 if not unchecked:
-                    _require_unchanged(reg, now, changes, access)
-                elif _void(reg, now, access):
-                    raise _Changed()
+                    current = _require_unchanged(reg, now, changes, access)
+                else:
+                    sources, live = _locked_sources(reg, now)
+                    if _target_changed(now, access, sources, live):
+                        raise _Changed()
+                    current = []
                 _delete(reg, row["id"])
                 if share:
                     reg.set_scope(new_id, change["scope"], writer, access)
-                if changes:
-                    _apply(reg, reg.get(new_id), row, changes, person, access, owner)
+                if current:
+                    _apply(reg, reg.get(new_id), now, current, person, access, owner)
             new = reg.get(new_id)
             if share:
                 return {"saved": True, "object": new, "conflict_check": new["conflict_check"]}
