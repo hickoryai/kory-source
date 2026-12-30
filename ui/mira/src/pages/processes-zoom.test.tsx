@@ -1339,19 +1339,26 @@ describe("the Processes view", () => {
     pane.style.overflowX = pane.style.overflowY = "auto"
     let bottom = 600
     let left = 0
+    // A 2 px border all round and a 15 px scrollbar on the right.
+    Object.defineProperties(pane, {
+      clientLeft: { get: () => 2 },
+      clientTop: { get: () => 2 },
+      clientWidth: { get: () => 431 },
+      clientHeight: { get: () => bottom - 4 },
+    })
     pane.getBoundingClientRect = () => ({ left: 0, right: 450, top: 0, bottom }) as DOMRect
     engine.getBoundingClientRect = () => ({ left, right: left + 900, top: 0, bottom: 1500 }) as DOMRect
     await press("ArrowRight")
     fireEvent.click(screen.getByRole("button", { name: "Decisions (1)" }))
     const box = (await screen.findByRole("dialog")).parentElement!
-    expect([box.style.right, box.style.width, box.style.height]).toEqual(["450px", "400px", "600px"])
+    expect([box.style.right, box.style.width, box.style.height]).toEqual(["467px", "400px", "596px"])
     left = -450
     fireEvent.scroll(pane)
-    expect(box.style.right).toBe("0px")
+    expect(box.style.right).toBe("17px")
     // The pane shrinks while the window stays as it was.
     bottom = 300
     act(() => resizes.forEach((run) => run()))
-    expect(box.style.height).toBe("300px")
+    expect(box.style.height).toBe("296px")
   })
 
   it("keeps where the path was scrolled to until the path changes", async () => {
@@ -1377,6 +1384,33 @@ describe("the Processes view", () => {
     // The arrow is left to the browser, which scrolls the row.
     expect(fireEvent.keyDown(status, { key: "ArrowRight" })).toBe(true)
     expect(trail()).toHaveLength(2)
+  })
+
+  it("keeps its layout through a time out of sight", async () => {
+    vi.stubGlobal("innerHeight", 768)
+    const width = stageWidth(650)
+    await mount()
+    for (const px of [670, 0, 670]) {
+      width.mockReturnValue(px)
+      resized()
+      expect(canvasHeight()).toBe(460)
+    }
+    width.mockReturnValue(680)
+    resized()
+    expect(canvasHeight()).toBe(638)
+  })
+
+  it("hands the status row's focus to the canvas when the row goes empty", async () => {
+    stageWidth(320)
+    await mount()
+    await pickSecond()
+    const status = screen.getByRole("group", { name: "Status and ticket counts" })
+    status.focus()
+    // A key the row leaves to the engine takes it to the ticket.
+    fireEvent.keyDown(status, { key: "+" })
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Status and ticket counts" })).toBeNull())
+    expect(trail().at(-1)).toContain("Ticket")
+    expect(document.activeElement).toBe(screen.getByRole("application"))
   })
 
   it("says so when there is no map", async () => {

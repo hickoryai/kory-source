@@ -160,7 +160,8 @@ export class ZoomController {
   }
 
   resize() {
-    const W = Math.floor(this.stage.clientWidth) || FALLBACK_WIDTH
+    // A hidden stage has no width: it keeps the one it had.
+    const W = Math.floor(this.stage.clientWidth) || this.W || FALLBACK_WIDTH
     this.phone = W < PHONE_STAGE + (this.phone ? SCROLLBAR : 0)
     const focus = this.graph.nodes.get(this.path[this.canvasLevel]!)!
     const cards = focus.children.length || 1

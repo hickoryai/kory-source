@@ -202,6 +202,8 @@ export function PlanZoom({ graph, label, renderItem, beyond, onOlder, start, sta
 
       <div className={cn("flex min-h-[19px] gap-x-2.5 text-xs", narrow ? "overflow-x-auto whitespace-nowrap" : "flex-wrap")}
         data-zoom-status
+        // It hands its focus to the canvas when it stops being a tab stop.
+        ref={narrow && health ? handBack : undefined}
         // A row that scrolls needs a tab stop, so the keyboard reaches what is cut off.
         {...(narrow && health ? { tabIndex: 0, role: "group", "aria-label": "Status and ticket counts" } : {})}
       >

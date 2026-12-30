@@ -8,22 +8,25 @@ const WIDEST = 400
 function inView(el: Element) {
   let { left, right, top, bottom } = el.getBoundingClientRect()
   left = Math.max(left, 0)
-  right = Math.min(right, window.innerWidth)
+  // Less any scrollbar of the page itself.
+  const page = document.documentElement
+  right = Math.min(right, page.clientWidth || window.innerWidth)
   top = Math.max(top, 0)
-  bottom = Math.min(bottom, window.innerHeight)
+  bottom = Math.min(bottom, page.clientHeight || window.innerHeight)
   for (let at = el.parentElement; at && at !== document.body; at = at.parentElement) {
     const { overflowX, overflowY } = getComputedStyle(at)
     const across = overflowX && overflowX !== "visible"
     const down = overflowY && overflowY !== "visible"
     if (!across && !down) continue
+    // What the parent shows is inside its borders and scrollbars.
     const clip = at.getBoundingClientRect()
     if (across) {
-      left = Math.max(left, clip.left)
-      right = Math.min(right, clip.right)
+      left = Math.max(left, clip.left + at.clientLeft)
+      right = Math.min(right, clip.left + at.clientLeft + at.clientWidth)
     }
     if (down) {
-      top = Math.max(top, clip.top)
-      bottom = Math.min(bottom, clip.bottom)
+      top = Math.max(top, clip.top + at.clientTop)
+      bottom = Math.min(bottom, clip.top + at.clientTop + at.clientHeight)
     }
   }
   return { left, right, top, bottom }
