@@ -268,7 +268,7 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
         texts = {"b": "body", "body": "body", "subject": "subject"}
         if action == "merge":
             texts["t"] = "subject"
-        elif action in ("create", "new", "edit"):
+        elif action in ("create", "new", "edit", "revert"):
             texts.update({"t": "title", "title": "title"})
         inline = list({texts[name]: value for name, value in options if name in texts}.values())
     elif group == "api":

@@ -582,6 +582,8 @@ def test_skill_documents_partial_screening_that_can_block_with_checks_off(monkey
         text = (root / path).read_text()
         assert "With checks off, absent screening never blocks." in text
         assert "Partial screening can still block" in text
+    skill = (root / INVESTIGATE_PATH).read_text()
+    assert "shows a same-subject conflict with a protected standing rule" in skill
 
 
 @pytest.mark.parametrize(

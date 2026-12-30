@@ -63,7 +63,9 @@ def test_every_client_refuses_the_shared_file_and_accepts_the_session_folder(fir
     assert fire(f"gh pr create --draft --body-file {OWN}/body.md", client) is None
 
 
-@pytest.mark.parametrize("action", ["pr create", "pr edit 7", "issue create", "issue edit 7"])
+@pytest.mark.parametrize(
+    "action", ["pr create", "pr edit 7", "pr revert 7", "issue create", "issue edit 7"]
+)
 @pytest.mark.parametrize("flag", ["--title", "-t"])
 def test_inline_title_uses_the_same_file_provenance_as_the_body(fire, action, flag):
     other = "/tmp/kory-session-other/title.md"
