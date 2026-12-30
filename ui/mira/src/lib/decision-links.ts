@@ -5,6 +5,11 @@ export function decisionPath(id: string): string {
   return `/decisions/${encodeURIComponent(id)}`
 }
 
+/** The Processes zoom view, opened at the ticket a decision belongs to. */
+export function zoomPath(decision: string): string {
+  return `/map?${new URLSearchParams({ show: "zoom", decision })}`
+}
+
 /**
  * The key a work item's page is addressed by: its ticket in lower case
  * (``eng-123``) when the ticket is a ticket key, else its id.

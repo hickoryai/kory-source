@@ -25,6 +25,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the history. Unclear decisions stay shared and are listed. Imported history stays
   shared. It calls no model, stores nothing but that history, and nothing runs it on its
   own. See `docs/personal-scope-backfill.md`.
+- **Decisions inside the zoom views.** A group's decision list now shows each decision's
+  plain title, who decided it and the date. The Decisions page links a decision with a
+  ticket to its place in the Processes zoom view. The planning graph read now carries those
+  three things for each decision, and which ticket a linked decision opens, under the reader's own access rules; nothing is written.
 - **Retry on the Roadmap zoom view.** It offers the same Retry as the Work and Processes
   zoom views when the planning graph cannot be read.
 - **Retry on the Work and Processes zoom views.** When the planning graph cannot be read,

@@ -17,6 +17,20 @@ window is not sent as a row. Every group counts the tickets it left out in
 A finished ticket with children is always sent under `epics`, with its parent,
 jobs and items, however old it is. No `left_out` count includes it.
 
+## A decision's link
+
+With `decision=<id>` the answer also holds `linked`: that `decision` and the
+`row` its link opens, by the row's identity, or empty. It is picked from every
+ticket, so it can name a row the window leaves out.
+
+A row that records the decision under its own id comes first, then one that
+records it under its key in lower case. A key stands for its ticket as it does
+for `decisions`: only when no stored work item has that id. Where the decision
+names a ticket, only a row with that key is taken, and none when a retired item
+of that key records it. The name alone is taken only when the reader can tell
+which ticket every recording item is. A key can name two tickets: where only the
+key, as a name or an alias, picks between them, `row` is empty.
+
 ## What a reader sees
 
 Tickets, decisions and every count of them pass the same reader check as the
@@ -43,6 +57,7 @@ Empty fields are left out of rows. A job is named `map/job`, an item
 | `maps` | `key`, `name`, `processes` (`id`, `title`, `group`, `left_out`), `jobs` (`id`, `process`, `activity`, `title`, `decisions`, `left_out`) |
 | `roadmaps` | `key`, `name`, `initiatives` (`key`, `name`, `parent`, `track`, `target`, `jobs`, `left_out`), `items` (`key`, `initiative`, `title`, `kind`, `state`, `word`, `late_days`, `idle`, `unlinked`, `date`, `milestone`, `jobs`, `left_out`) |
 | `decisions` | A row's `id`, else its `key`, to the ids of its live decisions, newest first, for the tickets and epics sent |
+| `decision_rows` | A decision id to `plain_title`, `plain_title_written`, `author_kind`, `author`, `authority_tier`, `agent_attribution`, `created_at`, `source_created_at` |
 
 An item is `idle` when it is not shipped, work is linked to it, none of its linked
 tickets is open and nothing is under way (no live session and no open or unreleased
@@ -55,7 +70,9 @@ stored work id. So does a row whose key is the same text as such an id. A row is
 otherwise; `parent` and `decisions` use that identity.
 
 A job's `decisions` counts those of all its placed tickets, left out ones too.
-Decisions are ids only: read their wording from the Decisions or Work routes.
+`decisions` holds ids. `decision_rows` holds what the zoom views' decision lists
+show of each: the title the reader may read, and who decided it and when. Read the
+rest of a decision's wording from the Decisions or Work routes.
 A ticket with several pull requests shows one: open before merged before closed.
 
 The answer is compressed with gzip for a client that accepts it.

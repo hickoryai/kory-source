@@ -214,7 +214,7 @@ def _measure(db: RegistryDB, args: argparse.Namespace) -> None:
             tickets = plan_read._tickets(db, CTX)
             plan_read._family(db, tickets)
             plan_read._placements(db)
-            plan_read._decisions(db, CTX, tickets)
+            plan_read._decisions(db, CTX, tickets, plan_read._free_aliases(db, tickets))
             plan_read._pulls(db, CTX, tickets)
         db.execute = original  # type: ignore[method-assign]
         for sql, params in seen:

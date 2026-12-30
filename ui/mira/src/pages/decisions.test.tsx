@@ -60,6 +60,35 @@ function setup(maps: boolean) {
   return { decisions, jobs, view, ui }
 }
 
+describe("Show in the zoom view", () => {
+  const link = () => screen.queryByRole("link", { name: "Show in the zoom view" })
+
+  it("links a decision with a ticket to the zoom view", async () => {
+    setup(true)
+    await waitFor(() => expect(link()?.getAttribute("href")).toBe("/map?show=zoom&decision=dec_1"))
+  })
+
+  it("links one tied to a ticket only by a link, and not one with no ticket", async () => {
+    const show = async (relationships: unknown[]) => {
+      vi.spyOn(registryApi, "detail").mockResolvedValue({ ...DECISIONS[1], anchors: [], relationships } as never)
+      vi.spyOn(registryApi, "chain").mockResolvedValue([])
+      render(<MemoryRouter><DecisionDetail objectId="dec_2" isAdmin={false} onChanged={() => {}} zoomLink /></MemoryRouter>)
+      await screen.findByText("Not anchored to code yet.")
+    }
+    await show([{ type: "records", source_id: "bak-2", target_id: "dec_2", status: "withdrawn" }])
+    expect(link()).toBeNull()
+    cleanup()
+    await show([{ type: "records", source_id: "bak-2", target_id: "dec_2", status: "active" }])
+    expect(link()?.getAttribute("href")).toBe("/map?show=zoom&decision=dec_2")
+  })
+
+  it("has no link where no map is imported", async () => {
+    setup(false)
+    await screen.findByText("Not anchored to code yet.")
+    expect(link()).toBeNull()
+  })
+})
+
 describe("Decisions by job", () => {
   it("hides every map control when no map is imported", async () => {
     const { jobs, decisions } = setup(false)

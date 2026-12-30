@@ -1,5 +1,6 @@
 import { useState } from "react"
 
+import type { RegistryObject } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
 
 import { fetchJson } from "./http"
@@ -62,6 +63,12 @@ export interface PlanRoadmap {
   }[]
 }
 
+/** What a decision list shows of one decision. */
+export type PlanDecision = Pick<
+  RegistryObject,
+  "plain_title" | "plain_title_written" | "author_kind" | "author" | "authority_tier" | "agent_attribution" | "created_at" | "source_created_at"
+>
+
 export interface PlanGraph {
   window: string
   as_of: number
@@ -70,6 +77,9 @@ export interface PlanGraph {
   maps: PlanMap[]
   roadmaps: PlanRoadmap[]
   decisions: Record<string, string[]>
+  decision_rows?: Record<string, PlanDecision>
+  /** For a read that names a decision: the row its link opens, or empty. */
+  linked?: { decision: string; row: string }
   left_out: { total: number; no_epic: number; no_job: number; no_item: number }
 }
 
@@ -77,23 +87,25 @@ export interface PlanGraph {
 export const rowId = (row: { key: string; id?: string }) => row.id ?? row.key
 
 export const planGraphApi = {
-  graph: (window = "90") => fetchJson<PlanGraph>(`/api/registry/plan/graph?window=${encodeURIComponent(window)}`),
+  graph: (window = "90", decision = "") =>
+    fetchJson<PlanGraph>(`/api/registry/plan/graph?${new URLSearchParams({ window, ...(decision ? { decision } : {}) })}`),
 }
 
 /**
  * The one place the planning views read their data. `retry` reads the same window again.
  * The failure it answers stays in `error` while it runs, so its button stays on screen.
  */
-export function usePlanGraph(window?: string) {
+export function usePlanGraph(window?: string, decision?: string) {
   const [attempt, setAttempt] = useState(0)
-  const read = useAsync(() => planGraphApi.graph(window), [window, attempt])
-  const [failed, setFailed] = useState<{ window?: string; error: string } | null>(null)
-  // Forget it for another window, so that coming back does not show it again.
-  if (failed && failed.window !== window) setFailed(null)
-  const retrying = read.loading && failed !== null && failed.window === window
+  const read = useAsync(() => (decision ? planGraphApi.graph(window, decision) : planGraphApi.graph(window)), [window, decision, attempt])
+  const [failed, setFailed] = useState<{ read: string; error: string } | null>(null)
+  const reading = `${window} ${decision ?? ""}`
+  // Forget it for another read, so that coming back does not show it again.
+  if (failed && failed.read !== reading) setFailed(null)
+  const retrying = read.loading && failed !== null && failed.read === reading
   const retry = () => {
     if (read.error === null) return
-    setFailed({ window, error: read.error })
+    setFailed({ read: reading, error: read.error })
     setAttempt((n) => n + 1)
   }
   return { ...read, error: retrying ? failed.error : read.error, retrying, retry }

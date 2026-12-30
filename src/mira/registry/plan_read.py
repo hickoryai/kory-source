@@ -22,10 +22,11 @@ from mira.registry import roadmap_inherit, wording
 from mira.registry.access import AccessContext, current_policy
 from mira.registry.db import RegistryDB
 from mira.registry.process_map_read import _LIVE
+from mira.registry.provenance import ProvenanceStore
 from mira.registry.repository_scope import disabled_repositories, record_visible
 from mira.registry.roadmap_read import _CREATED_SQL, View
 from mira.registry.roadmap_signals import enabled as signals_enabled
-from mira.registry.service import _OPERATIVE_REL, _work_status_sql, ticket_decisions_sql
+from mira.registry.service import _OPERATIVE_REL, Registry, _work_status_sql, ticket_decisions_sql
 
 # Days of finished work each window keeps; ``None`` keeps all of it.
 WINDOWS: dict[str, int | None] = {"30": 30, "90": 90, "365": 365, "all": None}
@@ -43,6 +44,8 @@ _MOVED_SQL = (
 _PULL_RANK = {"open": 2, "merged": 1, "deployed": 1, "closed": 0}
 # Ticket keys in one decisions statement; each is bound twice.
 _KEY_BATCH = 5000
+# Decisions whose list rows are read in one statement.
+_ROW_BATCH = 500
 
 
 def _filled(row: dict) -> dict:
@@ -91,8 +94,26 @@ def _placements(db: RegistryDB) -> list[tuple[str, str, str]]:
     )
 
 
+def _free_aliases(db: RegistryDB, tickets: dict[str, dict]) -> set[str]:
+    """The ticket keys in lower case that stand for their ticket in a ``records``
+    link: those that no stored work item has as its id."""
+    aliases = sorted({t["key"].lower() for t in tickets.values()} - tickets.keys())
+    owned: set[str] = set()  # by a work item the graph does not read under that id
+    for start in range(0, len(aliases), _KEY_BATCH):
+        batch = aliases[start : start + _KEY_BATCH]
+        marks = ", ".join("?" for _ in batch)
+        owned |= {
+            r[0]
+            for r in db.execute(
+                f"SELECT w.id FROM registry_work w WHERE w.id IN ({marks})",  # noqa: S608
+                batch,
+            )
+        }
+    return set(aliases) - owned
+
+
 def _decisions(
-    db: RegistryDB, access: AccessContext | None, tickets: dict[str, dict]
+    db: RegistryDB, access: AccessContext | None, tickets: dict[str, dict], free: set[str]
 ) -> dict[str, dict[str, float]]:
     """Work id -> its readable live decisions, each with the time it last changed.
 
@@ -107,19 +128,6 @@ def _decisions(
     for work, t in tickets.items():
         works.setdefault(t["key"].upper(), []).append(work)
     keys = sorted(works)
-    aliases = sorted(key.lower() for key in keys if key.lower() not in tickets)
-    owned: set[str] = set()  # by a work item the graph does not read under that id
-    for start in range(0, len(aliases), _KEY_BATCH):
-        batch = aliases[start : start + _KEY_BATCH]
-        marks = ", ".join("?" for _ in batch)
-        owned |= {
-            r[0]
-            for r in db.execute(
-                f"SELECT id FROM registry_work WHERE id IN ({marks})",  # noqa: S608
-                batch,
-            )
-        }
-    free = set(aliases) - owned
     found: dict[str, dict[str, float]] = {}  # work id -> decision id -> changed
     for start in range(0, len(keys), _KEY_BATCH):
         batch = keys[start : start + _KEY_BATCH]
@@ -161,6 +169,85 @@ def _decisions(
     return found
 
 
+def _linked(
+    db: RegistryDB,
+    access: AccessContext,
+    tickets: dict[str, dict],
+    free: set[str],
+    decision: str,
+) -> str:
+    """The row ``ref`` a link to ``decision`` opens. Empty when there is none, when
+    a key alone would name two rows, or when the reader may not read the decision.
+
+    A row that records it under its own id comes first, then one that records it
+    under its key in lower case, where ``free`` lets that key stand for one row.
+    Where the decision names a ticket, only a row with that key is taken, and none
+    when a retired item of that key records it. The name alone is taken only when
+    every recording item is known to the reader.
+    """
+    pred, params = _access.visible_sql(access, "d")
+    found = db.execute(
+        f"SELECT d.ticket FROM registry_decisions d WHERE d.id = ? AND {pred}",  # noqa: S608
+        [decision, *params],
+    )
+    if not found:
+        return ""
+    key = (found[0][0] or "").upper()
+    sources = [
+        r[0]
+        for r in db.execute(
+            "SELECT r.source_id FROM registry_relationships r "  # noqa: S608
+            f"WHERE r.type = 'records' AND r.target_id = ? AND {_OPERATIVE_REL} "
+            "ORDER BY r.created_at, r.id",
+            [decision],
+        )
+    ]
+    by_alias: dict[str, list[str]] = {}
+    for work, t in tickets.items():
+        if t["key"].lower() in free:
+            by_alias.setdefault(t["key"].lower(), []).append(work)
+
+    def named(works: Iterable[str]) -> list[str]:
+        return [w for w in works if not key or tickets[w]["key"].upper() == key]
+
+    stored: dict[str, str] = {}  # source that is no row -> the key of its item
+    if key:
+        # A retired item is not a row, and still says which ticket it is.
+        readable, bound = _access.visible_sql(access, "w")
+        outside = [s for s in dict.fromkeys(sources) if s not in tickets]
+        for start in range(0, len(outside), _KEY_BATCH):
+            batch = outside[start : start + _KEY_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            for work, ticket in db.execute(
+                f"SELECT w.id, w.ticket FROM registry_work w "  # noqa: S608
+                f"WHERE w.id IN ({marks}) AND {readable}",
+                [*batch, *bound],
+            ):
+                stored[work] = (ticket or work).upper()
+        if key in stored.values():
+            return ""
+    recorded = named(s for s in sources if s in tickets) or named(
+        by_alias[s][0] for s in sources if len(by_alias.get(s, ())) == 1
+    )
+    if key and not recorded and {*tickets, *by_alias, *stored}.issuperset(sources):
+        rows = named(tickets)
+        recorded = rows if len(rows) == 1 else []
+    return tickets[recorded[0]]["ref"] if recorded else ""
+
+
+_ROW_FIELDS = (
+    "id",
+    "author_kind",
+    "author",
+    "authority_tier",
+    "created_at",
+    "source_created_at",
+    "source_system",
+    "source_id",
+    "model",
+)
+
+
 def _name_rows(tickets: dict[str, dict]) -> None:
     """Give each ticket the ``ref`` its rows are told apart by: its key, or its work
     id when another readable work item has the same key or uses that key as its ref."""
@@ -186,6 +273,44 @@ def _by_ticket(
     """Row ``ref`` -> the decisions of each work item that is sent, newest first."""
     held = {tickets[work]["ref"]: decisions[work] for work in sent if work in decisions}
     return {ref: sorted(ids, key=lambda i: (-ids[i], i)) for ref, ids in sorted(held.items())}
+
+
+def _decision_rows(
+    db: RegistryDB, access: AccessContext, viewer: wording.Viewer, ids: list[str]
+) -> dict[str, dict]:
+    """Decision id -> what a list shows of it: its title as ``viewer`` may read it,
+    whether that is a written plain title, and who decided it and when. ``ids``
+    have passed the access check."""
+    titles = wording.shown_titles(db, ids, viewer)
+    provenance = ProvenanceStore(Registry(db))
+    out: dict[str, dict] = {}
+    for start in range(0, len(ids), _ROW_BATCH):
+        batch = ids[start : start + _ROW_BATCH]
+        marks = ", ".join("?" for _ in batch)
+        found = [
+            dict(zip(_ROW_FIELDS, r, strict=True))
+            for r in db.execute(
+                f"SELECT {', '.join(_ROW_FIELDS)} FROM registry_decisions "  # noqa: S608
+                f"WHERE id IN ({marks})",
+                batch,
+            )
+        ]
+        agents = provenance.agent_summaries(found, access)
+        for row in found:
+            decision = row["id"]
+            title, written = titles[decision]
+            out[decision] = _filled(
+                {
+                    "plain_title": title,
+                    "author_kind": row["author_kind"],
+                    "author": row["author"],
+                    "authority_tier": row["authority_tier"],
+                    "agent_attribution": agents.get(decision),
+                    "created_at": row["created_at"],
+                    "source_created_at": row["source_created_at"] or None,
+                }
+            ) | {"plain_title_written": written}
+    return out
 
 
 def _pulls(db: RegistryDB, access: AccessContext, tickets: dict[str, dict]) -> dict[str, dict]:
@@ -379,6 +504,7 @@ def graph(
     access: AccessContext,
     viewer: wording.Viewer,
     window: str = DEFAULT_WINDOW,
+    decision: str = "",
 ) -> dict:
     """The whole graph as ``viewer`` may read it. Run it in one snapshot transaction."""
     days = WINDOWS[window]
@@ -401,7 +527,8 @@ def graph(
         if work in tickets:
             placed.setdefault((map_key, job), set()).add(work)
             jobs_of.setdefault(work, []).append(f"{map_key}/{job}")
-    decisions = _decisions(db, access, tickets)
+    free = _free_aliases(db, tickets)
+    decisions = _decisions(db, access, tickets, free)
 
     def decisions_of(works: Iterable[str]) -> set[str]:
         return {d for w in works for d in decisions.get(w, ())}
@@ -444,7 +571,15 @@ def graph(
                 }
             )
         )
+    held = _by_ticket(decisions, tickets, {*sent, *children})
+    # Over every ticket, so a row the window leaves out is named too.
+    linked = (
+        {"linked": {"decision": decision, "row": _linked(db, access, tickets, free, decision)}}
+        if decision
+        else {}
+    )
     return {
+        **linked,
         "window": window,
         "as_of": int(now),
         "tickets": rows,
@@ -460,7 +595,10 @@ def graph(
         ],
         "maps": _maps(db, placed, counts, decisions_of),
         "roadmaps": roadmaps,
-        "decisions": _by_ticket(decisions, tickets, {*sent, *children}),
+        "decisions": held,
+        "decision_rows": _decision_rows(
+            db, access, viewer, sorted({d for ids in held.values() for d in ids})
+        ),
         # All of them, and those in no epic, on no job and on no roadmap item.
         "left_out": {
             "total": len(left),
