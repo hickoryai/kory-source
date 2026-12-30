@@ -273,12 +273,20 @@ def _gh_files(args: list[str], reads: dict[str, list[str]], appended: bool = Fal
         options, rest = _options(args[1:], _LETTERS["api"])
         named = [value for name, value in options if name == "input"][-1:]
         inline = [value for name, value in options if name in ("f", "F", "raw-field", "field")]
-        for field in [value for name, value in options if name in ("F", "field")]:
+        for name, field in options:
+            if name not in ("F", "field"):
+                continue
             key, _, value = field.partition("=")
-            if value.startswith("@"):
-                named.append(value[1:])
-            elif UNKNOWN in key or _READ.search(key) or value.startswith((UNKNOWN, "$")):
+            # A typed field can open a second file when the expanded value begins with @.
+            if (
+                UNKNOWN in key
+                or _READ.search(key)
+                or value.startswith((UNKNOWN, "$"))
+                or _READ.match(value)
+            ):
                 named.append(UNCLEAR)
+            elif value.startswith("@"):
+                named.append(value[1:])
     else:
         return []
     # An unknown word can be an option that names a file, or become several words.
