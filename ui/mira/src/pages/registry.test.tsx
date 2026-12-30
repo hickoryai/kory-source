@@ -710,6 +710,21 @@ it.each([
   expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
 })
 
+it.each([0, 1])("Next keeps the surviving edge when a different-path duplicate follows (%i extra rows)", async (extra) => {
+  const list = range(0, 150).map(indexed)
+  const anchors = serve(list)
+  await openAt(0, 150)
+  const copies = list.slice(0, 100).map((row) => ({ ...row, path: `copy/${row.path}` }))
+  list.splice(0, 97)
+  list.pop()
+  list.splice(3, 0, indexed(1000), ...copies)
+  if (extra) list.push(indexed(1001))
+  anchors.mockClear()
+  await turn("Next")
+  expect(shown()).toEqual([1000, ...range(0, 99)])
+  expect(anchors.mock.calls.length).toBeLessThanOrEqual(6)
+})
+
 it("Next keeps a new row after most of the displayed rows and before a complete duplicate", async () => {
   const list = [...range(0, 100), ...range(0, 100), ...range(200, 400)].map(indexed)
   const anchors = serve(list)

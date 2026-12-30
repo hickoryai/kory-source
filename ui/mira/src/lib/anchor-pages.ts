@@ -22,6 +22,7 @@ export interface WantedPage {
 
 interface Name {
   key: string
+  path: string
   /** No other record has this name. Two stored paths of one record can share an index id. */
   own: boolean
 }
@@ -30,7 +31,11 @@ interface Name {
 function recordNames(items: AnchorGroup[]): Name[] {
   return items.flatMap((a) => {
     const anchor = a.anchor_id ? [a.anchor_id] : [a.path, a.qualified_name]
-    return a.objects.map((o) => ({ key: JSON.stringify([a.repo_platform, a.repo, ...anchor, o.id]), own: !a.anchor_id }))
+    return a.objects.map((o) => ({
+      key: JSON.stringify([a.repo_platform, a.repo, ...anchor, o.id]),
+      path: a.path,
+      own: !a.anchor_id,
+    }))
   })
 }
 
@@ -86,8 +91,10 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   const pivot = seen.reduce((found, name, index) => (name.own && places.has(name.key) ? index : found), -1)
   const start = pivot < 0 ? 0 : places.get(seen[pivot].key)! + 1
 
+  const edge = seen[seen.length - 1]
   const across = match(seen, rows, pivot, start, rows.length, expected)
-  if (across?.sure && across.index === seen.length - 1 && across.at === expected) return across
+  const atExpectedEdge = across?.sure && across.index === seen.length - 1 && across.at === expected ? across : null
+  if (atExpectedEdge && (pivot >= 0 || rows[expected].path === edge.path)) return atExpectedEdge
 
   const names = new Set(seen.map((name) => name.key))
   const runEnd = (from: number) => {
@@ -101,7 +108,7 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   while (from < rows.length && !names.has(rows[from].key)) from++
   const to = runEnd(from)
   const first = match(seen, rows, pivot, from, to)
-  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return first
+  if (!first || containsPage(seen, rows, first.at + 1 - seen.length)) return atExpectedEdge ?? first
 
   // The whole displayed page can disambiguate an initial run of lookalikes. A partial run can still hide a new row.
   const continuation = new Map<string, { first: number; last: number }>()
@@ -112,7 +119,6 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
   }
   let continuesAcrossGap = false
   let edgeAcrossGap = false
-  const edgeKey = seen[seen.length - 1].key
   let earliest = Infinity
   for (let at = to + 1; at + seen.length <= rows.length; at++) {
     if (containsPage(seen, rows, at)) {
@@ -121,20 +127,25 @@ function locate(seen: Name[], rows: Name[], expected: number): Match | null {
       // A suffix can be a run of lookalikes. Weigh its ordered matches against
       // how much closer the complete page ends to the count-adjusted edge.
       const completeAdvantage = Math.abs(first.at - expected) - Math.abs(completeEdge - expected)
-      const reachesEdge = first.index === seen.length - 1 && (coversMost || first.score > Math.max(2, completeAdvantage))
+      // Use the stored path only to distinguish matching keys, which survive renames.
+      const earlierPathMatches = rows[first.at].path === edge.path && rows[completeEdge].path !== edge.path
+      if (first.index === seen.length - 1 && earlierPathMatches) return { ...first, beforeGap: true }
+      if (atExpectedEdge) return atExpectedEdge
+      const reachesEdge = first.index === seen.length - 1 &&
+        (coversMost || first.score > Math.max(2, completeAdvantage))
       if (reachesEdge || (coversMost && (first.startsAtLead || edgeAcrossGap)) || continuesAcrossGap) {
         return { ...first, beforeGap: true }
       }
       return { index: seen.length - 1, at: completeEdge, sure: true, tied: false }
     }
-    if (rows[at].key === edgeKey) edgeAcrossGap = true
+    if (rows[at].key === edge.key) edgeAcrossGap = true
     const indexes = continuation.get(rows[at].key)
     if (indexes) {
       if (indexes.last > earliest) continuesAcrossGap = true
       earliest = Math.min(earliest, indexes.first)
     }
   }
-  return first
+  return atExpectedEdge ?? first
 }
 
 interface SequenceMatch extends Match {
