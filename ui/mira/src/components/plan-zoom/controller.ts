@@ -162,22 +162,26 @@ export class ZoomController {
     this.emit()
   }
 
-  /** A picked group, or ticket of the open group, outlives a new layout, with its place read again. */
+  /** A pick outlives a new layout: the same group, or the same panel's copy of a chip or ticket, read again. */
   private repick(): Selection | null {
     if (!this.selected) return null
     const P = this.pose(this.canvasLevel)
-    const key = itemKeyOf(this.selected.id)
-    if (key === null) {
-      const panel = P.by.get(this.selected.id)
-      if (!panel) return null
-      const at = panelTop(panel)
-      return { id: panel.id, at, hit: { id: panel.id, at, panel } }
+    const { id, hit } = this.selected
+    const again = (next: Hit): Selection => ({ id: next.id, at: next.at, hit: next })
+    if (hit?.chip) {
+      const chip = P.chips.find((q) => q.id === id && q.panel === hit.chip!.panel)
+      return chip ? again({ id, at: [chip.x + chip.w / 2, chip.y + chip.h / 2], chip }) : null
     }
-    if (this.graph.nodes.get(P.focus)!.children.length) return null
-    const box = P.boxes.find((b) => b.item.key === key)
-    if (!box) return null
-    const hit = boxHit(P, box)
-    return { id: hit.id, at: hit.at, hit }
+    const key = itemKeyOf(id)
+    if (key === null) {
+      const panel = P.by.get(id)
+      return panel ? again({ id, at: panelTop(panel), panel }) : null
+    }
+    const copies = P.boxes.filter((b) => b.item.key === key)
+    // The open group holds one copy, whichever level the pick was made on.
+    const leaf = !this.graph.nodes.get(P.focus)!.children.length
+    const box = copies.find((b) => b.panel === hit?.box?.panel) ?? (leaf ? copies[0] : undefined)
+    return box ? again(boxHit(P, box)) : null
   }
 
   private get level() {

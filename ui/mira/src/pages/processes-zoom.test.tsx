@@ -161,7 +161,7 @@ describe("grouping", () => {
     expect(linked("https://example.com/pr/1")).toBe("https://example.com/pr/1")
     expect(linked("http://example.com/pr/1")).toBe("http://example.com/pr/1")
     expect(linked("HTTPS://example.com/pr/1")).toBe("https://example.com/pr/1")
-    for (const url of ["https:example.com/pr/1", "https:///example.com/pr/1", "http:\\\\example.com"]) expect(linked(url)).toBeUndefined()
+    for (const url of ["https:example.com/pr/1", "https:///example.com/pr/1", "http:\\\\example.com", "https://example.com\\pr/1", "https://exa\tmple.com/pr/1", "https://example.com/pr/1\n"]) expect(linked(url)).toBeUndefined()
     for (const url of ["mailto:baker@example.com", "javascript:alert(1)", "/pr/1", "//example.com/pr/1", "example.com/pr/1", ""])
       expect(linked(url)).toBeUndefined()
   })
@@ -777,6 +777,21 @@ describe("the Processes view", () => {
     await act(async () => { document.documentElement.classList.toggle("dark") })
     await press("+")
     document.documentElement.classList.remove("dark")
+    expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
+  })
+
+  it("opens the panel of the picked chip after the canvas changes width", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
+    const data = twice()
+    await mount("/map?show=zoom", data)
+    const copies = makePose(processesGraph(data), "r", 900, canvasHeight(), false, measure).chips.filter((c) => c.id === "m:plan/rye")
+    expect(copies).toHaveLength(2)
+    const second = copies[1]!
+    click(second.x + second.w / 2, second.y + second.h / 2, { pointerType: "touch" })
+    width.mockReturnValue(700)
+    act(() => { window.dispatchEvent(new Event("resize")) })
+    expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy()
+    await press("+")
     expect(trail().at(-1)).toBe(`Process${processesGraph(data).nodes.get(second.panel)!.title}`)
   })
 
