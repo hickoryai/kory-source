@@ -23,9 +23,9 @@ their files stored. A GitHub login counts for a person when an administrator lin
 When the decision names no file, the files of the area's decisions are used.
 
 Nobody is asked when no source names an author, when the save is Personal, or when the
-caller's token names no person. A repository-scoped token is not asked either: it may not
-answer a comparison, so its save goes on as when the check cannot run. A Personal decision never makes an author and is never
-compared, named or counted.
+caller's token names no person. A save with a repository-scoped token is not asked about
+either: it may not answer a comparison, so its save goes on as when the check cannot run. A
+Personal decision never makes an author and is never compared, named or counted.
 
 ## The steps
 
@@ -52,6 +52,52 @@ compared, or the caller may no longer read one that is being compared, nothing i
 the agent sends `put_decision` again. The save checks this once more in its own transaction,
 under a lock on each of those decisions. If the person's access no longer covers a decision
 that the question names, the confirmation is refused and the question stays.
+
+## A direct replacement and a switch to shared
+
+Two other changes are held by the same rules, limits and answers. For both, the decision
+itself is no part of its area, so it makes nobody an author.
+
+**`supersede_decision`.** The decision to be replaced is always part of the area and, once
+the agent has answered, always one of the `changes` with `reverses`, whatever it found.
+It counts as a direct tie when the decisions share a file, symbol or concept. Without a
+direct tie, a word match counts toward authorship when it matches both decisions.
+The person is still asked when the agent reports that the comparison failed. A
+repository-scoped token may not answer a comparison, so its call goes straight to the
+question, which then names only the decision to be replaced. A comparison of the same
+replacement that waits for an unrestricted token gives way to that question.
+Decisions that the person already answered about are not compared again. `supersede` makes
+the replacement, `keep` leaves both decisions as they are. A call that is refused, such as
+one for an unknown id, is refused at once. Nothing is asked when either decision is
+Personal: only its owner can then make the call, and it changes nothing for anybody else.
+A session's quoted owner words do not skip the question, as for a save.
+
+**Personal to Repository or Organization on the Decisions page.** This is asked only of the
+decision's own person. An admin who corrects someone else's scope is not asked.
+
+1. The page has no agent, and no model runs on the server. So Kory Source sends an agent
+   message to the newest live session of that dashboard account. It holds the `chl_` id and
+   no text. Accounts that differ only by case count as different people.
+2. That agent answers the comparison through `complete_text_decision_check`. Any agent of
+   the same person may. If no decision is changed, the last answer shares the decision.
+3. Otherwise the page shows the `changes`, and the person answers there or through their
+   agent with `resolve_conflict`. `keep` leaves it Personal, also before the comparison ends.
+
+The check does not hold the switch when it cannot run: with no live session that can
+receive messages, the decision is shared at once. When no agent finishes the comparison
+within 5 minutes of the switch, the agent clean-up job shares it. A question that the
+person does not answer in 7 days is deleted, and the decision stays Personal. So does the
+decision of an account that is removed while its switch waits.
+
+`GET /api/registry/objects/{id}/scope-question` gives the owner the state of a waiting
+switch, and `POST` answers it with the question's `id` and a `choice`. To everybody else
+nothing waits. The earlier author gets a notice only once the decision is shared.
+
+If either decision of a replacement, or the one to be shared, is edited or ends while the
+change is held, the change is not made and has to be sent again.
+
+A confirmed replacement or switch adds a `change_confirmed` version to the decision's
+history. Who decided it, and when, stay as they were.
 
 ## Plans and tickets
 
@@ -115,7 +161,8 @@ No model runs on the server. The lookup may take 2 seconds, inside the save's ow
 and the background conflict check still judges it. The one exception is a question whose
 own write was sent but not confirmed in time: then the save answers that it timed out, and
 sending it again finds the question or starts over. A comparison that the agent reports as
-failed does not hold the save either.
+failed does not hold the save either. Only a direct replacement is still asked about then,
+because the call itself names what it replaces.
 
 ## Page and monitor owners
 

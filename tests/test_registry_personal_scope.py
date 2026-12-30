@@ -12,13 +12,14 @@ import json
 import re
 import threading
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
-from mira.registry import Actor, access, migrations, questions, set_registry
+from mira.registry import Actor, access, api, migrations, questions, set_registry
 from mira.registry.access import AccessContext, context_for_actor, context_for_dashboard_user
 from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
@@ -143,7 +144,7 @@ def add_personal(w: dict, **fields) -> str:
     return oid
 
 
-def client_of(reg: Registry):
+def client_of(reg: Registry, account_ids: dict[str, int] | None = None):
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
 
@@ -156,6 +157,8 @@ def client_of(reg: Registry):
         request.state.user = user(
             request.headers.get("x-test-user", OTHER), admin="x-test-admin" in request.headers
         )
+        if account_ids is not None:
+            request.state.user.id = account_ids[request.state.user.username]
         return await call_next(request)
 
     install(app)
@@ -1228,8 +1231,19 @@ def test_an_import_keeps_a_decision_personal(world):
 # ── correcting a scope ──────────────────────────────────────────────────
 
 
-def test_the_owner_and_an_admin_correct_a_scope_and_nobody_else(world):
-    reg, client = world["reg"], client_of(world["reg"])
+def test_the_owner_and_an_admin_correct_a_scope_and_nobody_else(world, monkeypatch):
+    boss = ("boss@example.com", True)
+    account_ids = {OWNER: 7, OTHER: 8, boss[0]: 9}
+    accounts = {
+        user_id: SimpleNamespace(id=user_id, username=name, is_admin=name == boss[0])
+        for name, user_id in account_ids.items()
+    }
+    monkeypatch.setattr(
+        api,
+        "app_db",
+        lambda: SimpleNamespace(user_for_scope=lambda uid: nullcontext(accounts.get(uid))),
+    )
+    reg, client = world["reg"], client_of(world["reg"], account_ids)
     oid = put(reg, "Reports open with a table", OWNERS_AGENT, session="sess-8")["id"]
     url = f"/api/registry/objects/{oid}"
     assert rest(client, "GET", url, None).json()["can_set_scope"] is False
@@ -1244,7 +1258,6 @@ def test_the_owner_and_an_admin_correct_a_scope_and_nobody_else(world):
     assert rest(client, "POST", f"{url}/scope", {"scope": "org"}).status_code == 404
 
     # An admin, who does not become its owner.
-    boss = ("boss@example.com", True)
     assert rest(client, "POST", f"{url}/scope", {"scope": "repo"}, *boss).json()["scope"] == "repo"
     assert reg.get(oid)["scope_owner"] == ""
     rest(client, "POST", f"{url}/scope", {"scope": "personal"}, *boss)

@@ -21,7 +21,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from mira.registry import Actor, install, set_registry
+from mira.registry import Actor, get_registry, install, set_registry
 from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import CLAIM, canonical_sha256
 from mira.registry.mcp import _tool_evidence, handle_message
@@ -73,6 +73,29 @@ async def call(name: str, args: dict, *, value=None, claim=None, actor=OWNER_ACT
 async def owner_call(name: str, args: dict, value: dict | None = None) -> dict:
     value = value or chain()
     result = await call(name, args, value=value, claim=canonical_sha256(value))
+    assert result["isError"] is False, result
+    return result["structuredContent"]
+
+
+async def replace_call(args: dict, value: dict | None = None, actor=OWNER_ACTOR) -> dict:
+    """A replacement in another author's area, confirmed on the owner's same words."""
+    value = value or chain()
+    bound = {"value": value, "claim": canonical_sha256(value), "actor": actor}
+    reply = (await call("supersede_decision", args, **bound))["structuredContent"]
+    assert reply["challenge"] == "compare" and owner_messages(get_registry()) == 0
+    while reply.get("pending_work"):
+        answers = []
+        for item in reply["pending_work"]:
+            shown = json.loads(item["prompt"].rsplit("\n\n", 1)[1])["decisions"]
+            text = json.dumps({i: {"relation": "none"} for i in shown})
+            answers.append({"work_id": item["work_id"], "text": text})
+        check = {"job_id": reply["id"], "answers": answers}
+        reply = (await call("complete_text_decision_check", check, actor=actor))[
+            "structuredContent"
+        ]
+    assert reply["challenge"] == "ask_person"
+    answer = {"id": reply["id"], "choice": "supersede"}
+    result = await call("resolve_conflict", answer, **bound)
     assert result["isError"] is False, result
     return result["structuredContent"]
 
@@ -129,7 +152,7 @@ def owner_messages(reg: Registry) -> int:
 async def test_supersede_on_owner_words_replaces_the_record_and_stores_the_words(reg):
     old = await decision(reg, "Retry three times", "b1")
     new = await decision(reg, "Retry five times", "b2")
-    out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
+    out = await replace_call({"new_id": new, "old_id": old})
     assert out["applied"] is True and out["old"]["status"] == "superseded"
     status, evidence = current_version(reg, old)
     assert status == "superseded" and len(evidence) == 2
@@ -141,16 +164,8 @@ async def test_owner_words_match_the_token_owner_not_its_user_id_sub(reg):
     old = await decision(reg, "Retry three times", "b1")
     new = await decision(reg, "Retry five times", "b2")
     actor = Actor("human", "usr_7f3a9c", owner="Owner@Example.test")
-    value = chain()
-    result = await call(
-        "supersede_decision",
-        {"new_id": new, "old_id": old},
-        value=value,
-        claim=canonical_sha256(value),
-        actor=actor,
-    )
-    assert result["isError"] is False, result
-    assert result["structuredContent"]["applied"] is True
+    out = await replace_call({"new_id": new, "old_id": old}, actor=actor)
+    assert out["applied"] is True
     _, evidence = current_version(reg, old)
     assert_owner_words(reg, evidence[0], old)
 
@@ -169,7 +184,7 @@ async def test_owner_words_let_an_agents_record_replace_a_persons(reg):
             AGENT,
         )
     )["object"]["id"]
-    out = await owner_call("supersede_decision", {"new_id": new, "old_id": old})
+    out = await replace_call({"new_id": new, "old_id": old})
     assert out["applied"] is True
     assert out["old"]["status"] == "superseded"
     assert out["new"]["status"] == "recorded"
@@ -289,7 +304,8 @@ async def test_link_anchor_on_owner_words_versions_the_decision(reg, approve):
 async def test_a_token_without_the_claim_is_unchanged(reg):
     old = await decision(reg, "Retry three times", "b1")
     new = await decision(reg, "Retry five times", "b2")
-    result = await call("supersede_decision", {"new_id": new, "old_id": old}, value=chain())
+    args = {"new_id": new, "old_id": old}
+    result = await call("supersede_decision", args, value=chain(), actor=AUTHOR)
     assert result["isError"] is False
     assert result["structuredContent"]["applied"] is True
     assert owner_messages(reg) == 0
@@ -390,7 +406,7 @@ def assert_signed_quote(reg: Registry, eid: str) -> None:
 async def test_supersede_on_signed_in_quote(reg):
     old = await decision(reg, "Retry three times", "b1")
     new = await decision(reg, "Retry five times", "b2", AGENT)
-    out = await owner_call("supersede_decision", {"new_id": new, "old_id": old}, signed_quote())
+    out = await replace_call({"new_id": new, "old_id": old}, signed_quote())
     assert out["applied"] is True
     status, evidence = current_version(reg, old)
     assert status == "superseded"
@@ -609,7 +625,7 @@ async def test_overlapping_signed_quote_and_owner_message_are_both_masked_in_tit
         {"id": old, "path": "src/retry.py"},
         signed_quote(quote="one two three four five six"),
     )
-    await owner_call("supersede_decision", {"new_id": new, "old_id": old}, chain(text=title))
+    await replace_call({"new_id": new, "old_id": old}, chain(text=title))
     shown = present(reg.db, reg.get(old), viewer_for_actor(AUTHOR))
     for key in ("title", "plain_title"):
         assert "seven" not in shown[key] and "eight" not in shown[key]

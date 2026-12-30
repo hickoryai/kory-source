@@ -479,6 +479,23 @@ export interface DecisionNotice {
   created_at: number
 }
 
+/** The owner's switch of a Personal decision to shared, while it waits for a comparison
+ *  by one of their agents (``compare``) or for their answer (``ask_person``). */
+export interface HeldScope {
+  id: string
+  challenge: "compare" | "ask_person"
+  scope: string
+  changes: {
+    decision_id: string
+    title: string
+    author: string
+    relation: "narrows" | "widens" | "reverses"
+    effect: string
+    text_clause: string
+    decision_clause: string
+  }[]
+}
+
 export const registryApi = {
   queue: () => fetchJson<RegistryObject[]>(`${base}/queue`),
   concepts: () => fetchJson<RegistryObject[]>(`${base}/concepts`),
@@ -520,7 +537,14 @@ export const registryApi = {
   batchDecision: (ids: string[], action: "confirm" | "retire", reason = "") =>
     postJson<BatchDecisionResult>(`${base}/objects/batch-decision`, { ids, action, reason }),
   setScope: (objectId: string, scope: string) =>
-    postJson<RegistryObject>(`${base}/objects/${id(objectId)}/scope`, { scope }),
+    postJson<RegistryObject | { held: HeldScope }>(`${base}/objects/${id(objectId)}/scope`, { scope }),
+  scopeQuestion: (objectId: string) =>
+    fetchJson<{ held: HeldScope | null }>(`${base}/objects/${id(objectId)}/scope-question`),
+  answerScopeQuestion: (objectId: string, questionId: string, choice: "keep" | "supersede") =>
+    postJson<{ saved: boolean }>(`${base}/objects/${id(objectId)}/scope-question`, {
+      id: questionId,
+      choice,
+    }),
   resolve: (objectId: string, choice: "keep" | "supersede" | "defer") =>
     postJson<RegistryObject>(`${base}/objects/${id(objectId)}/resolve`, { choice }),
   sessionConflicts: (session: string) =>

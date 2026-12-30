@@ -68,6 +68,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   page and at their next session start (migration 053). A change to nobody's area, a
   Personal decision and a save whose lookup is slow go through as before. Nothing here
   blocks a push. See `docs/decision-challenges.md`.
+- **Sharing a Personal decision and replacing a decision directly are asked about too.**
+  Both follow the rules of a shared save in another author's area. `supersede_decision`
+  replaces nothing until the person confirms. On the Decisions page, a person's own
+  Personal decision stays Personal while one of their agents compares it and until they
+  answer, there or through that agent. When they have no agent session, or none answers in
+  5 minutes, it is shared as before. See `docs/decision-challenges.md`.
 - **Registry access can follow GitHub write permission.** A gateway token may
   name the caller's GitHub account (`github_id`, `github_login`). An account that can
   write to any repository in the corpus policy reads imported history.

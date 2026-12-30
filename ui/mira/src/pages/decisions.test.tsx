@@ -3,7 +3,7 @@ import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { processMapApi, type MapSummary } from "@/lib/api/process-map"
-import { registryApi, type DecisionJob, type RegistryObject } from "@/lib/api/registry"
+import { registryApi, type DecisionJob, type HeldScope, type RegistryObject } from "@/lib/api/registry"
 
 import { DecisionDetail } from "@/components/dashboard/decision-detail"
 
@@ -250,6 +250,43 @@ describe("Decision scope", () => {
     await screen.findByText("Not anchored to code yet.")
     expect(screen.getByLabelText("Decision scope").textContent).toBe("Organization")
     expect(screen.getByRole("button", { name: "Change scope" })).toHaveProperty("disabled", true)
+  })
+
+  it("does not show an answered scope question when returning to a decision", async () => {
+    const mine = { ...DECISIONS[0], can_set_scope: true }
+    const other = DECISIONS[1]
+    const held: HeldScope = { id: "chl_example", scope: "org", challenge: "ask_person", changes: [] }
+    vi.spyOn(registryApi, "detail").mockImplementation(async (id) => ({
+      ...(id === mine.id ? mine : other),
+      anchors: [],
+      concepts: [],
+      relationships: [],
+    }))
+    vi.spyOn(registryApi, "chain").mockResolvedValue([])
+    const lookup = vi.spyOn(registryApi, "scopeQuestion").mockResolvedValue({ held: null })
+    vi.spyOn(registryApi, "setScope").mockResolvedValue({ held })
+    const answer = vi.spyOn(registryApi, "answerScopeQuestion").mockResolvedValue({ saved: false })
+    const onChanged = vi.fn()
+    const panel = (obj: RegistryObject) => (
+      <MemoryRouter>
+        <DecisionDetail objectId={obj.id} preview={{ userId: 1, obj }} isAdmin onChanged={onChanged} />
+      </MemoryRouter>
+    )
+    const { rerender } = render(panel(mine))
+    await screen.findByText("Not anchored to code yet.")
+    lookup.mockResolvedValue({ held })
+    await choose("Decision scope", "Organization")
+    fireEvent.click(screen.getByRole("button", { name: "Change scope" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Keep it Personal" }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(answer).toHaveBeenCalledWith(mine.id, held.id, "keep")
+
+    lookup.mockImplementation(() => new Promise(() => {}))
+    rerender(panel(other))
+    rerender(panel(mine))
+    await screen.findByText("Not anchored to code yet.")
+    expect(screen.queryByRole("button", { name: "Keep it Personal" })).toBeNull()
+    expect(screen.queryByText(/Not shared\./)).toBeNull()
   })
 
   it("does not offer Repository for a decision with no repository", async () => {

@@ -4394,8 +4394,9 @@ class Registry:
     # A person's own action on a record: its version cites the event as evidence.
     _APPROVAL_EVENTS = ("confirmed", "resolved_supersede", "supersede_chosen")
     # Owner words on these events ask for something else (a code link, a
-    # replacement that could not apply); they are not the record's approval.
-    _REQUEST_EVENTS = ("anchor_linked", "supersede_requested")
+    # replacement that could not apply, a replacement or shared scope that a person
+    # confirmed); they are not the record's approval.
+    _REQUEST_EVENTS = ("anchor_linked", "supersede_requested", "change_confirmed")
     _REALIZATION_EVENTS = ("realization",)
 
     def _lifecycle(
@@ -5152,13 +5153,7 @@ class Registry:
                     if self._replaced_by_link(rel):
                         self._require_same_audience(obj, self.get(rel["target_id"]))
             elif before == _access.PERSONAL:
-                for rel in self.relationships(object_id, direction="in"):
-                    if self._replaced_by_link(rel) and _access.is_personal(
-                        self.get(rel["source_id"])
-                    ):
-                        raise RegistryError(
-                            f"a personal decision replaced {object_id}; share that one first"
-                        )
+                self.require_shareable(object_id)
             self._validate(obj)
             # Shared decisions recorded while it was Personal were not compared with it.
             requeued = self.conflict_check_reason(object_id) == PRIVATE or (
@@ -5180,6 +5175,14 @@ class Registry:
         if requeued:
             _wake_recheck()
         return saved
+
+    def require_shareable(self, object_id: str) -> None:
+        """Refuse to share a decision that a Personal one replaced."""
+        for rel in self.relationships(object_id, direction="in"):
+            if self._replaced_by_link(rel) and _access.is_personal(self.get(rel["source_id"])):
+                raise RegistryError(
+                    f"a personal decision replaced {object_id}; share that one first"
+                )
 
     @staticmethod
     def _replaced_by_link(rel: dict) -> bool:

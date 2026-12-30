@@ -27,6 +27,7 @@ from mira.registry import (
     set_registry,
 )
 from mira.registry.access import context_for_actor
+from mira.registry.busy import RegistryBusy
 from mira.registry.db import RegistryDB
 from mira.registry.model import GitHubCaller
 from mira.registry.service import Registry
@@ -441,6 +442,93 @@ def test_a_decision_that_became_personal_is_not_shown_again(reg, client, rules, 
     assert secret not in shown and RULES["record"] not in shown
 
 
+@pytest.mark.parametrize("change", ["scope = 'personal'", "title = 'Record each batch twice.'"])
+def test_a_save_whose_area_changed_during_its_lookup_is_sent_again(
+    reg, client, rules, monkeypatch, change
+):
+    find, done = area_authors.find, []
+    monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 30)
+
+    def changed_meanwhile(*args):
+        area = find(*args)
+        if not done:
+            done.append(None)
+            update = f"UPDATE registry_decisions SET {change} WHERE id = ?"
+            reg.db.execute(update, (rules["record"],))
+        return area
+
+    monkeypatch.setattr(area_authors, "find", changed_meanwhile)
+    args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+    args |= {"scope": "repo", "anchors": [{"path": AREA}]}
+    refused = call(client, SAM, "put_decision", args, ok=False)
+    assert "changed meanwhile" in refused and RULES["record"] not in refused
+    assert CHANGE not in titles(reg) and held(reg) == 0
+    assert save(client)["challenge"] == "compare"
+
+
+def test_a_scope_update_waits_for_challenge_creation(reg, client, rules, monkeypatch):
+    if not reg.db.postgres:
+        pytest.skip("exercises PostgreSQL READ COMMITTED")
+    sources_changed = challenges._sources_changed
+    probes = []
+    secret = rules["record"]
+
+    def update(other):
+        other.execute("UPDATE registry_decisions SET scope = 'personal' WHERE id = ?", (secret,))
+
+    with contextlib.closing(reg.db.sibling()) as other:
+
+        def probe(*args):
+            changed = sources_changed(*args)
+            with pytest.raises(RegistryBusy), other.transaction():
+                other.execute("SET LOCAL lock_timeout = '50ms'")
+                update(other)
+            probes.append(secret)
+            return changed
+
+        monkeypatch.setattr(challenges, "_sources_changed", probe)
+        monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+        reply = save(client)
+        assert reply["challenge"] == "compare" and probes == [secret]
+        assert held(reg) == 1
+        update(other)
+
+
+def test_challenge_creation_uses_current_rows_even_with_a_snapshot(reg, client, rules, monkeypatch):
+    if not reg.db.mysql:
+        pytest.skip("exercises MySQL REPEATABLE READ")
+    earlier = save(client)["id"]
+    reg.db.execute(
+        "UPDATE registry_decisions SET title = 'Log every batch' WHERE id = ?", (rules["record"],)
+    )
+    with reg.db._conn.raw.cursor() as cursor:
+        cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    usable = challenges._usable
+    changed = []
+
+    with contextlib.closing(reg.db.sibling()) as other:
+
+        def make_personal_after_snapshot(reader, *args):
+            result = usable(reader, *args)
+            if reader is reg and not changed:
+                assert not result
+                other.execute(
+                    "UPDATE registry_decisions SET scope = 'personal' WHERE id = ?",
+                    (rules["outage"],),
+                )
+                changed.append(True)
+            return result
+
+        monkeypatch.setattr(challenges, "_usable", make_personal_after_snapshot)
+        monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
+        args = {"title": CHANGE, "body": CHANGE, "repo": REPO, "session": "now", "branch": "b2"}
+        args |= {"scope": "repo", "anchors": [{"path": AREA}]}
+        refused = call(client, SAM, "put_decision", args, ok=False)
+        assert changed and "changed meanwhile" in refused
+        assert RULES["outage"] not in refused
+        assert reg.db.execute("SELECT id FROM registry_challenges") == [(earlier,)]
+
+
 def test_reading_a_comparison_again_does_not_keep_its_text_longer(reg, client, rules):
     reply = save(client)
 
@@ -497,7 +585,7 @@ def test_the_second_of_two_equal_saves_is_not_shown_what_it_may_not_read(
 
     monkeypatch.setattr(challenges, "LOOKUP_SECONDS", 10.0)
     monkeypatch.setattr(area_authors, "find", won_by_a_twin)
-    with pytest.raises(save_budget.SaveTimedOut):
+    with pytest.raises(challenges._Changed):
         asyncio.run(screened())
     assert secret in json.dumps(twin[0])
     again = json.dumps(asyncio.run(screened()))

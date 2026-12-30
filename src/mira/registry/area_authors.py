@@ -67,17 +67,28 @@ def shown_author(row: dict, owners: frozenset[str]) -> str:
 
 
 def find(
-    reg: Registry, obj: dict, fields: dict, people: frozenset[str], access: AccessContext
+    reg: Registry,
+    obj: dict,
+    fields: dict,
+    people: frozenset[str],
+    access: AccessContext,
+    old: dict | None = None,
 ) -> Area | None:
     """The area ``obj`` would change, or None when ``people`` are not to be asked about it.
 
     None when they are an author of it, when no source names an author, and when
-    there is no decision to compare. ``obj`` is not stored.
+    there is no decision to compare. ``obj`` itself, when it is stored, is no part of
+    the area. ``old`` is a decision it is to replace, which always is.
     """
     paths = _paths(obj, fields.get("anchors") or [])
-    rows = _tied(reg, obj, fields, access)
+    rows = [row for row in _tied(reg, obj, fields, access) if row["id"] != obj["id"]]
+    if old is not None:
+        rows = [old, *(row for row in rows if row["id"] != old["id"])]
     if _made_one(reg, rows, people):
         return None
+    if old is not None and paths:
+        # Its files count too: the new decision names other ones.
+        paths = list(dict.fromkeys([*_anchor_paths(reg, [old]), *paths]))
     # Before the word search, which an author of the named files does not need.
     named = listed(reg.db, paths) if paths else None
     if named and named & people:
@@ -94,7 +105,8 @@ def find(
     if (free := MAX_CANDIDATES - len(rows)) > 0:
         # The slow part on a large registry, so only once the tied decisions leave room.
         words = _words(f"{obj['title']} {obj['summary']} {obj['body']}")
-        near, _ = reg._human_word_candidates(words, {row["id"] for row in rows}, free, access, obj)
+        seen = {obj["id"], *(row["id"] for row in rows)}
+        near, _ = reg._human_word_candidates(words, seen, free, access, obj)
     return _others(
         reg,
         rows,
@@ -550,17 +562,21 @@ def _tied(reg: Registry, obj: dict, fields: dict, access: AccessContext) -> list
 
 
 def _made_one(reg: Registry, rows: list[dict], people: frozenset[str]) -> bool:
-    """Whether one of ``rows`` is a decision of ``people``.
+    return next(_made_by(reg, rows, people), None) is not None
+
+
+def _made_by(reg: Registry, rows: list[dict], people: frozenset[str]) -> Iterator[dict]:
+    """The decisions of ``people`` among ``rows``.
 
     A popular area holds many decisions, so one query per few hundred of them picks
     those that name these people, and only they are read in full.
     """
     sessions = wording._session_systems()
-    likely = [
-        row
+    likely = {
+        row["id"]: row
         for row in rows
         if row["source_system"] in sessions or wording.identity(row["author"]) in people
-    ]
+    }
     left = {row["id"]: row for row in rows}
     ids = list(left)
     for start in range(0, len(ids), _IN_BATCH):
@@ -574,8 +590,8 @@ def _made_one(reg: Registry, rows: list[dict], people: frozenset[str]) -> bool:
         ):
             labels = json.loads(raw) if isinstance(raw, str) else raw
             if isinstance(labels, dict) and wording.identity(labels.get("owner")) in people:
-                likely.append(left[object_id])
-    return any(reg.decision_owners(row) & people for row in likely)
+                likely[object_id] = left[object_id]
+    yield from (row for row in likely.values() if reg.decision_owners(row) & people)
 
 
 # ── the past year's changes ──────────────────────────────────────────────

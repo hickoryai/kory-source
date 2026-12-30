@@ -1579,7 +1579,12 @@ confirms it. See `docs/decision-challenges.md`.
   is up.
 - `src/mira/registry/api.py`, `ui/mira/src/pages/decision-notices.tsx` (new): the notices.
 
-No upstream file changes.
+HAI-16797 holds two more changes the same way: `supersede_decision`, and a person's switch
+of their own Personal decision to shared. The page's part is
+`ui/mira/src/components/dashboard/scope-question.tsx` (new) and the `scope-question` routes
+in `api.py`.
+
+Upstream file: `src/mira/dashboard/db.py`. `get_user` reads one account by its id.
 
 Plans, tickets and the shared hook follow the same rule (HAI-16647):
 
