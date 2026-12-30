@@ -26,6 +26,7 @@ export interface WantedPage {
 interface Name {
   key: string
   repoKey: string
+  anchorId: string
   path: string
   /** No other record has this name. Two stored paths of one record can share an index id. */
   own: boolean
@@ -40,6 +41,7 @@ function recordNames(items: AnchorGroup[]): Name[] {
     return a.objects.map((o) => ({
       key: JSON.stringify([...repo, ...anchor, o.id]),
       repoKey,
+      anchorId: a.anchor_id,
       path: a.path,
       own: !a.anchor_id,
     }))
@@ -309,8 +311,12 @@ export async function readAnchorPage({ shown, forward }: WantedPage, isOpen: () 
         const earlierBoundary = found?.sure && found.index === last && found.at < at &&
           sameStoredFile(rows[found.at], boundary)
         const sameFile = (saved: Name) => sameStoredFile(saved, boundary)
-        const matches = (saved: Name, row: Name | undefined) =>
-          saved.key === row?.key && (row.path === saved.path || (sameFile(saved) && row.path === current.path))
+        const matches = (saved: Name, row: Name | undefined) => {
+          if (saved.key !== row?.key) return false
+          const sibling = sameFile(saved) && saved.anchorId === boundary.anchorId
+          if (sibling) return row.path === current.path
+          return row.path === saved.path || (sameFile(saved) && row.path === current.path)
+        }
         // An unchanged neighbor from another stored file corroborates a rename.
         const hasIndependentNeighbor = !sameFile(after) || before.some((saved) => !sameFile(saved))
         const hasContext = before.length > 0 && hasIndependentNeighbor && matches(after, rows[at + 1]) &&
