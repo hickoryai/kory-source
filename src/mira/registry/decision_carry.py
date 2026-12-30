@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 MARGIN = 3
 # Text such as a lone bracket is never enough by itself to find a line again.
 _WORD = re.compile(r"\w{3}")
+_WORD_CHAR = re.compile(r"\w")
 CARRIED_NOTE = (
     "This finding is from an earlier version of this pull request. Its lines did not change, "
     "so it stays open."
@@ -116,20 +117,32 @@ class DiffLines:
         if place is None or not _WORD.search(clause):
             return place, ""
         extra = clause.count("\n")
+        starts_with_word = bool(_WORD_CHAR.match(clause))
+        ends_with_word = bool(_WORD_CHAR.match(clause, len(clause) - 1))
         for start, lines in self.files.get(place.path, []):
             if not start <= place.first <= place.last < start + len(lines):
                 continue
             lead = max(0, place.first - start - extra)
             text = "\n".join(lines[lead : place.last - start + extra + 1])
             anchored = None
-            for match in re.finditer(r"(?=" + re.escape(clause) + ")", text):
-                first = start + lead + text.count("\n", 0, match.start())
+            offset = previous = 0
+            first = start + lead
+            while (match := text.find(clause, offset)) != -1:
+                # An overlapping match can expand the anchor in a different direction.
+                offset = match + 1
+                if starts_with_word and match > 0 and _WORD_CHAR.match(text, match - 1):
+                    continue
+                if ends_with_word and _WORD_CHAR.match(text, match + len(clause)):
+                    continue
+                first += text.count("\n", previous, match)
+                previous = match
                 last = first + extra
                 if first > place.last or last < place.first:
                     continue
-                if anchored is not None:
+                candidate = Place(place.path, min(first, place.first), max(last, place.last))
+                if anchored is not None and anchored != candidate:
                     return place, ""
-                anchored = Place(place.path, min(first, place.first), max(last, place.last))
+                anchored = candidate
             if anchored is not None:
                 return anchored, clause
             break
