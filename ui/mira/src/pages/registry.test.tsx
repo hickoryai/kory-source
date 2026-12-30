@@ -652,12 +652,17 @@ it("Next skips isolated lookalikes before the intact page", async () => {
   expect(shown()[0]).toBe(1002)
 })
 
-it("Next finds the intact page after a short matching run", async () => {
+it.each([
+  { from: 0, to: 2, total: 400 },
+  { from: 98, to: 100, total: 400 },
+  { from: 98, to: 100, total: 402 },
+  { from: 20, to: 80, total: 400 },
+])("Next finds the intact page after lookalikes for rows $from to $to ($total rows)", async ({ from, to, total }) => {
   const list = range(0, 400).map(indexed)
   const anchors = serve(list)
   await openAt(0, 400)
-  list.unshift(indexed(0), indexed(1), indexed(1000))
-  list.splice(400)
+  list.unshift(...range(from, to).map(indexed), indexed(1000))
+  list.splice(total)
   anchors.mockClear()
   await turn("Next")
   expect(shown()).toEqual(range(100, 200))
