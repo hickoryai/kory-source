@@ -742,83 +742,104 @@ def test_a_startup_pass_told_to_end_prepares_no_more_answers_for_agents(make, mo
     assert len(kept(reg).own) == 5
 
 
-def reads_after(monkeypatch, stop) -> list[int]:
-    """How many texts each read asked for that began once ``stop`` was set."""
-    late: list[int] = []
-    infos = wording.Store.infos
+def same_stamps(reg, monkeypatch) -> None:
+    """Kept answers hold here as they do on PostgreSQL, the only one with row versions."""
+    if not reg.db.postgres:
+        stamps = lambda db, ids: db.execute("SELECT 1") and dict.fromkeys(ids, ("same",))  # noqa: E731
+        monkeypatch.setattr(wording, "text_stamps", stamps)
 
-    def noted(self, ids):
-        ids = list(ids)
-        if stop.is_set() and ids:
-            late.append(len(ids))
-        return infos(self, ids)
 
-    monkeypatch.setattr(wording.Store, "infos", noted)
+def work_after(monkeypatch, stop) -> list[str]:
+    """The statements and the writes of kept answers that began once ``stop`` was set."""
+    late: list[str] = []
+
+    def noted(owner, name):
+        step = getattr(owner, name)
+
+        def run(*args, **kwargs):
+            if stop.is_set():
+                late.append(name)
+            return step(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, run)
+
+    noted(RegistryDB, "execute")
+    noted(readable_words, "_store")
+    noted(readable_words, "_store_spare")
     return late
 
 
-@pytest.mark.parametrize("agents", [False, True], ids=["shared answers", "agents' answers"])
-def test_a_startup_pass_told_to_end_checks_no_more_kept_answers(make, monkeypatch, agents):
-    """New private wording makes the next pass look at each kept answer again."""
+@pytest.mark.parametrize(
+    ("step", "agents", "at"),
+    [
+        ("changed_since", False, 1),
+        ("changed_since", False, 6),
+        ("_current", False, 1),
+        ("_current", True, 1),
+    ],
+)
+def test_a_startup_pass_told_to_end_checks_no_more_kept_answers(
+    make, monkeypatch, step, agents, at
+):
+    """New private wording makes the next pass look at each of the six kept answers again."""
     reg = make([(f"Gauge {i}", "So {said}.") for i in range(5)])
+    same_stamps(reg, monkeypatch)
     readable_words.warm(reg.db)
-    assert len(kept(reg).own) == 5
+    assert (len(kept(reg).shared), len(kept(reg).own)) == (6, 5)
     CHANGES["private wording"](reg)
     stop, looked = threading.Event(), []
-    current = readable_words.Reader._current
+    owner = readable_words.Reader if step == "_current" else wording.HandRuns
+    before = getattr(owner, step)
 
-    def first(self, *args):
-        if (self.viewer != NOBODY) == agents:
-            looked.append(self.viewer)
-            stop.set()
-        return current(self, *args)
+    def noted(self, *args):
+        if step == "changed_since" or (self.viewer != NOBODY) == agents:
+            looked.append(args)
+            if len(looked) == at:
+                stop.set()
+        return before(self, *args)
 
-    monkeypatch.setattr(readable_words.Reader, "_current", first)
-    late = reads_after(monkeypatch, stop)
+    monkeypatch.setattr(owner, step, noted)
+    late = work_after(monkeypatch, stop)
     readable_words.warm(reg.db, stop)
-    assert len(looked) == 1
+    assert len(looked) == at
     assert not late
 
 
-@pytest.mark.parametrize("when", ["before", "shared", "first agent", "last agent"])
-def test_a_startup_pass_told_to_end_begins_no_next_phase(make, monkeypatch, when):
+PHASES = ["index", "shared", "typed in", "index", "index", "own", "own"]
+
+
+@pytest.mark.parametrize("count", range(1, len(PHASES) + 1))
+def test_a_startup_pass_told_to_end_begins_no_next_phase(make, monkeypatch, count):
     """The stop comes as one phase is done: the next reads nothing and keeps nothing."""
     reg = make([("Gauge A", "So {said}."), ("Gauge B", f"So {ELSE}.")])
     CHANGES["private wording"](reg)
+    same_stamps(reg, monkeypatch)
     readable_words.warm(reg.db)
     assert len(kept(reg).own) == 2
     # Every shared answer is kept, so the texts for the agents' answers are not read yet.
     kept(reg).own.clear()
     stop, done = threading.Event(), []
-    shared, own = readable_words.Reader._shared, readable_words.Reader._own
-    index = wording.hand_index
 
     def ends(name, step):
         def run(*args):
             out = step(*args)
             done.append(name)
-            if (
-                done
-                == {
-                    "before": ["index"],
-                    "shared": ["index", "shared"],
-                    "first agent": ["index", "shared", "index", "index", "own"],
-                    "last agent": ["index", "shared", "index", "index", "own", "own"],
-                }[when]
-            ):
+            if len(done) == count:
                 stop.set()
             return out
 
         return run
 
-    monkeypatch.setattr(wording, "hand_index", ends("index", index))
-    monkeypatch.setattr(readable_words.Reader, "_shared", ends("shared", shared))
-    monkeypatch.setattr(readable_words.Reader, "_own", ends("own", own))
-    late = reads_after(monkeypatch, stop)
-    readable_words.warm(reg.db, stop)
-    assert stop.is_set() and not late and not kept(reg).own
-    assert len(done) == {"before": 1, "shared": 2, "first agent": 5, "last agent": 6}[when]
-    monkeypatch.undo()
+    reader = readable_words.Reader
+    with monkeypatch.context() as patch:
+        patch.setattr(wording, "hand_index", ends("index", wording.hand_index))
+        patch.setattr(reader, "_shared", ends("shared", reader._shared))
+        patch.setattr(reader, "_typed_in", staticmethod(ends("typed in", reader._typed_in)))
+        patch.setattr(reader, "_own", ends("own", reader._own))
+        late = work_after(patch, stop)
+        readable_words.warm(reg.db, stop)
+        assert done == PHASES[:count]
+        assert not late and not kept(reg).own
     readable_words.warm(reg.db)
     assert len(kept(reg).own) == 2
 
