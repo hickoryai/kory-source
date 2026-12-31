@@ -104,15 +104,19 @@ again by itself:
   second run starts with the other gate model.
 - **Until.** A review posts, a newer commit replaces this one, the pull request closes,
   or 24 hours pass since the first failure. After that the review is `skipped`, and the
-  next pull request event or a requested review starts again.
+  next pull request event or a requested review starts again. A retry that could not
+  start before then does not run.
 - **Outages.** A model or GitHub outage during these retries uses the same schedule, so
   it does not end them.
 - **What you see.** The state is `retrying`. `reason` names the failure and the time of
-  the next retry, in UTC. `max_attempts` is `null`, because time ends the retries.
+  the next retry, in UTC. It names the newest failure, which can be an outage. `max_attempts` is `null`, because time ends the retries.
   When the first retry fails too, `retry_at` is set and the check on GitHub shows
-  "Action required" until the next retry starts. An unreadable answer that comes back
+  "Action required" until the next retry starts. `failed_at` and the check's
+  `completed_at` are the time of that failure, so each failure can be told apart. An unreadable answer that comes back
   every time has a cause that retries do not fix, so someone should read the logs.
-- **Sooner.** A requested review starts the waiting retry now.
+- **Sooner.** A requested review starts the waiting retry now and allows 24 more hours.
+- **Posting.** A finished review that GitHub does not accept yet is not one of these
+  retries. It keeps its own schedule.
 
 The gate never passes without a posted review. The late review alert keeps counting
 while a commit waits for a retry.

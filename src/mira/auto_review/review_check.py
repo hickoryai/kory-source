@@ -132,6 +132,10 @@ def check_payload(owner: str, repo: str, status: ReviewStatus) -> dict[str, Any]
     }
     if conclusion:
         payload["conclusion"] = conclusion
+    if conclusion == "action_required" and status.failed_at:
+        # Tells one failure from the next. GitHub's own time would be the time of the
+        # write, and a check that goes from one failure to the next can keep the old one.
+        payload["completed_at"] = status.failed_at.replace("+00:00", "Z")
     if status.started_at and state != "queued":
         payload["started_at"] = status.started_at.replace("+00:00", "Z")
     return payload

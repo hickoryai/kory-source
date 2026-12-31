@@ -138,6 +138,8 @@ required_ci() {
 
 # stdin: the check runs of the head. Prints "failed <time> <title>" when the newest check
 # of the Kory Source app says the review failed, and "open <title>" while it is not done.
+# Pull requests on one commit share its check, and its link names the one that it shows.
+# A check that shows another pull request than $1 says nothing about this one.
 read -r -d '' REVIEW_CHECK_PY <<'PY' || true
 import json
 import os
@@ -154,6 +156,9 @@ runs = [
 ]
 if runs:
     run = max(runs, key=lambda item: item["id"])
+    shown = str(run.get("details_url") or "").rstrip("/")
+    if not shown.endswith("/pull/" + sys.argv[1]):
+        sys.exit()
     title = " ".join(str((run.get("output") or {}).get("title") or "").split())[:200]
     if run["status"] != "completed":
         print("open", title)
@@ -165,7 +170,7 @@ PY
 # the review reads, so a failed read is not an error.
 review_check() {
   gh api "repos/$REPO/commits/$1/check-runs?check_name=Kory%20Source%20review&per_page=100" 2>/dev/null |
-    python3 -I -c "$REVIEW_CHECK_PY" 2>/dev/null || true
+    python3 -I -c "$REVIEW_CHECK_PY" "$PR" 2>/dev/null || true
 }
 
 # $1: a pr_head answer. A merged or closed PR has nothing left to wait for.
@@ -359,7 +364,7 @@ while :; do
   # A failed review can need someone to act, also when Kory Source retries it later. Two
   # polls in a row must say so, because the check of a review requested just now can be seconds old.
   # This is after the outage waiver, which a check from before the outage must not stop.
-  review="" failed_at=""
+  review="" failed_at="" acked_failure=0
   [ "$kory_head" != absent ] || review="$(review_check "$full")"
   case "$review" in
     failed*)
@@ -368,6 +373,7 @@ while :; do
       # Both are UTC in one format, so text order is time order.
       if [ -n "$SINCE" ] && ! [[ "${failed_at%Z}" > "${SINCE:0:19}" ]]; then
         review_failures=0
+        acked_failure=1
         review="open $review"
       else
         review_failures=$((review_failures + 1))
@@ -388,7 +394,8 @@ while :; do
   remaining=$((deadline - $(date +%s)))
   if [ "$remaining" -le 0 ] || { [ "$MAX_POLLS" -gt 0 ] && [ "$polls" -ge "$MAX_POLLS" ]; }; then
     # The 30 minutes have passed and the gate review is still absent.
-    if [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
+    # An ack says that the failure it covers is handled, so nothing asks for a review again.
+    if [ "$acked_failure" = 0 ] && [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
       note="Kory has not reviewed this head. The ship keeps waiting and does not merge. Request the review with request_review or a PR comment that says only \`@kory-source re-review\`; never push to get one."
       if [ "$ci" = success ]; then
         echo "FEEDBACK waiting-for-kory $state — $note Call again to keep waiting.$review_note"

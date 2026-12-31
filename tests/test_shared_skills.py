@@ -574,6 +574,7 @@ def _check(ident: int = 1, conclusion: str | None = "action_required", **over: o
         "id": ident,
         "name": "Kory Source review",
         "app": {"slug": "kory-source"},
+        "details_url": "https://github.com/example/project/pull/7",
         "status": status,
         "conclusion": conclusion,
         "completed_at": "2026-01-02T00:00:00Z" if conclusion else None,
@@ -594,13 +595,27 @@ def test_a_review_that_ended_without_a_result_ends_the_wait(shell, ship):
     again = ship.wait(shell, "7", "2026-01-02T00:00:00Z", polls=3)
     assert again.startswith("FEEDBACK none ") and "could not be read" in again
     assert "review-failed" in ship.wait(shell, "7", "2026-01-01T00:00:00Z", polls=3)
+    # The failure is handled, so also an old head is not told to request a review again.
+    ship.state["committed"] = "2026-01-01T00:00:00Z"
+    ship.state["checks"] = []
+    old = ship.wait(shell, "7", "2026-01-02T00:00:00Z", polls=3)
+    assert old.startswith("FEEDBACK none ") and "re-review" not in old
     # One poll can still see the check from before a request.
+    ship.state["committed"] = "2999-01-01T00:00:00Z"
     assert ship.wait(shell).startswith("FEEDBACK none ")
 
 
 def test_only_a_failed_review_of_the_app_ends_the_wait(shell, ship):
     other = _check(app={"slug": "someone-else"})
-    for runs in ([], [other], [_check(), _check(2, "neutral")], [_check(), _check(2, None)]):
+    # The check of a shared commit can show another pull request.
+    shared = _check(details_url="https://github.com/example/project/pull/17")
+    for runs in (
+        [],
+        [other],
+        [shared],
+        [_check(), _check(2, "neutral")],
+        [_check(), _check(2, None)],
+    ):
         ship.state["runs"] = runs
         assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory "), runs
     ship.state["runs"], ship.state["fail"] = [_check()], ["runs"]

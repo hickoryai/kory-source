@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from mira.auto_review.review_check import check_payload
@@ -59,6 +60,18 @@ class Line:
         return self.store.enqueue(
             platform="github", head_sha=head, base_sha=BASE, installation_id=1, role="gate", **PULL
         )[0]
+
+    def request(self, delivery):
+        return self.store.request_review(
+            head_sha=HEADS[0],
+            base_sha=BASE,
+            installation_id=1,
+            title="",
+            delivery_key=delivery,
+            role="gate",
+            skill="review-pr",
+            **PULL,
+        )
 
     def claim(self):
         return self.store.claim_next("worker", lease_seconds=60, deadline_seconds=60)
@@ -163,11 +176,80 @@ async def test_a_push_without_an_event_ends_the_retries(line):
     assert len(line.lines) == 1
 
 
+async def test_a_commit_that_is_current_again_starts_its_own_retries(line):
+    await line.run()
+    line.push(HEADS[1])
+    moved = line.store.advance(line.claim().id, HEADS[0])
+    assert (moved.id, moved.state) == (line.first.id, "running")
+    assert (moved.output_retry_count, moved.output_retry_since, moved.output_failed_at) == (0, 0, 0)
+
+
 async def test_a_closed_pull_request_ends_the_retries(line):
     await line.run()
     line.reader.get_pull.return_value = replace(frozen(HEADS[0]).meta, state="closed")
-    assert (await line.run()).state == "skipped"
+    row = await line.run()
+    assert (row.state, row.error_code) == ("skipped", "pull_closed")
+    assert line.status().reason.startswith("The pull request closed")
     assert len(line.lines) == 1
+    # Reopening it queues the same head again.
+    assert line.store.enqueue(
+        platform="github",
+        head_sha=HEADS[0],
+        base_sha=BASE,
+        installation_id=1,
+        role="gate",
+        revive_unposted=True,
+        **PULL,
+    )[1]
+
+
+async def test_a_retry_claimed_after_the_last_day_does_not_run(line):
+    await line.run()
+    line.now += OUTPUT_RETRY_WINDOW_SECONDS + 1
+    row = await line.run(ReviewResult())
+    assert (row.state, row.error_code) == ("skipped", REVIEW_OUTPUT_INVALID_CODE)
+    assert len(line.lines) == 1
+    line.writer.post_review.assert_not_called()
+
+
+async def test_a_finished_review_waits_for_github_on_its_own_schedule(line):
+    for _ in range(2):
+        line.now = (await line.run()).retry_at
+    line.writer.post_review.side_effect = httpx.ConnectError("no route")
+    row = await line.run(ReviewResult())
+    assert (row.state, row.post_attempts, row.output_failed_at) == ("queued", 1, 0)
+    found = line.status()
+    assert (found.state, found.retry_at) == ("retrying", None)
+    assert found.reason.startswith("GitHub did not respond.")
+    assert check_payload("example", "project", found)["status"] == "in_progress"
+    line.request("asked")
+    assert line.store.get(row.id).retry_at == row.retry_at
+    # The finished review posts, also after the last day of retries.
+    line.now = max(line.now + OUTPUT_RETRY_WINDOW_SECONDS + 1, row.retry_at)
+    line.writer.post_review.side_effect = None
+    assert (await line.run()).state == "posted"
+    assert len(line.lines) == 3
+
+
+async def test_an_interrupted_retry_does_not_look_like_a_failure(line):
+    for _ in range(2):
+        line.now = (await line.run()).retry_at
+    line.store.requeue_unposted(line.claim().id)
+    assert line.status().retry_at is None
+
+
+async def test_each_failure_has_its_own_time_on_the_check(line):
+    times = []
+    await line.run()
+    for _ in range(3):
+        row = await line.run()
+        payload = check_payload("example", "project", line.status())
+        assert payload["completed_at"] == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(line.now))
+        line.now += 1
+        assert check_payload("example", "project", line.status()) == payload
+        times.append(payload["completed_at"])
+        line.now = row.retry_at
+    assert times == sorted(set(times))
 
 
 @pytest.mark.parametrize("kind", ["timeout", "workstation_outage", "seat_exhausted"])
@@ -186,6 +268,7 @@ async def test_unreadable_github_does_not_end_the_retries(line):
     for wait in (120, 600, 3600):
         row = await line.run()
         assert (row.state, row.retry_at - line.now) == ("queued", wait)
+        assert line.status().reason.startswith("GitHub could not be read. The review will try")
         line.now = row.retry_at
 
 
@@ -200,24 +283,21 @@ async def test_a_run_past_its_deadline_does_not_end_the_retries(line, monkeypatc
     await executor._run(job)
     row = line.store.get(job.id)
     assert (row.state, row.output_retry_count) == ("queued", 2)
+    assert line.status().reason.startswith("The review did not finish in time.")
 
 
 async def test_a_requested_review_starts_the_waiting_retry(line):
     await line.run()
     await line.run()
     assert line.claim() is None
-    row, created = line.store.request_review(
-        head_sha=HEADS[0],
-        base_sha=BASE,
-        installation_id=1,
-        title="",
-        delivery_key="asked",
-        role="gate",
-        skill="review-pr",
-        **PULL,
-    )
+    line.now += 60
+    row, created = line.request("asked")
     assert (row.id, created) == (line.first.id, False)
-    assert line.claim().id == line.first.id
+    # The same delivery again changes nothing.
+    line.now += 1
+    line.request("asked")
+    job = line.claim()
+    assert (job.id, job.output_retry_since) == (line.first.id, line.now - 1)
 
 
 def test_a_lost_lease_changes_nothing(line):

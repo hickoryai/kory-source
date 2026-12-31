@@ -60,6 +60,7 @@ from mira.auto_review.reviewer_routing import (
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
+    PULL_CLOSED_CODE,
     RETRYABLE_SKIP_CODES,
     REVIEW_OUTPUT_INVALID_CODE,
     AutoReviewRequest,
@@ -515,6 +516,16 @@ async def execute_request(
             store.mark_skipped, req.id, "repository_disabled", "The repository was disabled."
         )
         return
+    if await finish(store.output_retries_ended, current):
+        code = current.error_code
+        await finish(
+            store.mark_skipped,
+            req.id,
+            code if code in RETRYABLE_SKIP_CODES else REVIEW_OUTPUT_INVALID_CODE,
+            current.error_message or "The time for retries ended.",
+            lease_owner=req.lease_owner,
+        )
+        return
     started = time.monotonic()
     logger.info(
         "auto review started request=%s queue_wait_seconds=%.3f",
@@ -547,7 +558,7 @@ async def execute_request(
                 await finish(
                     store.mark_skipped,
                     req.id,
-                    REVIEW_OUTPUT_INVALID_CODE,
+                    PULL_CLOSED_CODE,
                     "The pull request closed before the retry.",
                     lease_owner=req.lease_owner,
                 )
@@ -804,7 +815,7 @@ async def execute_request(
         raise
     except SnapshotError as exc:
         if req.output_retry_count and exc.code in RETRYABLE_SKIP_CODES:
-            await finish(store.retry_invalid_output, req, f"{exc.code}: {exc}")
+            await finish(store.retry_invalid_output, req, str(exc), code=exc.code)
         else:
             await finish(
                 store.mark_skipped, req.id, exc.code, str(exc), lease_owner=req.lease_owner
@@ -820,7 +831,9 @@ async def execute_request(
         elif req.output_retry_count and (outage := _provider_outage_code(exc)):
             # An outage between retries must not end them.
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
-            await finish(store.retry_invalid_output, req, f"{outage}: {message}")
+            await finish(
+                store.retry_invalid_output, req, f"{outage}: {message}", code=PROVIDER_ERROR_CODE
+            )
         elif seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
             await finish(store.retry_seat_failure, req, f"{seat_failure}: {message}")
@@ -889,8 +902,10 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
     message = f"{type(exc).__name__}: {exc}"
     logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
     if not (row.verify_pending_post or row.retry_result_json):
-        retry = store.retry_invalid_output if row.output_retry_count else store.retry_seat_failure
-        retry(row, f"pull_unavailable: {message}")
+        if row.output_retry_count:
+            store.retry_invalid_output(row, message, code="github_unavailable")
+        else:
+            store.retry_seat_failure(row, f"pull_unavailable: {message}")
         return
     now = time.time()
     attempt = int(row.post_attempts or 0) + 1
@@ -1385,7 +1400,7 @@ class AutoReviewExecutor:
         except TimeoutError:
             late = "the review did not finish in time"
             if job.output_retry_count:
-                await finish(self.store.retry_invalid_output, job, f"deadline_exceeded: {late}")
+                await finish(self.store.retry_invalid_output, job, late, code="deadline_exceeded")
             else:
                 await finish(
                     self.store.mark_skipped,

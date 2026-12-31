@@ -664,7 +664,8 @@ TOOLS = [
         "get_review_status",
         "Where the Kory Source review of each pull request's newest commit stands. Returns, "
         "per pull request: head_sha, state, reason, next_step, started_at, attempt, "
-        "max_attempts, blockers, warnings, retry_at, settled_by and each role's own state. States: "
+        "max_attempts, blockers, warnings, retry_at, failed_at, settled_by and each role's own "
+        "state. States: "
         "queued, reviewing, waiting (an older commit is still in review), retrying, skipped, "
         "passed, blockers, superseded, or none when no review is on record. A null count is "
         "unknown, not zero. A null max_attempts means retries end by time. Read-only: it "
