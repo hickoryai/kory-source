@@ -153,6 +153,27 @@ describe("a host that changes what it passes", () => {
     },
   )
 
+  it.each<[string, () => Promise<PlanGraph>, string]>([
+    ["an object with a message", () => Promise.reject({ message: "offline" }), "offline"],
+    ["an Error with no words", () => Promise.reject(new Error()), "The read failed."],
+    ["a blank string", () => Promise.reject("  "), "The read failed."],
+    [
+      "a throw before any promise",
+      () => {
+        throw new Error("no session")
+      },
+      "no session",
+    ],
+  ])("keeps the map and shows a later read that fails with %s", async (_, fail, shown) => {
+    const read = host()
+    const { rerender, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
+    vi.mocked(read.graph).mockImplementationOnce(fail)
+    rerender(<ProcessesMap read={read} onController={onController} revision={1} />)
+    expect((await screen.findByRole("alert")).textContent).toContain(shown)
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy()
+    expect(document.querySelector("canvas")).toBeTruthy()
+  })
+
   it("does not bring an old error back for a later revision", async () => {
     const read = host()
     vi.mocked(read.graph).mockRejectedValueOnce(new Error("offline"))

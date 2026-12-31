@@ -44,6 +44,19 @@ describe("@kory-source/map", () => {
     }
   })
 
+  it("keeps its animations apart from the host's", () => {
+    const sheet = postcss.parse(text("map.css"))
+    const frames = []
+    sheet.walkAtRules(/keyframes$/, (rule) => frames.push(rule.params))
+    expect(frames.length).toBeGreaterThan(0)
+    for (const name of frames) expect(name).toMatch(/^kory-map-/)
+    const bare = frames.map((name) => name.slice("kory-map-".length))
+    const uses = []
+    sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => uses.push(d.value))
+    for (const name of bare) expect(uses.filter((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value)), name).toEqual([])
+    for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) expect(uses.some((value) => value.includes(name)), name).toBe(true)
+  })
+
   it("keeps every rule in its own box and off the host's slot", () => {
     const outside = []
     postcss.parse(text("map.css")).walkRules((rule) => {

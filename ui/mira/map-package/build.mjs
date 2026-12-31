@@ -101,6 +101,15 @@ const scope = {
       }
       rule.selectors = [...new Set(rule.selectors.map(scoped))]
     })
+    // Keyframe names are global on a page, so the map's carry its name: a host may have an `enter` too.
+    const frames = new Set()
+    sheet.walkAtRules(/keyframes$/, (rule) => {
+      frames.add(rule.params)
+      rule.params = `kory-map-${rule.params}`
+    })
+    sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => {
+      d.value = d.value.replace(/(?<![\w-])[a-zA-Z][\w-]*(?![\w(-])/g, (word) => (frames.has(word) ? `kory-map-${word}` : word))
+    })
     // `rem` follows the host's text size. The map does not.
     const px = (text) => text.replace(/(?<![\w.])(-?(?:\d*\.)?\d+)rem\b/g, (_, n) => `${Number(n) * 16}px`)
     sheet.walkDecls((d) => {
@@ -188,5 +197,4 @@ for (const [pattern, what] of banned) if (pattern.test(script)) throw new Error(
 if (/from "@\//.test(script)) throw new Error("the package imports a path only Kory Source has")
 
 rmSync(work, { recursive: true, force: true })
-for (const old of readdirSync(here)) if (old.endsWith(".tgz")) rmSync(path.join(here, old))
 execFileSync("npm", ["pack", out, "--pack-destination", here], { stdio: "inherit", cwd: here })

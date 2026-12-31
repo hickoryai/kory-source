@@ -117,8 +117,11 @@ export interface MapRead {
 
 /** A host may reject with anything. The views show an error's message, so each failure becomes one. */
 export function withErrors(read: MapRead): MapRead {
+  // A view hides an error with no words, so there are always some.
   const failed = (reason: unknown): never => {
-    throw reason instanceof Error ? reason : new Error(String(reason ?? "") || "The read failed.")
+    if (reason instanceof Error && reason.message.trim()) throw reason
+    const message = typeof reason === "object" && reason !== null ? (reason as { message?: unknown }).message : reason
+    throw new Error(typeof message !== "object" && String(message ?? "").trim() ? String(message) : "The read failed.")
   }
   const guard =
     <A extends unknown[], T>(call: (...args: A) => Promise<T>) =>
