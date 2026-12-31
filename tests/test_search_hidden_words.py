@@ -497,16 +497,30 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
 
 
 def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[int, threading.Thread]:
-    """How many decisions the pass checked while one ``tool`` call ran, and the pass."""
-    seen = checks(monkeypatch)
+    """How many decisions the pass checked before it ended or waited for one ``tool`` call."""
+    seen, waits = checks(monkeypatch), threading.Event()
     startup = threading.Thread(target=readable_words.warm, args=(reg.db,), daemon=True)
     during = []
+    lookups = readable_words.LOOKUPS
+    wait = lookups.wait
+
+    def noted(seconds):
+        if seconds > 0 and lookups._running:
+            waits.set()
+        return wait(seconds)
+
+    def settled():
+        until = time.monotonic() + 20
+        while startup.is_alive() and not waits.is_set():
+            assert time.monotonic() < until
+            time.sleep(0.005)
 
     async def search(*_args, **_kwargs):
         startup.start()
-        await asyncio.to_thread(startup.join, 1.0)
+        await asyncio.to_thread(settled)
         during.append(len(seen))
 
+    monkeypatch.setattr(lookups, "wait", noted)
     monkeypatch.setattr(mcp, "_bounded_decision_search", search)
     monkeypatch.setattr(mcp, "context_for_actor", lambda _actor: None)
     set_registry(reg)
@@ -552,6 +566,55 @@ def test_a_lookup_that_fails_no_longer_holds_up_the_startup_pass():
         assert readable_words.LOOKUPS.wait(0.01) == 0.0  # one of two still runs
         raise ValueError
     assert readable_words.LOOKUPS.wait(5.0) == 5.0
+
+
+def test_the_startup_pass_stays_stopped_when_the_next_lookup_begins_at_once():
+    lookups = readable_words._Lookups()
+    first, second = lookups.running(), lookups.running()
+    first.__enter__()
+    with ThreadPoolExecutor(1) as pool:
+        left = pool.submit(lookups.wait, 0.5)
+        until = time.monotonic() + 20
+        while not lookups._none_runs._waiters:
+            assert time.monotonic() < until
+            time.sleep(0.001)
+        with lookups._none_runs:  # so the waiting thread cannot wake up in between
+            first.__exit__(None, None, None)
+            second.__enter__()
+        assert left.result(20) == 0.0
+    second.__exit__(None, None, None)
+    assert lookups.wait(5.0) == 5.0
+
+
+@pytest.mark.parametrize("beside_save", [True, False])
+def test_a_lookup_whose_caller_gave_up_counts_until_its_thread_ends(monkeypatch, beside_save):
+    started, end = threading.Event(), threading.Event()
+
+    class Reg:
+        @contextmanager
+        def decision_search_reader(self, _deadline):
+            started.set()
+            assert end.wait(20)
+            raise DecisionSearchTimeout
+            yield
+
+    async def give_up():
+        search = asyncio.create_task(
+            mcp._bounded_decision_search(
+                Reg(), {}, Actor("agent", "a"), None, grouped=False, beside_save=beside_save
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 20)
+        search.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await search
+
+    try:
+        asyncio.run(give_up())
+        assert readable_words.LOOKUPS.wait(0.05) == (0.0 if beside_save else 0.05)
+    finally:
+        end.set()
+    assert readable_words.LOOKUPS.wait(20.0) > 0
 
 
 def own_answers_made(monkeypatch) -> list[str]:

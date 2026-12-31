@@ -105,30 +105,31 @@ class _Lookups:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._none_runs = threading.Condition()
         self._running = 0
-        self._none = threading.Event()
-        self._none.set()
 
     @contextmanager
     def running(self) -> Iterator[None]:
-        with self._lock:
+        with self._none_runs:
             self._running += 1
-            self._none.clear()
         try:
             yield
         finally:
-            with self._lock:
+            with self._none_runs:
                 self._running -= 1
                 if not self._running:
-                    self._none.set()
+                    self._none_runs.notify_all()
 
     def wait(self, seconds: float) -> float:
-        """Wait until none runs, at most ``seconds``. Returns what is left of them."""
-        if seconds <= 0 or self._none.is_set():
+        """Wait until none runs, at most ``seconds``. Returns what is left of them.
+
+        One that began before this thread woke up counts as well.
+        """
+        if seconds <= 0 or not self._running:
             return seconds
         began = time.monotonic()
-        self._none.wait(seconds)
+        with self._none_runs:
+            self._none_runs.wait_for(lambda: not self._running, seconds)
         return max(0.0, seconds - (time.monotonic() - began))
 
 
