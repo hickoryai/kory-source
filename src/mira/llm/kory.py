@@ -1419,11 +1419,14 @@ class KoryProvider:
 
     def _agentic_delta_prompt(self, messages: list, start: int, specs: dict[str, dict]) -> str:
         """A kept session's next turn: only the messages after ``start``."""
+        # Keep the full schemas for a decision reask, when the response itself
+        # showed the seat needs help. A normal lookup answer only needs the format.
+        decision_reask = _DECISION_SUBMIT in specs and messages[-1]["role"] == "user"
         parts = [
             "Kory Source's next messages in this review follow, continuing the numbering above.",
             "The tools and rules from the first request still apply.",
             "",
-            *([*_tools_section(specs), ""] if _DECISION_SUBMIT in specs else []),
+            *([*_tools_section(specs), ""] if decision_reask else []),
             "## Kory Source messages",
             *_render_messages(messages, start),
         ]
