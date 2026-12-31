@@ -24,8 +24,9 @@ T = TypeVar("T")
 
 # A server opens at most twice this many more connections for side reads: these are for
 # searches such as the one beside a save, and as many are for ``get_live_decisions``. One
-# search has up to three at once, and the service admits three of each kind at a time
-# (``mcp._SEARCH_CONCURRENCY``), so a read that finds no free thread runs on its own search.
+# search has up to three at once, or four on a server that has just started. The service
+# admits three of each kind at a time (``mcp._SEARCH_CONCURRENCY``), so a read that finds
+# no free thread runs on its own search.
 _THREADS = 4
 _pool = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="search-side")
 # Held from handing over a read until it ends or is cancelled, so reads do not queue.

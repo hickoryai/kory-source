@@ -34,9 +34,10 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from mira.registry import wording as _wording
 from mira.registry.search_words import Timer
@@ -52,13 +53,26 @@ _WORD = re.compile(r"[a-z0-9]+")
 # Elsewhere it reads them for every match. It only bounds the memory.
 KEPT_SHARED = 300_000
 KEPT_OWN = 20_000
-_WARM_BATCH = 250
+_WARM_BATCH = 500
 # A search that checks at least this many decisions reads their stamps beside other rows,
-# in two halves. For fewer that takes longer than it saves.
+# in two halves, and also the texts of those with no kept answer if they are as many. For
+# fewer that takes longer than it saves.
 _AHEAD_MIN = 200
+# The search has this lock already, from finding its matches. A schema change that waits for
+# it would make a side read wait as well, and the search would wait for that read. With this
+# a side read fails at once, and the search repeats it on its own connection.
+_LOCK_BESIDE = "LOCK TABLE registry_decisions IN ACCESS SHARE MODE NOWAIT"
 
 # A decision's readable words: those in a title, and all of them.
 Words = tuple[str, str]
+
+
+class _Ahead(NamedTuple):
+    """Reads that began for the next ``words``, and how to get each result."""
+
+    ids: frozenset[str]
+    stamps: list[Callable[[], dict[str, tuple]]]
+    texts: Callable[[], dict[str, Any]] | None
 
 
 class _Kept:
@@ -104,37 +118,49 @@ class Reader:
         self.runs = runs or _wording.hand_index(db, viewer)
         self.mark = self.runs.mark
         self.timer = Timer()
-        # Decisions whose stamps are being read for the next ``words``, and how to get them.
-        self._ahead: tuple[frozenset[str], list[Callable[[], dict[str, tuple]]]] | None = None
+        self._ahead: _Ahead | None = None
 
     def ahead(self, ids: list[str], side: SideReads) -> None:
-        """Begin to read the stamps that ``words`` needs for ``ids``, in the open snapshot.
+        """Begin to read what ``words`` needs for ``ids``, in the open snapshot.
 
-        The caller reads other rows of the same decisions meanwhile.
+        That is their stamps, and the texts of those with no kept answer, as on a server
+        that has just started. The caller reads other rows of the same decisions meanwhile.
         """
         self._ahead = None
         if len(ids) < _AHEAD_MIN or not self.db.postgres:
             return
+        with _LOCK:
+            kept = _KEPT.setdefault(self._key(), _Kept())
+            unknown = [i for i in ids if i not in kept.shared]
         middle = len(ids) // 2
         halves = [ids[:middle], ids[middle:]]
-        self._ahead = (
+        self._ahead = _Ahead(
             frozenset(ids),
             [side.begin(partial(self._read_stamps, ids=half)) for half in halves],
+            # Not in halves too: that would take the last free thread from the words.
+            side.begin(partial(self._read_texts, ids=unknown))
+            if len(unknown) >= _AHEAD_MIN
+            else None,
         )
 
     def _read_stamps(self, db: Any, ids: list[str]) -> dict[str, tuple]:
         with self.timer.part("stamps"):
+            self._lock_beside(db)
             return _wording.text_stamps(db, ids)
 
-    def _stamps(self, ids: list[str]) -> dict[str, tuple]:
-        """``wording.text_stamps`` of ``ids``, from ``ahead`` if it was given them."""
+    def _read_texts(self, db: Any, ids: list[str]) -> dict[str, Any]:
+        with self.timer.part("texts"):
+            self._lock_beside(db)
+            return _wording.Redactor(db, _wording.NOBODY, index=self.runs.for_nobody()).load(ids)
+
+    def _lock_beside(self, db: Any) -> None:
+        if db is not self.db:
+            db.execute(_LOCK_BESIDE)
+
+    def _begun(self, ids: list[str]) -> _Ahead | None:
+        """What ``ahead`` began, if that was for ``ids``. Each is used once."""
         begun, self._ahead = self._ahead, None
-        if begun is None or not begun[0].issuperset(ids):
-            return self._read_stamps(self.db, ids)
-        stamps: dict[str, tuple] = {}
-        for result in begun[1]:
-            stamps |= result()
-        return stamps
+        return begun if begun is not None and begun.ids.issuperset(ids) else None
 
     def recount(self, rows: list[dict]) -> list[dict]:
         """``search_words`` candidates with only the words this reader may read."""
@@ -173,8 +199,13 @@ class Reader:
     def _shared(self, ids: list[str]) -> tuple[_Kept, dict[str, tuple], dict[str, Any], dict]:
         """The answers that serve every reader, with the texts and stamps read for them."""
         # Before any text is read: a write in between leaves the answer an old
-        # stamp, so the next search reads the record again.
-        stamps = self._stamps(ids)
+        # stamp, so the next search reads the record again. What ``ahead`` began reads
+        # one snapshot, which no write can come between.
+        begun = self._begun(ids)
+        if begun is None:
+            stamps = self._read_stamps(self.db, ids)
+        else:
+            stamps = {i: stamp for result in begun.stamps for i, stamp in result().items()}
         nobody = _wording.Redactor(self.db, _wording.NOBODY, index=self.runs.for_nobody())
         with _LOCK:
             kept = _KEPT.setdefault(self._key(), _Kept())
@@ -182,8 +213,11 @@ class Reader:
         with self.timer.part("kept"):
             shared = self._unchanged(known, stamps)
         self.timer.add(kept=len(shared))
-        with self.timer.part("texts"):
-            infos = nobody.load(i for i in ids if i not in shared)
+        read = begun.texts() if begun and begun.texts else {}
+        # It may have read more than ``ids``, and another search may have kept an answer since.
+        infos = {i: read[i] for i in ids if i in read and i not in shared}
+        if rest := [i for i in ids if i not in shared and i not in infos]:
+            infos |= self._read_texts(self.db, rest)
         self.timer.add(read=len(infos))
         with self.timer.part("check"):
             for object_id, info in infos.items():
@@ -348,11 +382,28 @@ def _store_spare(
         answers.move_to_end(key, last=False)
 
 
+@contextmanager
+def _uncompiled(db: Any) -> Iterator[None]:
+    """No JIT compilation on this pooled connection meanwhile, as on a search's own.
+
+    Compiling the statement of ``wording.text_stamps`` takes longer than running it.
+    """
+    if not db.postgres:
+        yield
+        return
+    [(before,)] = db.execute("SELECT current_setting('jit')")
+    db.execute("SET jit = off")
+    yield
+    # After an error the pool closes the connection, so only success gets here.
+    db.execute("SELECT set_config('jit', ?, false)", (before,))
+
+
 def warm(db: Any, stop: threading.Event | None = None) -> None:
     """Check every decision once, newest first, using at most about half of one core.
 
     Where a decision holds somebody's words, also prepare the answer for their agents.
-    Ends early when ``stop`` is set."""
+    Ends early when ``stop`` is set. Until it is done, searches read texts themselves, so it
+    rests only as long as that half of a core asks for. Waiting for the database uses none."""
     with db.reader() as reader:
         ids = [
             row[0]
@@ -372,15 +423,16 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
     for start in range(0, len(ids), _WARM_BATCH):
         if stop is not None and stop.is_set():
             return
-        began = time.monotonic()
-        with db.reader() as reader:
+        began, used = time.monotonic(), time.thread_time()
+        with db.reader() as reader, _uncompiled(reader):
             # The answers say which private wording they are from, and a search
             # looks at what changed since, so it need not be read for each batch.
             if runs is None or not runs.follows(runs.mark):
                 runs = _wording.hand_index(reader, _wording.NOBODY)
             batch = ids[start : start + _WARM_BATCH]
             Reader(reader, _wording.NOBODY, runs).prepare(batch, runs_of)
-        time.sleep(time.monotonic() - began)
+        used = time.thread_time() - used
+        time.sleep(max(0.0, 2 * used - (time.monotonic() - began)))
 
 
 def warm_in_background(db: Any) -> None:

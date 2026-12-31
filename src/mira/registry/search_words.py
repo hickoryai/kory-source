@@ -102,6 +102,10 @@ _READ_AHEAD = 5
 _READ_AHEAD_FEW_HIDDEN = 2
 _FEW_HIDDEN = 0.2
 _CHUNK = 50
+# Checked beyond those still needed, on PostgreSQL. Hidden words push some matches out of
+# the best, and each further round asks every statement again with nothing beside it. This
+# many more in the first round costs less than one such round.
+_SPARE = 300
 # Decisions whose words are read per statement.
 _DETAILS = 500
 # What ``_batch`` reads. The search has these locks already, from finding its matches. A
@@ -534,7 +538,8 @@ def candidates(
         return rows, more
 
     with side:
-        best = best_matches(top, read, cap, first)
+        spare = _SPARE if db.postgres and not exact else 0
+        best = best_matches(top, read, cap, first, spare)
     # The index and the current text are disjoint and read in the same snapshot.
     # Apply the candidate cap across both so stale postings cannot crowd out
     # stronger current matches or influence the final rank.
@@ -566,6 +571,7 @@ def best_matches(
     read: Callable[[Sequence[Sequence[Any]]], list[dict]],
     cap: int,
     limit: int | None = None,
+    spare: int = 0,
 ) -> list[dict]:
     """The best ``cap`` rows, by how many stems match in text the viewer may read.
 
@@ -574,6 +580,8 @@ def best_matches(
     so they are never too low. ``read`` returns the rows with their true counts.
     Walk the matches in that order and stop when no later one can still be among
     the best. ``limit`` is how many to ask for at first, if not a few times ``cap``.
+    ``spare`` is how many to read at a time beyond those needed. It saves rounds and
+    never changes the answer: a row read too many is only one more to pick from.
     """
     best: list[dict] = []
     done, limit = 0, limit or _READ_AHEAD * cap
@@ -585,7 +593,7 @@ def best_matches(
             if settled == cap:
                 return best
             # At least this many more are needed.
-            chunk = rows[done : done + max(cap - settled, _CHUNK)]
+            chunk = rows[done : done + max(cap - settled, _CHUNK) + spare]
             done += len(chunk)
             best = nsmallest(cap, (*best, *read(chunk)), key=_candidate_order)
         if not more or (len(best) == cap and _candidate_order(best[-1]) <= _match_order(rows[-1])):

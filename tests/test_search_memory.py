@@ -270,6 +270,7 @@ def test_every_read_of_a_search_counts_toward_one_budget(reg, monkeypatch):
             return [row["id"] for row in rows], _index_reads(seen)
 
     monkeypatch.setattr(search_words, "_CHUNK", 5)
+    monkeypatch.setattr(search_words, "_SPARE", 0)
     chunk = copy._cost(stems, 5)
     whole, none = best(10**9)
     first, some = best(chunk * 2)
