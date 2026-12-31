@@ -144,6 +144,18 @@ class _Lookups:
 LOOKUPS = _Lookups()
 
 
+class _Stopped(Exception):
+    """``warm`` was told to end in the middle of a batch.
+
+    An error, so the connection it had is closed and not used again with changed settings.
+    """
+
+
+def _end_if(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise _Stopped
+
+
 def _distinct(texts: Iterable[str]) -> str:
     text = " ".join(t for t in texts if t).replace(_wording.HIDDEN, " ")
     return " ".join(dict.fromkeys(_WORD.findall(text.lower())))
@@ -168,12 +180,14 @@ class Reader:
         self.mark = self.runs.mark
         self.timer = Timer()
         self._ahead: _Ahead | None = None
-        # Seconds that this reader may still wait for lookups. Only ``warm`` has any.
+        # Seconds that this reader may still wait for lookups, and what tells it to end.
+        # Only ``warm`` sets them.
         self.patience = 0.0
         self.stop: threading.Event | None = None
 
     def _give_way(self) -> None:
         self.patience = LOOKUPS.wait(self.patience, self.stop)
+        _end_if(self.stop)
 
     def ahead(self, ids: list[str], side: SideReads) -> None:
         """Begin to read what ``words`` needs for ``ids``, in the open snapshot.
@@ -299,9 +313,11 @@ class Reader:
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
         out = self._unchanged(known, stamps, infos)
         rest = [i for i in known if i not in out]
+        _end_if(self.stop)
         # Apart from ``infos``, which may hold a whole batch that many readers share.
         loaded = redactor.load(i for i in rest if i not in infos)
         for object_id in rest:
+            _end_if(self.stop)
             if (info := infos.get(object_id) or loaded.get(object_id)) is None:
                 continue  # deleted since the shared answer was checked
             text, stamp = redactor.fingerprint(info), stamps.get(object_id)
@@ -317,7 +333,9 @@ class Reader:
         Those are the shared ones, and as far as there is room those of the agents of
         everyone whose words are in a decision. The stamps and texts are read once for all.
         """
+        _end_if(self.stop)
         kept, shared, infos, stamps = self._shared(ids)
+        _end_if(self.stop)
         with _LOCK:
             if self.runs.follows(self.mark):
                 _store(kept.shared, shared, KEPT_SHARED)
@@ -327,12 +345,18 @@ class Reader:
             for _, i, seen in wanted
             if i not in infos and (seen is None or seen[0] != self.mark or seen[4] != stamps.get(i))
         ]
+        _end_if(self.stop)
         infos |= _wording.Redactor(self.db, _wording.NOBODY, index=self.runs).load(stale)
         theirs: dict[_wording.Viewer, dict[str, tuple | None]] = {}
         for viewer, object_id, seen in wanted:
             theirs.setdefault(viewer, {})[object_id] = seen
-        readers = {viewer: Reader(self.db, viewer, runs_of(viewer)) for viewer in theirs}
+        readers = {}
+        for viewer in theirs:
+            _end_if(self.stop)
+            readers[viewer] = Reader(self.db, viewer, runs_of(viewer))
+            readers[viewer].stop = self.stop
         made = {v: readers[v]._own(known, infos, stamps) for v, known in theirs.items()}
+        _end_if(self.stop)
         with _LOCK:
             # In the order of ``ids`` and not by reader: a search may have taken room.
             for viewer, object_id, seen in wanted:
@@ -376,6 +400,7 @@ class Reader:
         out: dict[str, tuple] = {}
         look: dict[str, tuple] = {}
         for object_id, entry in known.items():
+            _end_if(self.stop)
             stamp = stamps.get(object_id)
             if entry is None or stamp is None or entry[4] != stamp:
                 continue
@@ -383,9 +408,11 @@ class Reader:
                 out[object_id] = entry
             elif self.runs.changed_since(entry[0]) is not None:
                 look[object_id] = entry
+        _end_if(self.stop)
         had = {i: infos[i] for i in look if i in infos} if infos else {}
         read = _wording.Store(self.db).infos(i for i in look if i not in had)
         for object_id, info in (had | read).items():
+            _end_if(self.stop)
             entry = self._current(look[object_id], info, look[object_id][1], stamps[object_id])
             if entry is not None:
                 out[object_id] = entry
@@ -459,9 +486,11 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
     """Check every decision once, newest first, using at most about half of one core.
 
     Where a decision holds somebody's words, also prepare the answer for their agents.
-    Ends early when ``stop`` is set. Until it is done, searches read texts themselves, so it
+    Ends early when ``stop`` is set, also within a batch, whose answers are then not all kept.
+    Until it is done, searches read texts themselves, so it
     rests only as long as that half of a core asks for. Waiting for the database uses none.
-    It also stops while a lookup runs (``LOOKUPS``), up to ``_GIVE_WAY_SECONDS`` in each batch.
+    Before each batch, before it reads texts and before it checks a decision, it also pauses
+    while a lookup runs (``LOOKUPS``), up to ``_GIVE_WAY_SECONDS`` in each batch.
     """
     with db.reader() as reader:
         ids = [
@@ -484,17 +513,24 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
         if stop is not None and stop.is_set():
             return
         began, used = time.monotonic(), time.thread_time()
-        with db.reader() as reader, _uncompiled(reader):
-            # The answers say which private wording they are from, and a search
-            # looks at what changed since, so it need not be read for each batch.
-            if runs is None or not runs.follows(runs.mark):
-                runs = _wording.hand_index(reader, _wording.NOBODY)
-            batch = ids[start : start + _WARM_BATCH]
-            pass_reader = Reader(reader, _wording.NOBODY, runs)
-            pass_reader.patience, pass_reader.stop = patience, stop
-            pass_reader.prepare(batch, runs_of)
+        try:
+            with db.reader() as reader, _uncompiled(reader):
+                # The answers say which private wording they are from, and a search
+                # looks at what changed since, so it need not be read for each batch.
+                if runs is None or not runs.follows(runs.mark):
+                    runs = _wording.hand_index(reader, _wording.NOBODY)
+                batch = ids[start : start + _WARM_BATCH]
+                pass_reader = Reader(reader, _wording.NOBODY, runs)
+                pass_reader.patience, pass_reader.stop = patience, stop
+                pass_reader.prepare(batch, runs_of)
+        except _Stopped:
+            return
         used = time.thread_time() - used
-        time.sleep(max(0.0, 2 * used - (time.monotonic() - began)))
+        rest = max(0.0, 2 * used - (time.monotonic() - began))
+        if stop is None:
+            time.sleep(rest)
+        else:
+            stop.wait(rest)
 
 
 def warm_in_background(db: Any) -> None:

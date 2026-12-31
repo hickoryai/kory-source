@@ -497,34 +497,47 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
     assert not seen
 
 
-def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[int, threading.Thread]:
-    """How many decisions the pass checked before it ended or waited for one ``tool`` call."""
-    seen, waits = checks(monkeypatch), threading.Event()
-    startup = threading.Thread(target=readable_words.warm, args=(reg.db,), daemon=True)
-    at_wait: list[int] = []
+class StartupPass:
+    """``warm`` on a thread of its own. It tells when it is blocked and when it ended."""
+
+    def __init__(self, reg, monkeypatch, stop=None) -> None:
+        self.checked = checks(monkeypatch)
+        self.steps: queue.Queue[str] = queue.Queue()
+        self.woken: list[bool] = []  # for each wait that is over: by a signal, not by time
+        self.condition = readable_words.LOOKUPS._none_runs
+        wait = self.condition.wait
+
+        def noted(timeout=None):
+            self.steps.put("blocked")
+            self.woken.append(wait(timeout))
+            return self.woken[-1]
+
+        def run():
+            try:
+                readable_words.warm(reg.db, stop)
+            finally:
+                self.steps.put("ended")
+
+        monkeypatch.setattr(self.condition, "wait", noted)
+        self.thread = threading.Thread(target=run, daemon=True)
+
+    def next_step(self) -> str:
+        step = self.steps.get(timeout=20)
+        # A blocked pass holds this lock until it really waits.
+        with self.condition:
+            return step
+
+
+def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[str, int, StartupPass]:
+    """What the pass came to during one ``tool`` call, and the decisions it had checked."""
+    startup = StartupPass(reg, monkeypatch)
     during = []
-    lookups = readable_words.LOOKUPS
-    wait = lookups.wait
-
-    def noted(seconds, stop=None):
-        if seconds > 0 and lookups._running:
-            at_wait.append(len(seen))
-            waits.set()
-        return wait(seconds, stop)
-
-    def settled() -> int:
-        until = time.monotonic() + 20
-        while startup.is_alive() and not waits.is_set():
-            assert time.monotonic() < until
-            time.sleep(0.005)
-        # As it was when the pass came to wait, however late this thread sees that.
-        return at_wait[0] if at_wait else len(seen)
 
     async def search(*_args, **_kwargs):
-        startup.start()
-        during.append(await asyncio.to_thread(settled))
+        startup.thread.start()
+        step = await asyncio.to_thread(startup.next_step)
+        during.append((step, len(startup.checked)))
 
-    monkeypatch.setattr(lookups, "wait", noted)
     monkeypatch.setattr(mcp, "_bounded_decision_search", search)
     monkeypatch.setattr(mcp, "context_for_actor", lambda _actor: None)
     set_registry(reg)
@@ -532,27 +545,85 @@ def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[int, th
         asyncio.run(mcp._call_tool(tool, {"query": "gauge"}, Actor("agent", "a"), None))
     finally:
         set_registry(None)
-    return during[0], startup
+    return *during[0], startup
 
 
 def test_the_startup_pass_gives_way_to_a_lookup_beside_a_save(make, monkeypatch):
     """Both need the interpreter, and each statement of the lookup waited for it (HAI-17016)."""
     reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
-    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 30.0)
-    during, startup = lookup_beside_the_startup_pass(reg, monkeypatch, "search_decisions")
-    assert during == 0
-    startup.join(20)
-    assert not startup.is_alive()
-    assert len(kept(reg).shared) == 21
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 600.0)
+    step, checked, startup = lookup_beside_the_startup_pass(reg, monkeypatch, "search_decisions")
+    assert (step, checked) == ("blocked", 0)
+    # The end of the lookup wakes it, long before its time is up, and it does all its work.
+    assert startup.next_step() == "ended"
+    assert startup.woken == [True]
+    assert len(startup.checked) == len(kept(reg).shared) == 21
 
 
 def test_the_startup_pass_goes_on_beside_the_searches_of_agents_and_reviews(make, monkeypatch):
     """They never stop on a busy server, so the pass would hardly run."""
     reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
-    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 30.0)
-    during, startup = lookup_beside_the_startup_pass(reg, monkeypatch, "get_live_decisions")
-    startup.join(20)
-    assert during == 21
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 600.0)
+    step, checked, _ = lookup_beside_the_startup_pass(reg, monkeypatch, "get_live_decisions")
+    assert (step, checked) == ("ended", 21)
+
+
+def test_the_startup_pass_stays_blocked_until_the_last_of_overlapping_lookups_ends(
+    make, monkeypatch
+):
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 600.0)
+    startup = StartupPass(reg, monkeypatch)
+    first, second = ExitStack(), ExitStack()
+    with second:
+        with first:
+            first.enter_context(readable_words.LOOKUPS.running())
+            startup.thread.start()
+            assert startup.next_step() == "blocked"
+            second.enter_context(readable_words.LOOKUPS.running())
+        with startup.condition:
+            startup.condition.notify_all()  # even a pass that wakes up now has to wait again
+        assert startup.next_step() == "blocked"
+        assert not startup.checked
+    assert startup.next_step() == "ended"
+    assert len(kept(reg).shared) == 21
+
+
+def test_the_startup_pass_waits_two_seconds_at_most_in_each_batch(make, monkeypatch):
+    """The lookup begins within the first batch and never ends."""
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_WARM_BATCH", 7)
+    clock = SimpleNamespace(wall=0.0)
+    waited: list[tuple[int, float]] = []
+    seen = checks(monkeypatch)
+    check = wording.Redactor.hides_nothing
+
+    def wait(timeout=None):
+        # It wakes up often, for no reason. That must not give it more time.
+        spent = min(timeout, 0.75)
+        waited.append((len(seen), spent))
+        clock.wall += spent
+        return False
+
+    with ExitStack() as lookup:
+
+        def begins(self, info):
+            if not seen:
+                lookup.enter_context(readable_words.LOOKUPS.running())
+            return check(self, info)
+
+        monkeypatch.setattr(wording.Redactor, "hides_nothing", begins)
+        monkeypatch.setattr(readable_words.LOOKUPS._none_runs, "wait", wait)
+        monkeypatch.setattr(
+            readable_words,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock.wall, thread_time=lambda: 0.0, sleep=lambda _: None
+            ),
+        )
+        readable_words.warm(reg.db)
+    assert waited == [(at, spent) for at in (1, 7, 14) for spent in (0.75, 0.75, 0.5)]
+    assert len(kept(reg).shared) == 21
 
 
 def test_the_startup_pass_ends_however_long_lookups_run(make, monkeypatch):
@@ -600,24 +671,198 @@ def test_the_startup_pass_stays_stopped_when_the_next_lookup_begins_at_once(monk
 
 def test_a_startup_pass_told_to_end_does_not_wait_for_a_lookup(make, monkeypatch):
     reg = make([("Gauge A", "Plain.")])
-    seen = checks(monkeypatch)
-    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 60.0)
-    stop, waits = threading.Event(), threading.Event()
-    wait = readable_words.LOOKUPS.wait
-
-    def noted(seconds, stop=None):
-        waits.set()
-        return wait(seconds, stop)
-
-    monkeypatch.setattr(readable_words.LOOKUPS, "wait", noted)
-    startup = threading.Thread(target=readable_words.warm, args=(reg.db, stop), daemon=True)
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 600.0)
+    stop = threading.Event()
+    startup = StartupPass(reg, monkeypatch, stop)
     with readable_words.LOOKUPS.running():
-        startup.start()
-        assert waits.wait(20)
+        startup.thread.start()
+        assert startup.next_step() == "blocked"
         stop.set()
-        startup.join(20)
-        assert not startup.is_alive()
-    assert not seen
+        startup.thread.join(20)
+        assert not startup.thread.is_alive()
+    assert not startup.checked
+
+
+@pytest.mark.parametrize("lookup", [True, False], ids=["blocked by a lookup", "at work"])
+def test_a_startup_pass_told_to_end_leaves_the_rest_of_its_batch(make, monkeypatch, lookup):
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 600.0)
+    stop = threading.Event()
+    startup = StartupPass(reg, monkeypatch, stop)
+    check, prepare = wording.Redactor.hides_nothing, readable_words.Reader.prepare
+    used = []
+
+    def noted(self, *args):
+        used.append(self.db)
+        return prepare(self, *args)
+
+    monkeypatch.setattr(readable_words.Reader, "prepare", noted)
+    with ExitStack() as running:
+
+        def third(self, info):
+            if len(startup.checked) == 2:
+                if lookup:
+                    running.enter_context(readable_words.LOOKUPS.running())
+                else:
+                    stop.set()
+            return check(self, info)
+
+        monkeypatch.setattr(wording.Redactor, "hides_nothing", third)
+        startup.thread.start()
+        if lookup:
+            assert startup.next_step() == "blocked"
+            stop.set()
+        startup.thread.join(20)
+        assert not startup.thread.is_alive()
+        assert len(startup.checked) == 3
+    # Its connection had settings of its own, so no other reader gets it.
+    assert len(used) == 1
+    assert all(idle is not used[0] for idle, _ in reg.db._readers)
+    # The next pass does all the work.
+    readable_words.warm(reg.db)
+    assert len(kept(reg).shared) == 21
+
+
+def test_a_startup_pass_told_to_end_prepares_no_more_answers_for_agents(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(5)])
+    stop, made = threading.Event(), []
+    answer = readable_words._answer
+
+    def second(redactor, info):
+        if redactor.viewer != NOBODY:
+            made.append(info.id)
+            if len(made) == 2:
+                stop.set()
+        return answer(redactor, info)
+
+    monkeypatch.setattr(readable_words, "_answer", second)
+    readable_words.warm(reg.db, stop)
+    assert len(made) == 2
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 5
+
+
+def same_stamps(reg, monkeypatch) -> None:
+    """Kept answers hold here as they do on PostgreSQL, the only one with row versions."""
+    if not reg.db.postgres:
+        stamps = lambda db, ids: db.execute("SELECT 1") and dict.fromkeys(ids, ("same",))  # noqa: E731
+        monkeypatch.setattr(wording, "text_stamps", stamps)
+
+
+def work_after(monkeypatch, stop) -> list[str]:
+    """The statements and the writes of kept answers that began once ``stop`` was set."""
+    late: list[str] = []
+
+    def noted(owner, name):
+        step = getattr(owner, name)
+
+        def run(*args, **kwargs):
+            if stop.is_set():
+                late.append(name)
+            return step(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, run)
+
+    noted(RegistryDB, "execute")
+    noted(readable_words, "_store")
+    noted(readable_words, "_store_spare")
+    return late
+
+
+@pytest.mark.parametrize(
+    ("step", "agents", "at"),
+    [
+        ("changed_since", False, 1),
+        ("changed_since", False, 6),
+        ("_current", False, 1),
+        ("_current", True, 1),
+    ],
+)
+def test_a_startup_pass_told_to_end_checks_no_more_kept_answers(
+    make, monkeypatch, step, agents, at
+):
+    """New private wording makes the next pass look at each of the six kept answers again."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(5)])
+    same_stamps(reg, monkeypatch)
+    readable_words.warm(reg.db)
+    assert (len(kept(reg).shared), len(kept(reg).own)) == (6, 5)
+    CHANGES["private wording"](reg)
+    stop, looked = threading.Event(), []
+    owner = readable_words.Reader if step == "_current" else wording.HandRuns
+    before = getattr(owner, step)
+
+    def noted(self, *args):
+        if step == "changed_since" or (self.viewer != NOBODY) == agents:
+            looked.append(args)
+            if len(looked) == at:
+                stop.set()
+        return before(self, *args)
+
+    monkeypatch.setattr(owner, step, noted)
+    late = work_after(monkeypatch, stop)
+    readable_words.warm(reg.db, stop)
+    assert len(looked) == at
+    assert not late
+
+
+PHASES = ["index", "shared", "typed in", "index", "index", "own", "own"]
+
+
+@pytest.mark.parametrize("count", range(1, len(PHASES) + 1))
+def test_a_startup_pass_told_to_end_begins_no_next_phase(make, monkeypatch, count):
+    """The stop comes as one phase is done: the next reads nothing and keeps nothing."""
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", f"So {ELSE}.")])
+    CHANGES["private wording"](reg)
+    same_stamps(reg, monkeypatch)
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 2
+    # Every shared answer is kept, so the texts for the agents' answers are not read yet.
+    kept(reg).own.clear()
+    stop, done = threading.Event(), []
+
+    def ends(name, step):
+        def run(*args):
+            out = step(*args)
+            done.append(name)
+            if len(done) == count:
+                stop.set()
+            return out
+
+        return run
+
+    reader = readable_words.Reader
+    with monkeypatch.context() as patch:
+        patch.setattr(wording, "hand_index", ends("index", wording.hand_index))
+        patch.setattr(reader, "_shared", ends("shared", reader._shared))
+        patch.setattr(reader, "_typed_in", staticmethod(ends("typed in", reader._typed_in)))
+        patch.setattr(reader, "_own", ends("own", reader._own))
+        late = work_after(patch, stop)
+        readable_words.warm(reg.db, stop)
+        assert done == PHASES[:count]
+        assert not late and not kept(reg).own
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 2
+
+
+def test_a_startup_pass_told_to_end_does_not_rest_first(make, monkeypatch):
+    reg = make([("Gauge A", "Plain."), ("Gauge B", "Plain.")])
+    monkeypatch.setattr(readable_words, "_WARM_BATCH", 1)
+    seen, rests = checks(monkeypatch), []
+
+    class Stop(threading.Event):
+        def wait(self, timeout=None):
+            rests.append(timeout)
+            self.set()  # as if another thread did it meanwhile
+            return super().wait(timeout)
+
+    used = iter([0.0, 600.0])
+    monkeypatch.setattr(
+        readable_words,
+        "time",
+        SimpleNamespace(monotonic=lambda: 0.0, thread_time=lambda: next(used)),
+    )
+    readable_words.warm(reg.db, Stop())
+    assert rests == [1200.0] and len(seen) == 1
 
 
 @pytest.mark.parametrize("beside_save", [True, False])
