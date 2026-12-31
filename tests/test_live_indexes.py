@@ -18,7 +18,8 @@ from mira.registry.wording import Viewer
 from tests.server_db import BACKENDS, SERVERS, fresh_database
 
 NAME = "registry_decisions_newest"
-BUILT = [live_indexes.STATISTICS, *live_indexes.INDEXES]
+NAMES = [NAME, "registry_attributions_author"]
+BUILT = [live_indexes.STATISTICS, *NAMES]
 POSTGRES = SERVERS[0]
 
 
@@ -70,12 +71,12 @@ def _wide(reg: Registry, repo: str | None) -> tuple[str, list]:
     return sql, [*params, jev.POOL_SIZE]
 
 
-def _valid(url: str) -> list[bool]:
+def _valid(url: str, name: str = NAME) -> list[bool]:
     import psycopg
 
     with psycopg.connect(url) as conn:
         rows = conn.execute(
-            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (NAME,)
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (name,)
         )
         return [row[0] for row in rows]
 
@@ -107,24 +108,26 @@ def test_a_second_build_does_nothing(registry):
     assert live_indexes.build(registry.db) == []
 
 
+@pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
-def test_an_interrupted_build_is_replaced(registry):
+def test_an_interrupted_build_is_replaced(registry, name):
     url = registry.db._url
     live_indexes.build(registry.db)
     # What PostgreSQL leaves behind when a concurrent build is cut short.
     registry.db.execute(
-        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(?)", (NAME,)
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(?)", (name,)
     )
-    assert _valid(url) == [False]
-    assert live_indexes.build(registry.db) == [NAME]
-    assert _valid(url) == [True]
+    assert [_valid(url, n) for n in NAMES] == [[n != name] for n in NAMES]
+    assert live_indexes.build(registry.db) == [name]
+    assert [_valid(url, n) for n in NAMES] == [[True], [True]]
 
 
+@pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
-def test_only_a_missing_index_is_built_when_the_statistics_exist(registry):
+def test_only_a_missing_index_is_built_when_the_statistics_exist(registry, name):
     live_indexes.build(registry.db)
-    registry.db.execute(f"DROP INDEX {NAME}")
-    assert live_indexes.build(registry.db) == [NAME]
+    registry.db.execute(f"DROP INDEX {name}")
+    assert live_indexes.build(registry.db) == [name]
 
 
 @pytest.mark.parametrize("registry", [POSTGRES], indirect=True)
@@ -134,7 +137,7 @@ def test_no_index_is_built_when_the_statistics_fail(registry, monkeypatch):
     monkeypatch.setattr(live_indexes, "STATISTICS_ON", "(lower(no_such_column))")
     with pytest.raises(psycopg.errors.UndefinedColumn):
         live_indexes.build(registry.db)
-    assert _valid(registry.db._url) == []
+    assert [_valid(registry.db._url, name) for name in NAMES] == [[], []]
 
 
 def _seed_small_and_large(reg: Registry) -> None:
