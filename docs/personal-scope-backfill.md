@@ -23,7 +23,40 @@ again.
 | `report --preview FILE [--format json]` | No | The whole preview, for the operator only |
 | `report --preview FILE --owner EMAIL [--format json]` | No | One owner's part, and what they record to approve it |
 | `apply --preview FILE --approval D` | Yes | The run, how to undo it, and counts |
-| `undo --run R --approval D` | Yes | Counts |
+| `undo --run R --approval D` | Yes | The run and counts |
+| `apply` or `undo` with `--dry-run` | No | The same as without it |
+
+## Dry run
+
+Add `--dry-run` to an `apply` or `undo` to see what it would do before you run it:
+
+```
+python -m mira.registry.scope_backfill apply --run RUN --approval D --dry-run
+python -m mira.registry.scope_backfill undo --run R --approval D --dry-run
+```
+
+It changes no record, and creates no registry where there is none. Opening a registry can
+bring its tables up to date first, as every command here does. It takes the path of the real
+command, with the same locks, and stops before the first write, so it needs the same
+operator and the owner's approval first. It refuses an unknown run, and an approval that is
+missing, taken back or someone else's, with the same error and exit code 1. After a refused
+dry run, the rows that wait for `apply` stay. A decision that it would change counts as
+changed for those after it, as in the real run. Like the real `undo`, its dry run tests the
+approval only for a decision that it would still change. When all were undone or changed
+since, it prints those counts.
+
+It exits with 0 and prints the JSON of the real command: `run`, `counts` and, for an apply,
+`undo_with`. A count that is zero is left out:
+
+| Count | In a dry run of `apply` | In a dry run of `undo` |
+| --- | --- | --- |
+| Would change | `applied` | `undone` |
+| Changed since, left alone | `skipped_changed` | `skipped_changed` |
+| The registry would refuse it | `refused` | `refused` |
+| Already done | `already_done` | `already_undone` |
+
+No name, decision id or wording is in it, or in its log. The counts hold for that moment: the
+real command tests each decision again.
 
 ## With the queue and the page
 
