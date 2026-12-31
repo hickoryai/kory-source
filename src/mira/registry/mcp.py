@@ -22,6 +22,7 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from threading import BoundedSemaphore
@@ -46,6 +47,7 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    readable_words,
     roadmap_feed,
     roadmap_tools,
     search_rank,
@@ -1099,7 +1101,9 @@ async def _bounded_decision_search(
     *,
     grouped: bool,
     keep_rulings: bool = False,
+    beside_save: bool = False,
 ) -> _DecisionPage:
+    """One ranked page. The startup pass gives way to a search ``beside_save``."""
     began = time.monotonic()
     deadline = began + SEARCH_SECONDS
     token = ""
@@ -1107,6 +1111,11 @@ async def _bounded_decision_search(
     word_ids: list[str] | None = None
 
     def read() -> _DecisionPage | jev.SearchPool:
+        # A caller that gives up leaves its thread at work, which still counts.
+        with readable_words.LOOKUPS.running() if beside_save else nullcontext():
+            return read_page()
+
+    def read_page() -> _DecisionPage | jev.SearchPool:
         nonlocal token
         side_reads.GROUPED.set(grouped)  # in this read's own copy of the context
         if picks is None and args.get("query") and args.get("cursor") is None:
@@ -1424,7 +1433,14 @@ async def _call_tool(
                 access,
                 grouped=grouped,
             )
-        return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
+        if grouped:
+            return await _bounded_decision_search(reg, args, actor, access, grouped=True)
+        # The search that runs beside a save. Agents and reviews send the grouped ones all
+        # the time, so the startup pass would hardly run if it gave way to those as well.
+        with readable_words.LOOKUPS.running():
+            return await _bounded_decision_search(
+                reg, args, actor, access, grouped=False, beside_save=True
+            )
     if name == "get_pair_comparisons":
         return await _on_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":

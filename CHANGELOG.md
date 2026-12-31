@@ -37,6 +37,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an empty panel that has its own words on its title row. `controller.mark()` draws for a
   host that passes no `mark` prop. The loose panel's ticket count is no longer recounted on
   each frame.
+- **The search beside a save no longer competes with the startup pass.** The pass that
+  prepares which words a reader may see now stops while a `search_decisions` call runs, for
+  at most two seconds in each batch. Results and what stays hidden are the same.
 - **Decision searches finish sooner, most of all just after a server starts.** The startup
   pass that prepares which words a reader may see no longer rests for the time it waited for
   the database, so it finishes sooner. A search that arrives first reads the texts it needs
