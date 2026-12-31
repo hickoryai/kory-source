@@ -381,8 +381,10 @@ def test_three_attempts_report_only_the_95_seconds_waiting(
     assert finished["queued_to_finished_seconds"] == 7251.5
 
 
-def test_advance_uses_the_last_queue_update_for_a_legacy_retry(
-    store: AutoReviewStore, clock: list[float]
+@pytest.mark.parametrize("previous_run", ["run_before_upgrade", ""])
+@pytest.mark.parametrize("advance", [True, False], ids=["advance", "claim"])
+def test_legacy_retry_uses_the_last_queue_update(
+    store: AutoReviewStore, clock: list[float], previous_run: str, advance: bool
 ) -> None:
     _enqueue(store, head="a")
     old = _claim(store)
@@ -391,11 +393,15 @@ def test_advance_uses_the_last_queue_update_for_a_legacy_retry(
     with store._cursor() as cur:
         cur.execute(
             "UPDATE auto_review_requests SET run_id = ?, output_retry_count = 1, "
-            "updated_at = ? WHERE id = ?",
-            ("run_before_upgrade", START + 900, target.id),
+            "output_retry_since = ?, updated_at = ? WHERE id = ?",
+            (previous_run, START + 900, START + 900, target.id),
         )
     clock[0] = START + 925
-    advanced = store.advance(old.id, target.head_sha)
+    if advance:
+        next_attempt = store.advance(old.id, target.head_sha)
+    else:
+        store.supersede_running(old)
+        next_attempt = _claim(store)
 
-    assert advanced is not None and advanced.id == target.id
-    assert store.attempt_wait(advanced.run_id) == 25
+    assert next_attempt is not None and next_attempt.id == target.id
+    assert store.attempt_wait(next_attempt.run_id) == 25

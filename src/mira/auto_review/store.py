@@ -1560,14 +1560,24 @@ class AutoReviewStore:
             yield _PgCursor(cur)
 
     @staticmethod
-    def _start_attempt(cur: Any, request_id: str, *, legacy_requested_at: float) -> None:
+    def _start_attempt(cur: Any, prior: AutoReviewRequest, *, now: float) -> None:
+        # A pre-upgrade retry has no previous attempt record. Its last queue
+        # update is the earliest wait we can measure.
+        was_retried = bool(
+            prior.run_id
+            or prior.interrupt_count
+            or prior.seat_retry_count
+            or prior.post_attempts
+            or prior.output_retry_count
+        )
+        requested = prior.updated_at if was_retried else prior.created_at
         cur.execute(
             "INSERT INTO auto_review_attempts (run_id, request_id, requested_at, started_at) "
             "SELECT r.run_id, r.id, "
             "COALESCE((SELECT MAX(a.ended_at) FROM auto_review_attempts a "
             "WHERE a.request_id = r.id AND a.ended_at > 0), ?), r.started_at "
             "FROM auto_review_requests r WHERE r.id = ?",
-            (legacy_requested_at, request_id),
+            (min(now, requested), prior.id),
         )
 
     @staticmethod
@@ -1663,10 +1673,7 @@ class AutoReviewStore:
             )
             claimed = cur.rowcount == 1
             if claimed:
-                # A pre-upgrade retry has no previous attempt record. Its
-                # last queue update is the earliest wait we can measure.
-                requested = candidate.updated_at if candidate.run_id else candidate.created_at
-                self._start_attempt(cur, candidate.id, legacy_requested_at=min(now, requested))
+                self._start_attempt(cur, candidate, now=now)
         if not claimed:
             return None
         return self.get(candidate.id)
@@ -2307,7 +2314,7 @@ class AutoReviewStore:
             if old.state != "running" or old.posted_review_id:
                 return None
             cur.execute(
-                "SELECT id, run_id, created_at, updated_at FROM auto_review_requests "  # noqa: S608
+                f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests "
                 "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                 f"AND head_sha = ? AND role = ? AND state IN ('queued', 'superseded'){lock}",
                 (old.platform, old.owner, old.repo, old.pr_number, head_sha, old.role),
@@ -2315,8 +2322,7 @@ class AutoReviewStore:
             target_row = cur.fetchone()
             if target_row is None:
                 return None
-            target, previous_run, created, updated = target_row
-            legacy_requested = updated if previous_run else created
+            target = AutoReviewRequest(*target_row)
             if self._db._backend == "mysql":
                 # MySQL refuses a subquery on the table being updated (error
                 # 1093); a self-join states the same "no other queued head".
@@ -2384,7 +2390,7 @@ class AutoReviewStore:
                 "lease_expires_at = 0, finished_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, request_id),
             )
-            self._start_attempt(cur, target, legacy_requested_at=min(now, legacy_requested))
+            self._start_attempt(cur, target, now=now)
             self._end_attempts(cur, now, "superseded", request_id)
         return self.get_by_head(
             old.owner, old.repo, old.pr_number, head_sha, old.platform, role=old.role
