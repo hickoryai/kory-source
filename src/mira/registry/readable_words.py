@@ -313,6 +313,7 @@ class Reader:
         redactor = _wording.Redactor(self.db, self.viewer, index=self.runs)
         out = self._unchanged(known, stamps, infos)
         rest = [i for i in known if i not in out]
+        _end_if(self.stop)
         # Apart from ``infos``, which may hold a whole batch that many readers share.
         loaded = redactor.load(i for i in rest if i not in infos)
         for object_id in rest:
@@ -332,7 +333,9 @@ class Reader:
         Those are the shared ones, and as far as there is room those of the agents of
         everyone whose words are in a decision. The stamps and texts are read once for all.
         """
+        _end_if(self.stop)
         kept, shared, infos, stamps = self._shared(ids)
+        _end_if(self.stop)
         with _LOCK:
             if self.runs.follows(self.mark):
                 _store(kept.shared, shared, KEPT_SHARED)
@@ -342,6 +345,7 @@ class Reader:
             for _, i, seen in wanted
             if i not in infos and (seen is None or seen[0] != self.mark or seen[4] != stamps.get(i))
         ]
+        _end_if(self.stop)
         infos |= _wording.Redactor(self.db, _wording.NOBODY, index=self.runs).load(stale)
         theirs: dict[_wording.Viewer, dict[str, tuple | None]] = {}
         for viewer, object_id, seen in wanted:
@@ -352,6 +356,7 @@ class Reader:
             readers[viewer] = Reader(self.db, viewer, runs_of(viewer))
             readers[viewer].stop = self.stop
         made = {v: readers[v]._own(known, infos, stamps) for v, known in theirs.items()}
+        _end_if(self.stop)
         with _LOCK:
             # In the order of ``ids`` and not by reader: a search may have taken room.
             for viewer, object_id, seen in wanted:
@@ -395,6 +400,7 @@ class Reader:
         out: dict[str, tuple] = {}
         look: dict[str, tuple] = {}
         for object_id, entry in known.items():
+            _end_if(self.stop)
             stamp = stamps.get(object_id)
             if entry is None or stamp is None or entry[4] != stamp:
                 continue
@@ -402,9 +408,11 @@ class Reader:
                 out[object_id] = entry
             elif self.runs.changed_since(entry[0]) is not None:
                 look[object_id] = entry
+        _end_if(self.stop)
         had = {i: infos[i] for i in look if i in infos} if infos else {}
         read = _wording.Store(self.db).infos(i for i in look if i not in had)
         for object_id, info in (had | read).items():
+            _end_if(self.stop)
             entry = self._current(look[object_id], info, look[object_id][1], stamps[object_id])
             if entry is not None:
                 out[object_id] = entry

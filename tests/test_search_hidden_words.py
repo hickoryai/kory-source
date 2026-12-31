@@ -742,6 +742,87 @@ def test_a_startup_pass_told_to_end_prepares_no_more_answers_for_agents(make, mo
     assert len(kept(reg).own) == 5
 
 
+def reads_after(monkeypatch, stop) -> list[int]:
+    """How many texts each read asked for that began once ``stop`` was set."""
+    late: list[int] = []
+    infos = wording.Store.infos
+
+    def noted(self, ids):
+        ids = list(ids)
+        if stop.is_set() and ids:
+            late.append(len(ids))
+        return infos(self, ids)
+
+    monkeypatch.setattr(wording.Store, "infos", noted)
+    return late
+
+
+@pytest.mark.parametrize("agents", [False, True], ids=["shared answers", "agents' answers"])
+def test_a_startup_pass_told_to_end_checks_no_more_kept_answers(make, monkeypatch, agents):
+    """New private wording makes the next pass look at each kept answer again."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(5)])
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 5
+    CHANGES["private wording"](reg)
+    stop, looked = threading.Event(), []
+    current = readable_words.Reader._current
+
+    def first(self, *args):
+        if (self.viewer != NOBODY) == agents:
+            looked.append(self.viewer)
+            stop.set()
+        return current(self, *args)
+
+    monkeypatch.setattr(readable_words.Reader, "_current", first)
+    late = reads_after(monkeypatch, stop)
+    readable_words.warm(reg.db, stop)
+    assert len(looked) == 1
+    assert not late
+
+
+@pytest.mark.parametrize("when", ["before", "shared", "first agent", "last agent"])
+def test_a_startup_pass_told_to_end_begins_no_next_phase(make, monkeypatch, when):
+    """The stop comes as one phase is done: the next reads nothing and keeps nothing."""
+    reg = make([("Gauge A", "So {said}."), ("Gauge B", f"So {ELSE}.")])
+    CHANGES["private wording"](reg)
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 2
+    # Every shared answer is kept, so the texts for the agents' answers are not read yet.
+    kept(reg).own.clear()
+    stop, done = threading.Event(), []
+    shared, own = readable_words.Reader._shared, readable_words.Reader._own
+    index = wording.hand_index
+
+    def ends(name, step):
+        def run(*args):
+            out = step(*args)
+            done.append(name)
+            if (
+                done
+                == {
+                    "before": ["index"],
+                    "shared": ["index", "shared"],
+                    "first agent": ["index", "shared", "index", "index", "own"],
+                    "last agent": ["index", "shared", "index", "index", "own", "own"],
+                }[when]
+            ):
+                stop.set()
+            return out
+
+        return run
+
+    monkeypatch.setattr(wording, "hand_index", ends("index", index))
+    monkeypatch.setattr(readable_words.Reader, "_shared", ends("shared", shared))
+    monkeypatch.setattr(readable_words.Reader, "_own", ends("own", own))
+    late = reads_after(monkeypatch, stop)
+    readable_words.warm(reg.db, stop)
+    assert stop.is_set() and not late and not kept(reg).own
+    assert len(done) == {"before": 1, "shared": 2, "first agent": 5, "last agent": 6}[when]
+    monkeypatch.undo()
+    readable_words.warm(reg.db)
+    assert len(kept(reg).own) == 2
+
+
 def test_a_startup_pass_told_to_end_does_not_rest_first(make, monkeypatch):
     reg = make([("Gauge A", "Plain."), ("Gauge B", "Plain.")])
     monkeypatch.setattr(readable_words, "_WARM_BATCH", 1)
