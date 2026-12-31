@@ -15,6 +15,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The zoom view fits inside a narrow panel.** It picks its phone or desktop layout from
   its own width, not the window's. Under 480 px its path and status each keep to one row.
   Its side list opens over the zoom view only, on the part of it that is on screen.
+- **A page can steer the zoom view.** It gets the view's controller, can point out a place,
+  draw a ticket as New and then Filed with its key, and hold its own content under a place.
+  A new read keeps the place, the pick and an open ticket. The engine writes and files nothing.
+- **The zoom view's legend covers every mark it draws.** It adds the title row marks, the
+  in-review hole, the color bar, "+N", small blocks, the dash, the dashed panel, the lines,
+  the "!" in idle swatches, and the roadmap item, date and milestone marks.
 
 ### Fixed
 

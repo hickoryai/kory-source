@@ -1,5 +1,5 @@
 /** Paints one level, or the frame between two levels, on a 2D canvas. */
-import { HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
+import { filed, HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
 import { clamp, type Box, type Chip, type Link, type Pose } from "./layout"
 import { BANDS, type ZoomState } from "./types"
 
@@ -92,7 +92,12 @@ export class Painter {
   boxes(list: Box[], alpha: number) {
     const g = this.g!
     const styles = new Map<string, Box[]>()
+    const proposed: Box[] = []
     for (const b of list) {
+      if (b.item.proposed === "new") {
+        proposed.push(b)
+        continue
+      }
       const k = `${b.item.state}|${b.age}`
       const a = styles.get(k)
       if (a) a.push(b)
@@ -129,6 +134,18 @@ export class Painter {
       }
     }
     for (const b of list) if (b.w > 40) this.card(b, alpha)
+    // Not filed yet: an empty box with a dashed edge, at any size.
+    for (const b of proposed) {
+      if (b.w > 40) continue
+      g.globalAlpha = alpha
+      g.strokeStyle = this.palette.ink
+      g.lineWidth = 1.2
+      g.setLineDash([2, 2])
+      g.beginPath()
+      g.rect(b.x + 0.6, b.y + 0.6, Math.max(3, b.w - 1.2), Math.max(3, b.h - 1.2))
+      g.stroke()
+      g.setLineDash([])
+    }
     g.globalAlpha = 1
   }
 
@@ -144,11 +161,15 @@ export class Painter {
     this.rect(x, y, w, h, 7)
     g.fill()
     g.lineWidth = 1.2
-    g.strokeStyle = b.age >= 0 ? this.palette[`age${b.age}` as keyof Palette] : this.palette[STATE_COLOR[b.item.state]]
+    const unfiled = b.item.proposed === "new"
+    g.strokeStyle = unfiled ? this.palette.ink : b.age >= 0 ? this.palette[`age${b.age}` as keyof Palette] : this.palette[STATE_COLOR[b.item.state]]
+    if (unfiled) g.setLineDash([4, 3])
     g.stroke()
+    g.setLineDash([])
     if (w < 58 || h < 20) return
     const s = STATE_MARK[b.item.state]
-    this.text(this.cut(`${s.mark} ${b.item.name}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
+    // A proposed or just filed box has its label on this line.
+    if (!b.item.proposed) this.text(this.cut(`${s.mark} ${b.item.name}${w > 130 ? ` · ${s.word}` : ""}`, w - 12, 10.5, 600), x + 7, y + 4, 10.5, this.palette.prose, 600)
     const lines = Math.floor((h - 22) / 14)
     if (lines > 0) this.wrap(b.item.title, w - 13, 11.5, Math.min(3, lines)).forEach((line, i) => this.text(line, x + 7, y + 19 + i * 14, 11.5, this.palette.ink))
   }
@@ -198,8 +219,9 @@ export class Painter {
       const size = clamp(hd * 0.62, 8, 14)
       if (hd >= 9 && w >= 34) {
         const health = p.node.status ?? HEALTH[p.health]
+        const tickets = filed(p.items).length
         let tag = p.node.loose
-          ? w > 200 ? many(p.items.length, "ticket") : p.items.length.toLocaleString("en-US")
+          ? w > 200 ? many(tickets, "ticket") : tickets.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
         const width = (s: string) => (s ? this.measure(s, size - 1, 600) : 0)
         let extra = flag ? `${flag.mark} ${flag.word}` : ""

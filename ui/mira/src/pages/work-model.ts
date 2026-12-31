@@ -23,7 +23,7 @@ const GROUPS: { state: ZoomState; title: string; holds: ZoomState[] }[] = [
 export const stateNodeId = (state: ZoomState) => `s:${state}`
 
 export function workGraph(data: PlanGraph): ZoomGraph {
-  const { items, nodes, jobNames, unplaced, old, oldUnplaced, add, epicGroups } = planParts(data)
+  const { items, nodes, jobNames, unplaced, old, oldUnplaced, add, epicGroups, roadmapMarks } = planParts(data)
   // With no map there is no place to lack, so every ticket sits in its state.
   const mapped = data.maps.length > 0
   const loose = new Set(mapped ? unplaced : [])
@@ -90,5 +90,5 @@ export function workGraph(data: PlanGraph): ZoomGraph {
     leftOut: older,
   })
 
-  return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of }
+  return { root: ROOT, nodes, items, levels: LEVELS, asOf: data.as_of, marks: roadmapMarks() }
 }

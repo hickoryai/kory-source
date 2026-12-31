@@ -26,9 +26,12 @@ export const isFinished = (s: ZoomState) => s === "done" || s === "canceled"
 export const many = (n: number, word: string, words = `${word}s`) =>
   `${n.toLocaleString("en-US")} ${n === 1 ? word : words}`
 
+/** The items that are tickets: a proposed one is not until it is filed. */
+export const filed = (items: ZoomItem[]) => items.filter((t) => t.proposed !== "new")
+
 export function countStates(items: ZoomItem[]): Record<ZoomState, number> {
   const out: Record<ZoomState, number> = { progress: 0, review: 0, todo: 0, done: 0, canceled: 0 }
-  for (const t of items) out[t.state]++
+  for (const t of filed(items)) out[t.state]++
   return out
 }
 
@@ -60,7 +63,8 @@ export const olderWords = (n: number) => `${n.toLocaleString("en-US")} finished 
 
 const STALL_SECONDS = 7 * 86400
 
-export function healthOf(node: ZoomNode, items: ZoomItem[], asOf: number): Health {
+export function healthOf(node: ZoomNode, held: ZoomItem[], asOf: number): Health {
+  const items = filed(held)
   if (!items.length) return node.leftOut ? "done" : "empty"
   if (items.every((t) => isFinished(t.state))) return "done"
   if (node.due && node.due < localDay(new Date(asOf * 1000))) return "late"
@@ -86,6 +90,17 @@ export function orderItems(items: ZoomItem[], loose: boolean): ZoomItem[] {
 
 export const itemId = (key: string) => `t:${key}`
 export const itemKeyOf = (id: string) => (id.startsWith("t:") ? id.slice(2) : null)
+
+/**
+ * The item an id means now: `t:KEY` of a ticket just filed names its added box until a read holds
+ * the ticket, and `t:new:ID` of that proposal then names the ticket.
+ */
+export function heldId(graph: ZoomGraph, id: string): string {
+  const key = itemKeyOf(id)
+  if (key === null || graph.items.has(key)) return id
+  const found = [...graph.items.values()].find((t) => (t.proposed === "filed" && (t.filedKey === key || t.name === key)) || (t.proposalId !== undefined && `new:${t.proposalId}` === key))
+  return found ? itemId(found.key) : id
+}
 
 /** Root first. */
 export function pathTo(graph: ZoomGraph, id: string): string[] {

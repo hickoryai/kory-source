@@ -20,6 +20,31 @@ export interface ZoomItem {
   decisionIds: string[]
   /** Ids this item links across to: node ids, or the ids of band chips. */
   links: string[]
+  /** `new` is not filed yet: a dashed box, counted in no total. `filed` has just been filed. */
+  proposed?: "new" | "filed"
+  /** The ticket key a host filed it under. */
+  filedKey?: string
+  /** The `id` of the host's proposal this box or ticket answers. */
+  proposalId?: string
+  /** Added by the host, not read with the node set: there is no page to open. */
+  noPage?: boolean
+}
+
+/** A ticket a host wants drawn at a place. The engine files nothing. */
+export interface ProposedTicket {
+  /** The host's own name for this proposal, kept from New to Filed. Its box is `t:new:ID`. */
+  id: string
+  /** Node id of the place it would go. */
+  place: string
+  title: string
+  /** Its ticket key, once the host has filed it. */
+  ticket?: string
+}
+
+/** A mark a node set writes into its own words, for the legend. */
+export interface ZoomMark {
+  mark: string
+  word: string
 }
 
 export interface ZoomChip {
@@ -99,6 +124,8 @@ export interface ZoomGraph {
   asOf: number
   /** Legend entries of this node set's flags. */
   flags?: ZoomFlag[]
+  /** Legend entries of the marks this node set writes into bands and chips. */
+  marks?: ZoomMark[]
 }
 
 export type BandKey = "why" | "what" | "where" | "how"

@@ -1684,3 +1684,13 @@ No upstream behavior changes. The Roadmap page gains a Zoom view beside its othe
 
 It uses the time window of the Work zoom view. No migration, route or write, and no
 upstream file changes.
+
+## A host can steer the zoom engine (HAI-16961)
+
+No upstream behavior changes. No migration, route or write.
+
+- `ui/mira/src/components/plan-zoom/`: `PlanZoom` takes `onController`, `mark`, `proposed`
+  and `slot`. `proposed.ts` (new) draws proposed tickets into a node set. `legend.tsx` (new)
+  is the legend, moved out of `plan-zoom.tsx`.
+- `processes-model.ts`, `work-model.ts`, `roadmap-zoom-model.ts`: each node set names the
+  marks it writes, for the legend.
