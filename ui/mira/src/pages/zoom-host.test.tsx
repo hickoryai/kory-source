@@ -298,7 +298,15 @@ describe("a proposed ticket", () => {
     // A panel with room for a label marks every proposed box, on its card or in the shared line.
     for (const panel of pose.by.values()) {
       const proposed = pose.boxes.filter((b) => b.panel === panel.id && b.item.proposed)
-      if (proposed.length && panel.B.what >= 28) expect(pose.tags.some((t) => t.key.split("|")[0] === panel.id)).toBe(true)
+      if (!proposed.length || panel.B.what < 28) continue
+      // What no card says is exactly what the shared line counts.
+      const silent = proposed.filter((b) => !pose.tags.some((t) => t.key === `${panel.id}|${b.item.key}`))
+      const shared = pose.tags.find((t) => t.key === panel.id)?.text ?? ""
+      const news = silent.filter((b) => b.item.proposed === "new").length
+      const done = silent.length - news
+      expect(shared).toBe(
+        [news ? (news > 1 ? `${news} New` : "New") : "", done > 1 ? `${done} Filed` : done ? `Filed ${silent.find((b) => b.item.proposed === "filed")!.item.filedKey}` : ""].filter(Boolean).join(" · "),
+      )
     }
   })
 
@@ -334,14 +342,14 @@ describe("a proposed ticket", () => {
     for (const id of others) graph.nodes.set(id, node(id, id, "r", [], []))
     graph.nodes.set("r", { ...graph.nodes.get("r")!, children: ["lend", "shelve", ...others] })
     if (loose) graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, loose: true })
-    return withProposed(graph, Array.from({ length: count }, (_, i) => ({ id: `${i}`, place: "shelve", title: "T", ticket: `HAI-${16960 + i}` })))
+    return withProposed(graph, Array.from({ length: count }, (_, i) => ({ id: `${i}`, place: "shelve", title: "T", ticket: `LB-${100 + i}` })))
   }
 
   it.each([
     [390, 12, false, "12 Filed"],
     [960, 200, false, "200 Filed"],
     [390, 200, true, "200 Filed"],
-    [390, 1, false, "Filed HAI-16960"],
+    [390, 1, false, "Filed LB-100"],
   ])("says one bounded line, %d wide with %d tickets (loose: %s)", (width, count, loose, said) => {
     const graph = crowded(count, loose)
     const phone = width < 660
@@ -368,6 +376,16 @@ describe("a proposed ticket", () => {
     expect(tag!.x + tag!.w).toBeLessThanOrEqual(390)
     const short = makePose(withProposed(library(), [{ ...ask, ticket: "LB-3" }]), "shelve", 390, 600, true, (s) => s.length * 6)
     expect(short.tags.map((t) => [t.key, t.text])).toEqual([["shelve|new:atlas", "Filed LB-3"]])
+  })
+
+  it("counts in the shared line only what no card says", () => {
+    const long = `AVERYLONGTEAMNAME-${"9".repeat(60)}`
+    const graph = withProposed(library(), [{ ...ask, id: "a", ticket: "LB-3" }, { ...ask, id: "b", ticket: long }])
+    const pose = makePose(graph, "shelve", 960, 600, false, (s) => s.length * 6)
+    expect(pose.tags.map((t) => [t.key, t.text])).toEqual([
+      ["shelve|new:a", "Filed LB-3"],
+      ["shelve", `Filed ${long}`],
+    ])
   })
 
   it("leaves the shared line out of a panel too short for it", () => {
