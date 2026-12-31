@@ -923,10 +923,17 @@ Older decisions (HAI-16649) are marked by an operator command that nothing else 
 The contract is in `docs/personal-scope-backfill.md`. No upstream file is edited.
 
 - `src/mira/registry/scope_backfill.py` (new): questions, preview, report, apply and undo.
+- `src/mira/registry/scope_report.py` (new): what a report says, for the command and the page.
+- `src/mira/registry/scope_review.py` and `migrations/056_scope_backfill.sql` (new): the stored
+  preview, and an owner's answer to it (HAI-16990).
+- `src/mira/registry/import_work.py`: admits that sort, and hands a prompt out only while its
+  decisions are shared and read the same.
+- `src/mira/registry/api.py` and `ui/mira/src/pages/decision-scope-review.tsx` (new): the
+  owner's review above the filters of the Decisions page.
 - `src/mira/registry/scope_approval.py` (new): the texts that an owner's approval must say.
 - `src/mira/registry/service.py`: `set_scope`, `backfill_scope` and `undo_backfill_scope`
   share one write. The last two need the owner's recorded approval.
-- `tests/test_scope_backfill.py` (new).
+- `tests/test_scope_backfill.py` and `tests/test_scope_review.py` (new).
 
 ## Decision wording privacy (HAI-15390)
 

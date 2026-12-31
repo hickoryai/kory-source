@@ -10,8 +10,8 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from mira.registry.access import (
@@ -23,22 +23,41 @@ from mira.registry.access import (
 )
 from mira.registry.busy import RegistryBusy
 from mira.registry.db import is_unique_violation
+from mira.registry.repository_scope import record_visible
 
 POLL_SECONDS = 0.5
 _DETAIL_CHARS = 500
+# After its deadline, how long a waiter may still take to read a reply.
+_OVERDUE_SECONDS = 60
 # The field of a stored body that names its decisions. A worker never gets it.
 _DECISIONS = "decision_ids"
+# Digests of the public wording that a prompt holds, by decision. A worker never gets it.
+_SHOWN = "shown"
 # Runs whose seat calls the worker answers: decision extraction, and the
-# owner-correction pass's contradiction judge over imported records.
+# owner-correction pass's contradiction judge over imported records, and the sort of
+# older decisions by who they are for.
 EXTRACTOR = "kory-source.decision-llm"
 CORRECTION_EXTRACTOR = "kory-source.owner-corrections"
 CORRECTION_SYSTEM = "owner_corrections"
+SCOPE_EXTRACTOR = "kory-source.scope-backfill"
+SCOPE_SYSTEM = "scope_backfill"
+_EXTRACTORS = {CORRECTION_SYSTEM: CORRECTION_EXTRACTOR, SCOPE_SYSTEM: SCOPE_EXTRACTOR}
 # PostgreSQL advisory lock serializing claims. No other lock may use this key.
 _CLAIM_LOCK = 1282_5004
 
 
 def correction_stream(corpus_id: str) -> str:
     return f"{CORRECTION_SYSTEM}:{corpus_id}"
+
+
+def scope_stream(corpus_id: str) -> str:
+    return f"{SCOPE_SYSTEM}:{corpus_id}"
+
+
+def _without_text(body: dict) -> str:
+    """Only what ``admitted`` reads of a stored body."""
+    kept = ("model", "allow_model_fallback", "requested_model")
+    return json.dumps({key: body[key] for key in kept if key in body})
 
 
 def _worker_detail(raw: str | None) -> str:
@@ -113,6 +132,8 @@ class ImportWorkStore:
             )
         elif source == CORRECTION_SYSTEM:
             in_scope = stream == correction_stream(corpus) and policy.owner_corrections != "off"
+        elif source == SCOPE_SYSTEM:
+            in_scope = stream == scope_stream(corpus)
         elif source == "session_history":
             in_scope = (
                 stream.startswith("session:")
@@ -134,7 +155,7 @@ class ImportWorkStore:
             and version == policy.policy_version
             and status == "running"
             and in_scope
-            and extractor == (CORRECTION_EXTRACTOR if source == CORRECTION_SYSTEM else EXTRACTOR)
+            and extractor == _EXTRACTORS.get(source, EXTRACTOR)
             and (not allow_model_fallback or source == "session_history")
             and model_matches
         ):
@@ -163,6 +184,19 @@ class ImportWorkStore:
         )
         return len(shared) == len(set(decisions))
 
+    def _same_words(self, shown: Mapping[str, str]) -> bool:
+        """Whether each may still be read, in the public wording the prompt was made from."""
+        if not shown:
+            return True
+        from mira.registry import wording
+        from mira.registry.scope_report import shown_digest
+
+        found = self.registry._get_many(shown)
+        if not all(record_visible(obj) for obj in found.values()):
+            return False  # Its repository was switched off.
+        copies = wording.public_records(self.db, list(found.values()))
+        return {copy["id"]: shown_digest(copy) for copy in copies} == dict(shown)
+
     def enqueue(
         self,
         run_id: str,
@@ -170,8 +204,12 @@ class ImportWorkStore:
         body: dict,
         deadline_at: float,
         decisions: Sequence[str] = (),
+        shown: Mapping[str, str] | None = None,
     ) -> str:
-        """Queue one prompt. ``decisions`` are the ids whose text it holds, for ``_claim``."""
+        """Queue one prompt. ``decisions`` are the ids whose text it holds, for ``_claim``.
+
+        With ``shown``, it is handed out only while their public wording has these digests.
+        """
         context = operator_context()
         policy = require_import(context)
         owners = self.db.execute(
@@ -189,6 +227,8 @@ class ImportWorkStore:
                 envelope["requested_model"] = body.get("requested_model")
         if decisions:
             envelope[_DECISIONS] = list(decisions)
+        if shown:
+            envelope[_SHOWN] = dict(shown)
         row = {
             "run_id": run_id,
             "corpus_id": corpus_id,
@@ -269,6 +309,7 @@ class ImportWorkStore:
                 "WHERE state = 'leased' AND lease_until <= ? AND attempt < 2",
                 (now,),
             )
+            self._forget_overdue_scope_work(now)
             # One import seat globally. Review work has its own reserved capacity.
             if self.db.execute(
                 "SELECT id FROM registry_import_work WHERE state = 'leased' LIMIT 1"
@@ -284,6 +325,7 @@ class ImportWorkStore:
             streams += tuple("session:" + subject for subject in policy.session_subjects)
             if policy.owner_corrections != "off":
                 streams += (correction_stream(policy.corpus_id),)
+            streams += (scope_stream(policy.corpus_id),)
             if not operators or not streams:
                 return None
 
@@ -296,7 +338,7 @@ class ImportWorkStore:
                 + ", r.source_system FROM registry_import_work w JOIN registry_import_runs r ON r.run_id = w.run_id "
                 "WHERE w.state = 'pending' AND w.corpus_id = ? AND w.policy_sha256 = ? "
                 "AND r.corpus_id = w.corpus_id AND r.policy_version = ? AND r.status = 'running' "
-                "AND r.extractor IN (?, ?) "
+                "AND r.extractor IN (?, ?, ?) "
                 f"AND r.operator_principal IN ({marks(operators)}) AND r.stream IN ({marks(streams)}) "
                 "ORDER BY w.created_at, w.id LIMIT 1",
                 (
@@ -305,6 +347,7 @@ class ImportWorkStore:
                     policy.policy_version,
                     EXTRACTOR,
                     CORRECTION_EXTRACTOR,
+                    SCOPE_EXTRACTOR,
                     *operators,
                     *streams,
                 ),
@@ -315,14 +358,20 @@ class ImportWorkStore:
             row = dict(zip(_COLUMNS, stored, strict=True))
             body = json.loads(row["body_json"])
             decisions = body.pop(_DECISIONS, [])
+            shown = body.pop(_SHOWN, {})
             # Only work about decisions names any. It was queued while they were shared,
             # maybe minutes ago or for an earlier lease. Nothing that holds a decision's
             # lock waits for the claim lock. All that is read before this wait can be old.
             with self.registry._object_locks(decisions):
                 # An older release queued corrections without the ids: refused too.
-                named = bool(decisions) or source != CORRECTION_SYSTEM
+                named = bool(decisions) or source not in _EXTRACTORS
                 if not named or not self._all_shared(decisions):
                     self._erase(row, body, "became_personal" if named else "decisions_unknown")
+                    return None
+                if source == SCOPE_SYSTEM and (
+                    set(shown) != set(decisions) or not self._same_words(shown)
+                ):
+                    self._erase(row, body, "wording_changed")
                     return None
                 if not self.admitted(row):
                     return None
@@ -333,14 +382,13 @@ class ImportWorkStore:
 
         Its waiter may have ended it meanwhile. The text goes then too, and that reason stays.
         """
-        kept = ("model", "allow_model_fallback", "requested_model")
         self.db.execute(
             # MySQL sets the columns in this order, so ``state`` is last.
             "UPDATE registry_import_work SET body_json = ?, result_json = '{}', "
             "error_code = CASE WHEN state = 'pending' THEN ? ELSE error_code END, state = 'failed' "
             "WHERE id = ? AND state IN ('pending', 'failed') AND attempt = ?",
             (
-                json.dumps({key: body[key] for key in kept if key in body}),
+                _without_text(body),
                 code,
                 row["id"],
                 row["attempt"],
@@ -381,10 +429,15 @@ class ImportWorkStore:
             if row is None or row["state"] != "leased" or str(row["attempt"]) != attempt:
                 yield None
                 return
-            decisions = json.loads(row["body_json"]).get(_DECISIONS, [])
+            body = json.loads(row["body_json"])
+            decisions = body.get(_DECISIONS, [])
             with self.registry._object_locks(decisions):
                 admission_expires = self._admission_expires_at(row, lock_run=True)
-                if admission_expires is None or not self._all_shared(decisions):
+                if (
+                    admission_expires is None
+                    or not self._all_shared(decisions)
+                    or not self._same_words(body.get(_SHOWN, {}))
+                ):
                     yield None
                     return
                 expires_at = min(row["lease_until"], row["deadline_at"], admission_expires)
@@ -429,15 +482,61 @@ class ImportWorkStore:
             )
             return bool(rows)
 
-    def transport(self, run_id: str, corpus_id: str, deadline, decisions: Sequence[str] = ()):
-        """Completes through an import worker, for text of ``decisions`` that are all shared."""
+    def forget_scope_work(self, run_id: str) -> None:
+        """End what a stopped sort of ``run_id`` left in the queue, and drop its texts."""
+        for (work_id,) in self.db.execute(
+            "SELECT id FROM registry_import_work WHERE run_id = ?", (run_id,)
+        ):
+            self._forget(work_id)
+
+    def _forget_overdue_scope_work(self, now: float) -> None:
+        """Drop the texts that a killed sort left. A live one has read its reply by then."""
+        for (work_id,) in self.db.execute(
+            "SELECT w.id FROM registry_import_runs r "
+            "JOIN registry_import_work w ON w.run_id = r.run_id "
+            "WHERE r.source_system = ? AND w.deadline_at <= ? "
+            "AND (w.body_json LIKE ? OR w.result_json <> '{}')",
+            (SCOPE_SYSTEM, now - _OVERDUE_SECONDS, '%"prompt"%'),
+        ):
+            self._forget(work_id)
+
+    def _forget(self, work_id: str) -> None:
+        """End one item, and drop the prompt and the reply that it holds."""
+        row = self.get(work_id)
+        if row is not None:
+            self.db.execute(
+                # MySQL sets the columns in this order, so ``state`` is last.
+                "UPDATE registry_import_work SET body_json = ?, result_json = '{}', "
+                "error_code = CASE WHEN state IN ('pending', 'leased') THEN 'waiter_ended' "
+                "ELSE error_code END, "
+                "state = CASE WHEN state IN ('pending', 'leased') THEN 'failed' ELSE state END "
+                "WHERE id = ?",
+                (_without_text(json.loads(row["body_json"])), work_id),
+            )
+
+    def transport(
+        self,
+        run_id: str,
+        corpus_id: str,
+        deadline,
+        decisions: Sequence[str] = (),
+        shown: Mapping[str, str] | None = None,
+        fence: Callable[[], AbstractContextManager] = nullcontext,
+    ):
+        """Completes through an import worker, for text of ``decisions`` that are all shared.
+
+        With ``shown`` (see ``enqueue``), the queue keeps no text once this ends. The prompt
+        is queued inside ``fence``, which raises when the caller may no longer queue any.
+        """
 
         async def complete(request: dict) -> dict:
             from mira.llm.kory import RouterTransportError
 
-            with self.registry._object_locks(decisions):
+            with self.registry._object_locks(decisions), fence():
                 if not self._all_shared(decisions):
                     raise AccessDenied("a decision of this work became personal")
+                if not self._same_words(shown or {}):
+                    raise AccessDenied("the wording of a decision of this work changed")
                 # After the wait for the locks, which the deadline includes.
                 remaining = (
                     deadline() - time.monotonic()
@@ -450,6 +549,7 @@ class ImportWorkStore:
                     request["body"],
                     time.time() + max(0, remaining),
                     decisions,
+                    shown,
                 )
             try:
                 while True:
@@ -479,5 +579,7 @@ class ImportWorkStore:
                     "UPDATE registry_import_work SET state = 'failed', error_code = 'waiter_ended' WHERE id = ? AND state IN ('pending', 'leased')",
                     (work_id,),
                 )
+                if shown:
+                    self._forget(work_id)
 
         return complete

@@ -479,6 +479,34 @@ export interface DecisionNotice {
   created_at: number
 }
 
+export interface ScopeReviewDecision {
+  decision_id: string
+  title: string
+  summary?: string
+  scope: string
+  reason: string
+}
+
+/** The reader's own part of a preview of older decisions that would become Personal. */
+export interface ScopeReview {
+  run: string
+  /** Names this preview in an answer to it. */
+  digest: string
+  state: "waiting" | "out_of_date" | "nothing"
+  outcomes: Record<string, number>
+  changed_since_preview: number
+  examples: ScopeReviewDecision[]
+  candidates: ScopeReviewDecision[]
+  unclear: ScopeReviewDecision[]
+  /** What the owner types to approve. Null when there is nothing to approve. */
+  approve_with: string | null
+}
+
+/** A preview to answer, or changes that the reader approved and no job has made yet. */
+export type ScopeReviewItem =
+  | ScopeReview
+  | { run: string; approval: string; state: "approved"; count: number }
+
 /** The owner's switch of a Personal decision to shared, while it waits for a comparison
  *  by one of their agents (``compare``) or for their answer (``ask_person``). */
 export interface HeldScope {
@@ -531,6 +559,18 @@ export const registryApi = {
     postJson<{ ok: boolean }>(`${base}/notices/seen`, {
       new_id: notice.new_id,
       old_id: notice.old_id,
+    }),
+  scopeReview: () => fetchJson<{ items: ScopeReviewItem[] }>(`${base}/scope-review`),
+  approveScopeReview: (review: ScopeReview, text: string) =>
+    postJson<{ approval: string }>(`${base}/scope-review/approve`, {
+      run: review.run,
+      digest: review.digest,
+      text,
+    }),
+  declineScopeReview: (review: ScopeReview) =>
+    postJson<{ ok: boolean }>(`${base}/scope-review/decline`, {
+      run: review.run,
+      digest: review.digest,
     }),
   retire: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/retire`, {}),
   confirm: (objectId: string) => postJson<RegistryObject>(`${base}/objects/${id(objectId)}/confirm`, {}),

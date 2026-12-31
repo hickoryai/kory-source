@@ -43,6 +43,7 @@ from mira.registry.model import (
     SourceWriteFailed,
 )
 from mira.registry.repository_scope import app_db
+from mira.registry.scope_review import ScopeReviews
 from mira.registry.wording import viewer_for_user
 
 
@@ -197,6 +198,16 @@ class QuestionBody(BaseModel):
 class NoticeBody(BaseModel):
     new_id: str
     old_id: str
+
+
+class ScopeReviewBody(BaseModel):
+    # The run, and the id that the page got for the reader's own part of its preview.
+    run: str
+    digest: str
+
+
+class ScopeApprovalBody(ScopeReviewBody):
+    text: str
 
 
 class ImportBody(BaseModel):
@@ -582,6 +593,41 @@ def notices(request: Request) -> dict:
 @router.post("/notices/seen")
 def dismiss_notice(body: NoticeBody, request: Request) -> dict:
     decision_notices.dismiss(_reg(), _own_names(request), body.new_id, body.old_id)
+    return {"ok": True}
+
+
+@router.get("/scope-review")
+def scope_review(request: Request) -> Response:
+    """The reader's own older decisions that would become Personal, until they answer.
+
+    Whose they are comes from the sign-in alone: an admin reads nobody else's either.
+    """
+
+    def render(items: list[dict]) -> Response:
+        return JSONResponse({"items": items}, headers={"Cache-Control": "private, no-store"})
+
+    return _call(ScopeReviews(_reg()).for_page, _own_names(request), _access(request), render)
+
+
+@router.post("/scope-review/approve", dependencies=[Depends(_json_only)])
+async def approve_scope_review(body: ScopeApprovalBody, request: Request) -> dict:
+    """The owner typed their approval. A job makes the changes later."""
+    approval = await _acall(
+        ScopeReviews(_reg()).approve(
+            _actor(request).sub,
+            _own_names(request),
+            body.run,
+            body.digest,
+            body.text,
+            _access(request),
+        )
+    )
+    return {"approval": approval}
+
+
+@router.post("/scope-review/decline", dependencies=[Depends(_json_only)])
+def decline_scope_review(body: ScopeReviewBody, request: Request) -> dict:
+    _call(ScopeReviews(_reg()).decline, _own_names(request), body.run, body.digest)
     return {"ok": True}
 
 
