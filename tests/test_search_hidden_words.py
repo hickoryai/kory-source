@@ -12,6 +12,7 @@ import queue
 import random
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
@@ -842,6 +843,139 @@ def test_a_startup_pass_told_to_end_begins_no_next_phase(make, monkeypatch, coun
         assert not late and not kept(reg).own
     readable_words.warm(reg.db)
     assert len(kept(reg).own) == 2
+
+
+class StopWhileWaiting:
+    """The lock of the kept answers. The stop comes while the pass waits for it, the ``at``-th time."""
+
+    def __init__(self, stop, at) -> None:
+        self.lock, self.stop, self.at, self.taken = threading.Lock(), stop, at, 0
+
+    def __enter__(self) -> None:
+        self.lock.acquire()
+        self.taken += 1
+        if self.taken == self.at:
+            self.stop.set()
+
+    def __exit__(self, *_error) -> None:
+        self.lock.release()
+
+
+@pytest.fixture
+def stopped(make, monkeypatch):
+    """Five decisions with a person's words, and how to check a pass that was told to end."""
+    reg = make([(f"Gauge {i}", "So {said}.") for i in range(5)])
+    same_stamps(reg, monkeypatch)
+    readable_words.warm(reg.db)
+    whole = dict(kept(reg).shared), dict(kept(reg).own)
+    assert (len(whole[0]), len(whole[1])) == (6, 5)
+    kept(reg).shared.clear()
+    kept(reg).own.clear()
+
+    def check(patch, stop, shared, own):
+        late = work_after(patch, stop)
+        readable_words.warm(reg.db, stop)
+        assert stop.is_set() and not late
+        assert not readable_words._LOCK.lock.locked()
+        assert (len(kept(reg).shared), len(kept(reg).own)) == (shared, own)
+        # What it kept is right, and the next pass adds the rest.
+        assert kept(reg).shared.items() <= whole[0].items()
+        assert kept(reg).own.items() <= whole[1].items()
+        patch.undo()
+        readable_words.warm(reg.db)
+        assert (dict(kept(reg).shared), dict(kept(reg).own)) == whole
+
+    return SimpleNamespace(reg=reg, check=check)
+
+
+@pytest.mark.parametrize(
+    ("at", "shared"), [(1, 0), (2, 0), (3, 6)], ids=["known", "shared", "agents"]
+)
+def test_a_startup_pass_told_to_end_while_it_waits_for_the_lock_keeps_nothing_more(
+    stopped, at, shared
+):
+    stop = threading.Event()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(readable_words, "_LOCK", StopWhileWaiting(stop, at))
+        stopped.check(patch, stop, shared, 0)
+
+
+def agents_picked_for(patch, stop, at=None) -> list[str]:
+    """The decisions whose agents were looked for. The stop comes with the ``at``-th."""
+    looked: list[str] = []
+    typed_in = readable_words.Reader._typed_in
+
+    class Looked(dict):
+        def get(self, object_id):
+            looked.append(object_id)
+            if len(looked) == at:
+                stop.set()
+            return super().get(object_id)
+
+    def picks(kept, shared, *args):
+        return typed_in(kept, Looked(shared), *args)
+
+    patch.setattr(readable_words.Reader, "_typed_in", staticmethod(picks))
+    return looked
+
+
+@pytest.mark.parametrize("at", [1, 3, 6])
+def test_a_startup_pass_told_to_end_keeps_no_more_shared_answers(stopped, at):
+    stop = threading.Event()
+
+    class Shared(OrderedDict):
+        def __setitem__(self, key, entry):
+            super().__setitem__(key, entry)
+            if len(self) == at:
+                stop.set()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(readable_words, "_LOCK", StopWhileWaiting(stop, None))
+        looked = agents_picked_for(patch, stop)
+        kept(stopped.reg).shared = Shared()
+        stopped.check(patch, stop, at, 0)
+    assert not looked
+
+
+@pytest.mark.parametrize("at", [1, 3])
+def test_a_startup_pass_told_to_end_picks_no_more_agents(stopped, at):
+    stop = threading.Event()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(readable_words, "_LOCK", StopWhileWaiting(stop, None))
+        looked = agents_picked_for(patch, stop, at)
+        stopped.check(patch, stop, 6, 0)
+    assert len(looked) == at
+
+
+@pytest.mark.parametrize("at", [1, 3])
+def test_a_startup_pass_told_to_end_keeps_no_more_answers_for_agents(stopped, at):
+    stop, stored = threading.Event(), []
+    store = readable_words._store_spare
+
+    def noted(*args):
+        store(*args)
+        stored.append(args)
+        if len(stored) == at:
+            stop.set()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(readable_words, "_LOCK", StopWhileWaiting(stop, None))
+        patch.setattr(readable_words, "_store_spare", noted)
+        stopped.check(patch, stop, 6, at)
+    assert len(stored) == at
+
+
+def test_kept_answers_stay_within_their_bound_when_a_stop_ends_the_writes():
+    class Stop(threading.Event):
+        looks = 0
+
+        def is_set(self):
+            self.looks += 1
+            return self.looks > 2
+
+    answers = OrderedDict.fromkeys("abc", "old")
+    readable_words._store(answers, dict.fromkeys("defg", "new"), 3, Stop())
+    assert list(answers.items()) == [("c", "old"), ("d", "new"), ("e", "new")]
 
 
 def test_a_startup_pass_told_to_end_does_not_rest_first(make, monkeypatch):

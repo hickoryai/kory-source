@@ -337,9 +337,10 @@ class Reader:
         kept, shared, infos, stamps = self._shared(ids)
         _end_if(self.stop)
         with _LOCK:
+            _end_if(self.stop)
             if self.runs.follows(self.mark):
-                _store(kept.shared, shared, KEPT_SHARED)
-            wanted = self._typed_in(kept, shared, ids)
+                _store(kept.shared, shared, KEPT_SHARED, self.stop)
+            wanted = self._typed_in(kept, shared, ids, self.stop)
         stale = [
             i
             for _, i, seen in wanted
@@ -360,13 +361,14 @@ class Reader:
         with _LOCK:
             # In the order of ``ids`` and not by reader: a search may have taken room.
             for viewer, object_id, seen in wanted:
+                _end_if(self.stop)
                 reader, entry = readers[viewer], made[viewer].get(object_id)
                 if entry is not None and reader.runs.follows(reader.mark):
                     _store_spare(kept.own, reader._own_key(object_id), entry, seen, KEPT_OWN)
 
     @staticmethod
     def _typed_in(
-        kept: _Kept, shared: dict[str, tuple], ids: list[str]
+        kept: _Kept, shared: dict[str, tuple], ids: list[str], stop: threading.Event | None
     ) -> list[tuple[_wording.Viewer, str, tuple | None]]:
         """Whose agents need an answer of their own about which of ``ids``, and the kept one.
 
@@ -376,6 +378,7 @@ class Reader:
         out: list[tuple[_wording.Viewer, str, tuple | None]] = []
         room = KEPT_OWN - len(kept.own)
         for object_id in ids:
+            _end_if(stop)
             entry = shared.get(object_id)
             for who in sorted({_wording.identity(name) for name in entry[3]}) if entry else ():
                 if not who:
@@ -440,8 +443,13 @@ def _answer(redactor: _wording.Redactor, info: Any) -> Words:
     return _distinct(titles), _distinct([*titles, *texts])
 
 
-def _store(answers: OrderedDict, used: dict, most: int) -> None:
+def _store(
+    answers: OrderedDict, used: dict, most: int, stop: threading.Event | None = None
+) -> None:
+    """Keep the ``used`` answers. Once ``stop`` is set it adds no more, but still keeps to ``most``."""
     for key, entry in used.items():
+        if stop is not None and stop.is_set():
+            break
         answers[key] = entry
         answers.move_to_end(key)
     while len(answers) > most:
