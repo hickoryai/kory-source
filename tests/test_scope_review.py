@@ -34,6 +34,7 @@ from tests.test_scope_backfill import (
     THEIRS,
     backfill,
     put,
+    records,
     reg,
     says,
 )
@@ -510,6 +511,52 @@ def test_the_command_takes_the_run_and_the_approval(reg, capsys):
     assert reg.get(oid)["scope"] == "personal"
     with pytest.raises(RegistryError, match="no approved change"):
         sb.main(["apply", "--run", run, "--approval", oid])
+
+
+def test_the_dry_run_commands_print_what_the_real_ones_do_and_write_nothing(reg, capsys, caplog):
+    ids = [put(reg, f"I prefer {drink}") for drink in ("tea", "coffee", "cocoa")]
+    run = sort(reg)["run"]
+    approval = approved(reg, Page(reg))
+    reword(reg, ids[0], "I prefer milk")
+
+    def command(*args: str) -> dict:
+        assert sb.main(list(args)) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def rehearsed(*args: str) -> dict:
+        before = records(reg)
+        caplog.clear()
+        dry = command(*args, "--dry-run")
+        assert records(reg) == before
+        told = json.dumps(dry) + caplog.text
+        assert not any(secret in told for secret in (*ids, OWNER, "prefer"))
+        assert command(*args) == dry
+        return dry
+
+    applied = rehearsed("apply", "--run", run, "--approval", approval)
+    assert set(applied) == {"run", "undo_with", "counts"}
+    assert applied["counts"] == {"applied": 2, "skipped_changed": 1}
+    again = rehearsed("apply", "--run", run, "--approval", approval)
+    assert again["counts"] == {"already_done": 2}
+
+    reword(reg, ids[1], "I prefer juice")
+    reg._add_rel(put(reg, "Water", scope="personal"), ids[2], "supersedes", ps.PERSON)
+    undo = says(reg, applied["undo_with"])
+    undone = rehearsed("undo", "--run", applied["run"], "--approval", undo)
+    assert undone == {"run": applied["run"], "counts": {"skipped_changed": 1, "refused": 1}}
+
+
+def test_a_dry_run_keeps_the_rows_of_an_approval_that_was_taken_back(reg):
+    put(reg, "I prefer tea")
+    run = sort(reg)["run"]
+    approval = approved(reg, Page(reg))
+    reg.retire(approval, ps.PERSON, ps.mine())
+    before = records(reg)
+    with pytest.raises(Forbidden, match="took this approval back"):
+        sb.apply_approved(backfill(reg, dry_run=True), run, approval)
+    assert records(reg) == before and stored(reg, "pending")
+    with pytest.raises(RegistryError, match="no import run"):
+        sb.apply_approved(backfill(reg, dry_run=True), "run_" + "0" * 16, approval)
 
 
 def test_an_owner_with_nothing_to_approve_can_read_and_dismiss(reg):

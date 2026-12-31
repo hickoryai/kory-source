@@ -22,6 +22,8 @@ import operator runs ``python -m mira.registry.scope_backfill``:
   preview is left alone.
 * ``undo --run R --approval D`` gives the decisions of one apply run their scope back, with
   the same kind of go-ahead, except one that anybody changed since.
+* ``apply`` and ``undo`` with ``--dry-run`` refuse and count as they would without it, and
+  write nothing.
 
 A scope changes only through ``Registry.backfill_scope`` and ``undo_backfill_scope``. They
 check the owner's approval themselves, and share the checks, the locks and the
@@ -301,12 +303,15 @@ class ScopeBackfill:
         access: AccessContext,
         classify: Classifier = _no_answer,
         page_size: int = PAGE_SIZE,
+        dry_run: bool = False,
     ):
         self.registry = registry
         self.db = registry.db
         self.access = access
         self._classify = classify
         self.page_size = page_size
+        # ``apply`` and ``undo`` run every check and count, and stop before each write.
+        self.dry_run = dry_run
 
     def _operator(self) -> str:
         """The operator's corpus, while the live policy still lists them."""
@@ -562,20 +567,26 @@ class ScopeBackfill:
 
         return self._change(
             lambda: self.registry.backfill_scope(
-                row["decision_id"], candidates, approval, ACTOR, still=still
+                row["decision_id"],
+                candidates,
+                approval,
+                ACTOR,
+                still=still,
+                dry_run=self.dry_run,
             ),
             row["decision_id"],
             APPLIED,
         )
 
-    @staticmethod
-    def _change(change: Callable[[], bool], object_id: str, done: str) -> str:
+    def _change(self, change: Callable[[], bool], object_id: str, done: str) -> str:
         try:
             return done if change() else SKIPPED
         except Forbidden:
             raise  # The approval was taken back: nothing is wrong with this decision.
         except RegistryError as exc:
-            logger.warning("scope of %s not changed: %s", object_id, type(exc).__name__)
+            # A dry run names no decision anywhere, so its log may be shown to others.
+            which = "a decision" if self.dry_run else object_id
+            logger.warning("scope of %s not changed: %s", which, type(exc).__name__)
             return REFUSED
 
     def undo(self, run: str, approval: str) -> dict:
@@ -616,6 +627,7 @@ class ScopeBackfill:
                         approval,
                         ACTOR,
                         still=still,
+                        dry_run=self.dry_run,
                     ),
                     object_id,
                     UNDONE,
@@ -877,7 +889,8 @@ def apply_approved(backfill: ScopeBackfill, run_id: str, approval: str) -> dict:
     owner = rows[0]["owner"]
     if not registry.approves(approval, apply_text(digest(rows)), owner):
         # Taken back, and a decision that ended does not count again.
-        reviews.applied(run_id, approval)
+        if not backfill.dry_run:
+            reviews.applied(run_id, approval)
         raise Forbidden("the owner took this approval back: nothing more is changed")
     preview = {
         "version": VERSION,
@@ -886,7 +899,8 @@ def apply_approved(backfill: ScopeBackfill, run_id: str, approval: str) -> dict:
         "rows": rows,
     }
     done = backfill.apply(preview, approval)
-    reviews.applied(run_id, approval)
+    if not backfill.dry_run:
+        reviews.applied(run_id, approval)
     return done
 
 
@@ -981,6 +995,9 @@ def main(argv: list[str] | None = None) -> int:
     undo.add_argument("--run", required=True)
     for change in (apply, undo):
         change.add_argument("--approval", required=True, help="the owner's recorded go-ahead")
+        change.add_argument(
+            "--dry-run", action="store_true", help="check and count the same, and write nothing"
+        )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     from mira.registry import get_registry
@@ -995,7 +1012,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if out["status"] == "complete" else 1
     given = getattr(args, "answers", None)
     backfill = ScopeBackfill(
-        registry, access=access, classify=answers(given) if given else _no_answer
+        registry,
+        access=access,
+        classify=answers(given) if given else _no_answer,
+        dry_run=getattr(args, "dry_run", False),
     )
 
     def emit(value: Any, indent: int | None = None) -> None:

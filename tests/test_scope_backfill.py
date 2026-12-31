@@ -110,6 +110,8 @@ def records(reg: Registry) -> dict[str, list]:
         "registry_import_runs",
         "registry_import_work",
         "registry_sync_state",
+        "registry_scope_backfill",
+        "registry_write_keys",
     ]
     return {t: sorted(map(repr, reg.db.execute(f"SELECT * FROM {t}"))) for t in tables}
 
@@ -897,8 +899,69 @@ def test_undo_leaves_a_decision_whose_repository_went_away(reg, monkeypatch):
 
 def test_undo_refuses_what_is_no_apply_run(reg):
     for wrong in ("", "%", "0" * 64):
-        with pytest.raises(RegistryError, match="no apply run"):
-            backfill(reg).undo(wrong, "")
+        for dry_run in (True, False):
+            with pytest.raises(RegistryError, match="no apply run"):
+                backfill(reg, dry_run=dry_run).undo(wrong, "")
+
+
+# ── dry run ──────────────────────────────────────────────────────────────
+
+
+def rehearsed(reg: Registry, change) -> dict:
+    """What the dry run of ``change`` prints: it writes nothing, and the real one agrees."""
+    before = records(reg)
+    dry = change(backfill(reg, dry_run=True))
+    assert records(reg) == before
+    assert change(backfill(reg)) == dry
+    return dry
+
+
+def test_a_dry_run_counts_what_the_real_run_then_does(reg):
+    ids = [put(reg, f"I prefer {drink}") for drink in ("tea", "coffee", "cocoa", "water")]
+    preview, approval = approve(reg, backfill(reg).preview())
+    reg.set_scope(ids[0], "org", ps.PERSON, ps.mine())
+
+    def apply(passes: ScopeBackfill) -> dict:
+        return passes.apply(preview, approval)
+
+    done = rehearsed(reg, apply)
+    assert done["counts"] == {"applied": 3, "skipped_changed": 1}
+    assert rehearsed(reg, apply)["counts"] == {"already_done": 3, "skipped_changed": 1}
+
+    # One is edited after the apply, and a Personal decision replaced another.
+    reg.db.execute("UPDATE registry_decisions SET body = 'Private.' WHERE id = ?", (ids[1],))
+    reg._add_rel(put(reg, "Milk", scope="personal"), ids[2], "supersedes", MINE)
+    approval = says(reg, done["undo_with"])
+
+    def undo(passes: ScopeBackfill) -> dict:
+        return passes.undo(done["run"], approval)
+
+    left = {"skipped_changed": 1, "refused": 1}
+    assert rehearsed(reg, undo) == {"run": done["run"], "counts": {**left, "undone": 1}}
+    assert rehearsed(reg, undo)["counts"] == {**left, "already_undone": 1}
+
+
+@pytest.mark.parametrize("flaw", [*FLAWS, "someone_else"])
+def test_a_dry_run_refuses_what_the_real_run_refuses(reg, flaw):
+    put(reg, "I prefer tea")
+    preview = backfill(reg).preview()
+
+    def flawed(text: str) -> str:
+        return says(reg, text, OTHER) if flaw == "someone_else" else _flawed(reg, text, flaw)
+
+    def both_refuse(change) -> None:
+        before, said = records(reg), []
+        for dry_run in (True, False):
+            with pytest.raises(Forbidden) as refusal:
+                change(backfill(reg, dry_run=dry_run))
+            said.append(str(refusal.value))
+        assert said[0] == said[1] and records(reg) == before
+
+    approval = flawed(apply_text(digest(preview["rows"])))
+    both_refuse(lambda passes: passes.apply(preview, approval))
+    run = backfill(reg).apply(*approve(reg, preview))["run"]
+    approval = flawed(undo_text(run))
+    both_refuse(lambda passes: passes.undo(run, approval))
 
 
 # ── who may run it ───────────────────────────────────────────────────────

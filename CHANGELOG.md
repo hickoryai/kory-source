@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A dry run of the scope backfill's `apply` and `undo`.** With `--dry-run` they check the
+  owner's approval and each decision as the real commands do, print the same counts, and
+  write nothing. See `docs/personal-scope-backfill.md`.
+
 ### Changed
 
 - **The Roadmap's two levels are renamed.** "Company initiative" now reads "Initiative",
