@@ -31,6 +31,8 @@ export interface ZoomView {
   height: number
   /** The stage's own width, which picks the layout. */
   width: number
+  /** The node id or `t:KEY` pointed out; empty when nothing is. */
+  marking: string
   /** Outlines of the marked place, on the stage. */
   marked: Rect[]
   /** Chips of the proposed and just filed tickets drawn. */
@@ -304,7 +306,7 @@ export class ZoomController {
 
   private emit() {
     const settled = !this.anim && this.depth === this.level
-    this.onView({ path: this.place, settled, selected: this.selected, height: this.full || this.H, width: this.W, ...this.overlays(settled) })
+    this.onView({ path: this.place, settled, selected: this.selected, marking: this.marking, height: this.full || this.H, width: this.W, ...this.overlays(settled) })
     this.ask()
   }
 

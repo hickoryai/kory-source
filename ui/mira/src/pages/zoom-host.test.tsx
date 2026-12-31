@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ZoomController } from "@/zoom-map/engine/controller"
+import { Painter } from "@/zoom-map/engine/draw"
 import { makePose, SLOT_GAP, stageHeight } from "@/zoom-map/engine/layout"
 import { countStates, heldId, itemsOf } from "@/zoom-map/engine/model"
 import { PlanZoom, type PlanZoomProps } from "@/zoom-map/engine/plan-zoom"
@@ -155,9 +156,54 @@ describe("a marked place", () => {
     expect(parseFloat(marks(container)[0]!.style.left)).toBeCloseTo(lending.x)
   })
 
+  it("is drawn for a host that marks through the controller, with no mark prop", () => {
+    const { container, steer, again } = mount()
+    steer((c) => c.mark("shelve"))
+    expect(marks(container)).toHaveLength(1)
+    expect(marks(container)[0]!.textContent).toBe("Pointed out: Shelving")
+    expect(legend()).toContain("Glow: the place pointed out")
+    again({ graph: library() })
+    expect(marks(container)).toHaveLength(1)
+    steer((c) => c.mark(""))
+    expect(marks(container)).toEqual([])
+    expect(legend()).not.toContain("Glow")
+  })
+
+  it("keeps a mark the host makes as it takes the controller", () => {
+    const { container } = mount({ onController: (c) => c?.mark("shelve") })
+    expect(marks(container)).toHaveLength(1)
+  })
+
   it("can be one ticket", () => {
     const { container } = mount({ mark: "t:LB-2" })
     expect(marks(container)).toHaveLength(1)
+  })
+})
+
+describe("the dashed panel", () => {
+  it("is explained where an empty panel has its own words on its title row", () => {
+    const graph = library()
+    graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, items: [], status: { mark: "◇", word: "Planned", tone: "mute" } })
+    mount({ graph })
+    expect(legend()).toContain("Dashed panel")
+  })
+})
+
+describe("the ticket count of the loose panel", () => {
+  it("is counted as the place is laid out, not on each frame", () => {
+    const graph = library()
+    graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, loose: true })
+    const pose = makePose(graph, "r", 960, 600, false, (s, size) => s.length * size * 0.55)
+    const drawn: string[] = []
+    const g = new Proxy({ fillText: (s: string) => drawn.push(s) } as unknown as CanvasRenderingContext2D, {
+      get: (t, k) => (k === "fillText" ? t.fillText : k === "measureText" ? (s: string) => ({ width: s.length * 6 }) : () => {}),
+      set: () => true,
+    })
+    const scans = pose.panels.map((p) => vi.spyOn(p.items, "filter"))
+    const painter = new Painter(g)
+    for (let frame = 0; frame < 2; frame++) painter.panels(pose, 1, (x, y) => [x, y], 960, 600)
+    expect(drawn.filter((s) => s === "1 ticket")).toHaveLength(2)
+    for (const scan of scans) expect(scan).not.toHaveBeenCalled()
   })
 })
 

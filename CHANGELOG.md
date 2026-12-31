@@ -33,6 +33,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Three gaps in the zoom engine's host hooks.** The legend explains the dashed border of
+  an empty panel that has its own words on its title row. `controller.mark()` draws for a
+  host that passes no `mark` prop. The loose panel's ticket count is no longer recounted on
+  each frame.
 - **Decision searches finish sooner, most of all just after a server starts.** The startup
   pass that prepares which words a reader may see no longer rests for the time it waited for
   the database, so it finishes sooner. A search that arrives first reads the texts it needs

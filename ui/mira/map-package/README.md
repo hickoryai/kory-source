@@ -63,7 +63,7 @@ Every view also takes the controller hooks:
 |---|---|
 | `onController` | gives the `ZoomController`, and `null` when the map goes. Read at mount |
 | `start`, `startVisit` | travels to a node id or `t:KEY`, once for each `startVisit`; a place not read yet is waited for |
-| `mark` | points out a place |
+| `mark` | points out a place; or leave it out and call `mark(id)` of the controller, with `""` to clear |
 | `proposed` | draws tickets as "New", then "Filed" with their key |
 | `slot` | keeps host content under one place |
 | `revision` | a new number reads the graph again without losing the place |
