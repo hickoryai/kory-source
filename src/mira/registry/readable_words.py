@@ -54,6 +54,8 @@ _WORD = re.compile(r"[a-z0-9]+")
 KEPT_SHARED = 300_000
 KEPT_OWN = 20_000
 _WARM_BATCH = 500
+# The longest that ``warm`` waits for lookups in each batch, so it ends however many run.
+_GIVE_WAY_SECONDS = 2.0
 # A search that checks at least this many decisions reads their stamps beside other rows,
 # in two halves, and also the texts of those with no kept answer if they are as many. For
 # fewer that takes longer than it saves.
@@ -95,6 +97,44 @@ _KEPT: weakref.WeakKeyDictionary[Any, _Kept] = weakref.WeakKeyDictionary()
 _WARMING: weakref.WeakKeyDictionary[Any, threading.Event] = weakref.WeakKeyDictionary()
 
 
+class _Lookups:
+    """The lookups that run now, which ``warm`` gives way to.
+
+    Both need the interpreter. While the pass works, each statement of a lookup waits for
+    it again before it can use its rows.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = 0
+        self._none = threading.Event()
+        self._none.set()
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        with self._lock:
+            self._running += 1
+            self._none.clear()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+                if not self._running:
+                    self._none.set()
+
+    def wait(self, seconds: float) -> float:
+        """Wait until none runs, at most ``seconds``. Returns what is left of them."""
+        if seconds <= 0 or self._none.is_set():
+            return seconds
+        began = time.monotonic()
+        self._none.wait(seconds)
+        return max(0.0, seconds - (time.monotonic() - began))
+
+
+LOOKUPS = _Lookups()
+
+
 def _distinct(texts: Iterable[str]) -> str:
     text = " ".join(t for t in texts if t).replace(_wording.HIDDEN, " ")
     return " ".join(dict.fromkeys(_WORD.findall(text.lower())))
@@ -119,6 +159,11 @@ class Reader:
         self.mark = self.runs.mark
         self.timer = Timer()
         self._ahead: _Ahead | None = None
+        # Seconds that this reader may still wait for lookups. Only ``warm`` has any.
+        self.patience = 0.0
+
+    def _give_way(self) -> None:
+        self.patience = LOOKUPS.wait(self.patience)
 
     def ahead(self, ids: list[str], side: SideReads) -> None:
         """Begin to read what ``words`` needs for ``ids``, in the open snapshot.
@@ -217,10 +262,12 @@ class Reader:
         # It may have read more than ``ids``, and another search may have kept an answer since.
         infos = {i: read[i] for i in ids if i in read and i not in shared}
         if rest := [i for i in ids if i not in shared and i not in infos]:
+            self._give_way()
             infos |= self._read_texts(self.db, rest)
         self.timer.add(read=len(infos))
         with self.timer.part("check"):
             for object_id, info in infos.items():
+                self._give_way()
                 text, stamp = nobody.fingerprint(info), stamps.get(object_id)
                 entry = self._current(known.get(object_id), info, text, stamp)
                 if entry is None:
@@ -403,7 +450,9 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
 
     Where a decision holds somebody's words, also prepare the answer for their agents.
     Ends early when ``stop`` is set. Until it is done, searches read texts themselves, so it
-    rests only as long as that half of a core asks for. Waiting for the database uses none."""
+    rests only as long as that half of a core asks for. Waiting for the database uses none.
+    It also stops while a lookup runs (``LOOKUPS``), up to ``_GIVE_WAY_SECONDS`` in each batch.
+    """
     with db.reader() as reader:
         ids = [
             row[0]
@@ -423,6 +472,7 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
     for start in range(0, len(ids), _WARM_BATCH):
         if stop is not None and stop.is_set():
             return
+        patience = LOOKUPS.wait(_GIVE_WAY_SECONDS)
         began, used = time.monotonic(), time.thread_time()
         with db.reader() as reader, _uncompiled(reader):
             # The answers say which private wording they are from, and a search
@@ -430,7 +480,9 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
             if runs is None or not runs.follows(runs.mark):
                 runs = _wording.hand_index(reader, _wording.NOBODY)
             batch = ids[start : start + _WARM_BATCH]
-            Reader(reader, _wording.NOBODY, runs).prepare(batch, runs_of)
+            pass_reader = Reader(reader, _wording.NOBODY, runs)
+            pass_reader.patience = patience
+            pass_reader.prepare(batch, runs_of)
         used = time.thread_time() - used
         time.sleep(max(0.0, 2 * used - (time.monotonic() - began)))
 

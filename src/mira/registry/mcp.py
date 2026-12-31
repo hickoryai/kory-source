@@ -46,6 +46,7 @@ from mira.registry import (
     process_map_place,
     process_map_tools,
     question_judgments,
+    readable_words,
     roadmap_feed,
     roadmap_tools,
     search_rank,
@@ -1424,7 +1425,12 @@ async def _call_tool(
                 access,
                 grouped=grouped,
             )
-        return await _bounded_decision_search(reg, args, actor, access, grouped=grouped)
+        if grouped:
+            return await _bounded_decision_search(reg, args, actor, access, grouped=True)
+        # The search that runs beside a save. Agents and reviews send the grouped ones all
+        # the time, so the startup pass would hardly run if it gave way to those as well.
+        with readable_words.LOOKUPS.running():
+            return await _bounded_decision_search(reg, args, actor, access, grouped=False)
     if name == "get_pair_comparisons":
         return await _on_thread(get_pair_comparisons, reg, args.get("pairs"), access)
     if name == "save_pair_comparison":

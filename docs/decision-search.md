@@ -275,7 +275,11 @@ wording up to date from the database, whichever server instance wrote it.
 A server that starts prepares these answers in the background, for up to 300,000
 decisions (`KEPT_SHARED`), newest first, on its own thread and for at most about
 half of one core. It rests only when its own processor time asks for that. Time spent
-waiting for the database does not count. Where a decision holds a person's words, it also
+waiting for the database does not count. It also stops while a `search_decisions` call runs,
+because both need the interpreter and every statement of the search then waits for it. It
+stops for at most two seconds in each batch of 500 decisions (`_GIVE_WAY_SECONDS`), so it
+ends however many searches run. It does not stop for `get_live_decisions`, which agents and
+reviews send all the time. Where a decision holds a person's words, it also
 prepares the answer for that person's agents, as long as there is room among the 20,000
 such answers it keeps (`KEPT_OWN`). Until it finishes, a search prepares the ones it needs and is
 slower.

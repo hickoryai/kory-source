@@ -7,6 +7,7 @@ is a leak. Every person and phrase here is synthetic.
 
 from __future__ import annotations
 
+import asyncio
 import random
 import threading
 import time
@@ -17,7 +18,16 @@ from types import SimpleNamespace
 import psycopg
 import pytest
 
-from mira.registry import Actor, readable_words, search_rank, search_words, side_reads, wording
+from mira.registry import (
+    Actor,
+    mcp,
+    readable_words,
+    search_rank,
+    search_words,
+    set_registry,
+    side_reads,
+    wording,
+)
 from mira.registry.db import DecisionSearchTimeout, RegistryDB
 from mira.registry.prompt import search_approved
 from mira.registry.question_judgments import COUNTED
@@ -484,6 +494,64 @@ def test_a_started_server_has_checked_every_record(make, monkeypatch):
         for query in ("zeppelin", "gauge release", "filler 7"):
             assert ranked(reg, query, viewer, limit=200)[0]
     assert not seen
+
+
+def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[int, threading.Thread]:
+    """How many decisions the pass checked while one ``tool`` call ran, and the pass."""
+    seen = checks(monkeypatch)
+    startup = threading.Thread(target=readable_words.warm, args=(reg.db,), daemon=True)
+    during = []
+
+    async def search(*_args, **_kwargs):
+        startup.start()
+        await asyncio.to_thread(startup.join, 1.0)
+        during.append(len(seen))
+
+    monkeypatch.setattr(mcp, "_bounded_decision_search", search)
+    monkeypatch.setattr(mcp, "context_for_actor", lambda _actor: None)
+    set_registry(reg)
+    try:
+        asyncio.run(mcp._call_tool(tool, {"query": "gauge"}, Actor("agent", "a"), None))
+    finally:
+        set_registry(None)
+    return during[0], startup
+
+
+def test_the_startup_pass_gives_way_to_a_lookup_beside_a_save(make, monkeypatch):
+    """Both need the interpreter, and each statement of the lookup waited for it (HAI-17016)."""
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 30.0)
+    during, startup = lookup_beside_the_startup_pass(reg, monkeypatch, "search_decisions")
+    assert during == 0
+    startup.join(20)
+    assert not startup.is_alive()
+    assert len(kept(reg).shared) == 21
+
+
+def test_the_startup_pass_goes_on_beside_the_searches_of_agents_and_reviews(make, monkeypatch):
+    """They never stop on a busy server, so the pass would hardly run."""
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 30.0)
+    during, startup = lookup_beside_the_startup_pass(reg, monkeypatch, "get_live_decisions")
+    startup.join(20)
+    assert during == 21
+
+
+def test_the_startup_pass_ends_however_long_lookups_run(make, monkeypatch):
+    reg = make([(f"Gauge {i}", "Plain.") for i in range(20)])
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 0.05)
+    with readable_words.LOOKUPS.running():
+        readable_words.warm(reg.db)
+        assert len(kept(reg).shared) == 21
+
+
+def test_a_lookup_that_fails_no_longer_holds_up_the_startup_pass():
+    with pytest.raises(ValueError), readable_words.LOOKUPS.running():
+        with readable_words.LOOKUPS.running():
+            pass
+        assert readable_words.LOOKUPS.wait(0.01) == 0.0  # one of two still runs
+        raise ValueError
+    assert readable_words.LOOKUPS.wait(5.0) == 5.0
 
 
 def own_answers_made(monkeypatch) -> list[str]:
