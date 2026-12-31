@@ -245,6 +245,21 @@ async def test_a_retry_whose_time_ends_during_the_claim_does_not_run(line, monke
     assert line.store.get(line.first.id).state == "skipped"
 
 
+async def test_an_old_read_cannot_start_a_later_retry_early(line, monkeypatch):
+    await line.run()
+    original = line.store._skip_if_final
+
+    def other_executor_fails_first(_waiting):
+        monkeypatch.setattr(line.store, "_skip_if_final", original)
+        assert line.store.retry_invalid_output(line.claim(), "unreadable")
+        return False
+
+    monkeypatch.setattr(line.store, "_skip_if_final", other_executor_fails_first)
+    assert line.claim() is None
+    row = line.store.get(line.first.id)
+    assert (row.state, row.output_retry_count, row.retry_at) == ("queued", 2, line.now + 120)
+
+
 async def test_a_finished_review_waits_for_github_on_its_own_schedule(line):
     for _ in range(2):
         line.now = (await line.run()).retry_at

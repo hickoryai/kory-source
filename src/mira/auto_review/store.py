@@ -1584,6 +1584,8 @@ class AutoReviewStore:
                 "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "
                 "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ?, "
                 "output_failed_at = 0 WHERE id = ? AND state = 'queued' "
+                # Another executor can have run it and queued it again with a later time.
+                "AND run_id = ? AND retry_at <= ? "
                 # The window of a retry can end after the check above.
                 "AND (output_retry_count = 0 OR output_retry_since >= ? "
                 "OR retry_result_json != '' OR verify_pending_post = 1)",
@@ -1594,6 +1596,8 @@ class AutoReviewStore:
                     now,
                     now,
                     candidate.id,
+                    candidate.run_id,
+                    now,
                     now - OUTPUT_RETRY_WINDOW_SECONDS,
                 ),
             )
