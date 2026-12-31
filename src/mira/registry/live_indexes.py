@@ -15,6 +15,7 @@ from contextlib import closing
 from typing import Any
 
 from mira.db.write_log import write_transaction
+from mira.registry.wording import AUTHOR_ROLES
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,13 @@ INDEXES = {
     # The search ends its order on ``id`` upward. PostgreSQL could not use an
     # ``id`` column here, because the other two are read downward.
     "registry_decisions_newest": "registry_decisions (confidence, created_at)",
+    # Whose words a source holds, which every wide search checks for each source of its
+    # matches (``wording.text_stamps``). An import adds a row to its source for each
+    # decision it finds there, so one source can have thousands. Without this index
+    # PostgreSQL reads all of them to find the one or two that name an author.
+    "registry_attributions_author": (
+        f"registry_attributions (evidence_id) WHERE role IN ({AUTHOR_ROLES})"
+    ),
 }
 
 # How many decisions each repository has. Without it PostgreSQL guesses the same
@@ -43,8 +51,9 @@ def build(db: Any) -> list[str] | None:
     """Build what is missing on PostgreSQL. Returns the names built by this call,
     or None when another server holds the lock, so nothing was checked.
 
-    MySQL and SQLite get none: for this read both keep to an index on the
-    filter, so they would pay for a new one on every save and never use it.
+    MySQL and SQLite get none. For the newest decisions both keep to an index on the
+    filter, so they would pay for a new one on every save and never use it. The stamps
+    that read the authors exist on PostgreSQL only.
     """
     if not db.postgres or not db.can_write:
         return []

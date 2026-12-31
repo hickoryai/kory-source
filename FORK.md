@@ -1432,6 +1432,9 @@ unreviewed.
 
 - `src/mira/registry/wording.py`: on PostgreSQL `_stamp_sql` compares row versions
   instead of text lengths. No schema, setting or interface changes.
+- `live_indexes.py`: on PostgreSQL a started server also builds
+  `registry_attributions_author`, an index of only the rows that `text_stamps` reads
+  (HAI-17033).
 
 ## Decision roadmap layers (HAI-16790)
 

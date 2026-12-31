@@ -165,6 +165,13 @@ ones. So on PostgreSQL it checks 300 more than it needs at once (`_SPARE`). That
 most searches. Without it they went back for a few at a time, and each round read stamps
 again with nothing beside it. The results and their order are the same.
 
+A stamp also covers the attributions that say whose words a source holds. An import adds an
+attribution to its source for each decision it finds there, so one source can have
+thousands, and one or two of them name its author. A server builds an index of only those
+in the background after it starts (`registry_attributions_author` in
+`mira.registry.live_indexes`, PostgreSQL only). Without it a stamp reads every attribution of
+each source. The stamps are the same.
+
 The scope leaves out records of repositories that an administrator disabled. One test
 clears every record of other repositories, however many are disabled.
 
@@ -386,7 +393,7 @@ waits for a lookup beside a save.
 
 ### Prepare a disposable database for a full search
 
-A server builds one index and one set of statistics in the background after it starts
+A server builds two indexes and one set of statistics in the background after it starts
 (`mira.registry.live_indexes`). A database that no server has started on does not have
 them, also after `fill`. There a full search with Jev on scans every decision for its first
 rows, so a replay through a server that skips this step measures times that are too long.
