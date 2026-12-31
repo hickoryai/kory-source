@@ -432,6 +432,8 @@ def _next_work(
         "timeout_seconds": work.timeout_seconds,
         "queue_wait_seconds": max(0, time.time() - work.created_at),
     }
+    if work.stage:
+        offer["stage"] = work.stage
     if worker.box and pool is not None:
         offer["claim_id"] = work.claim_id
         models = () if work.is_close else prompt_models(work.prompt, work.model)

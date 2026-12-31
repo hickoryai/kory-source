@@ -1597,6 +1597,7 @@ async def test_seat_transport_round_trip(db: AppDatabase) -> None:
             work = store.next_pending()
             if work is not None:
                 assert work.prompt == "review this"
+                assert work.stage == "review"
                 assert work.model == ROUTEABLE_MODEL
                 assert work.timeout_seconds == 1800
                 assert store.answer_work(
@@ -2211,8 +2212,9 @@ async def test_executor_starts_every_queued_review_and_cancels_all_on_stop(
 
 
 async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("INFO", logger="mira.auto_review.worker")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "test-secret")
@@ -2240,6 +2242,7 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
                 json={
                     "work_id": item,
                     "request_id": "review",
+                    "stage": "decisions",
                     "body": {"prompt": item},
                     "timeout_seconds": 30,
                 },
@@ -2270,6 +2273,11 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
                 await worker
         assert not running
         assert not client.is_closed
+    turns = [
+        record.getMessage() for record in caplog.records if "auto review AI turn" in record.message
+    ]
+    assert len(turns) == len(pending)
+    assert all("stage=decisions duration_seconds=" in turn for turn in turns)
 
 
 def _worker_env(monkeypatch: pytest.MonkeyPatch, poll_timeout: float) -> None:

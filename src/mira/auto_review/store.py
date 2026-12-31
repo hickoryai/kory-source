@@ -49,9 +49,11 @@ logger = logging.getLogger(__name__)
 ReviewPRKey = tuple[str, str, str, int]
 ReviewStatus = Literal["Completed", "Waiting", "In-Flight"]
 
+# Each review contributes one sample: the sum of the gaps before its attempts.
 _WAIT_SECONDS = (
-    "CASE WHEN state IN ('running', 'posted') AND started_at > 0 "
-    "AND started_at >= created_at THEN started_at - created_at END"
+    "CASE WHEN state IN ('running', 'posted') AND started_at > 0 THEN "
+    "(SELECT SUM(CASE WHEN a.started_at >= a.requested_at THEN a.started_at - a.requested_at ELSE 0 END) "
+    "FROM auto_review_attempts a WHERE a.request_id = history.id) END"
 )
 
 
@@ -287,6 +289,16 @@ CREATE INDEX IF NOT EXISTS auto_review_history_started_idx
     ON auto_review_history (started_at);
 CREATE INDEX IF NOT EXISTS auto_review_requests_state_idx
     ON auto_review_requests (state, created_at);
+CREATE TABLE IF NOT EXISTS auto_review_attempts (
+    run_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    requested_at DOUBLE PRECISION NOT NULL,
+    started_at DOUBLE PRECISION NOT NULL,
+    ended_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    end_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS auto_review_attempts_request_idx
+    ON auto_review_attempts (request_id, started_at);
 CREATE TABLE IF NOT EXISTS auto_review_work (
     id TEXT PRIMARY KEY,
     request_id TEXT NOT NULL,
@@ -414,7 +426,7 @@ _REQUEST_HISTORY = (
 _WORK_COLUMNS = (
     "id, request_id, state, prompt, model, timeout_seconds, conversation_id, close, "
     "priority, created_at, deadline_at, text, actual_model, error_code, conversation_json, "
-    "failure_reason, model_resolution_json, claim_id, room_wait_until, usage_json"
+    "failure_reason, model_resolution_json, claim_id, room_wait_until, usage_json, stage"
 )
 # Give the gate a head start when calls contend. An older opinion still
 # moves ahead of newer gates once the difference reaches this window.
@@ -561,6 +573,7 @@ class AutoReviewWork:
     room_wait_until: float = 0
     # The token counts the model reported, or "".
     usage_json: str = ""
+    stage: str = ""
 
     @property
     def is_close(self) -> bool:
@@ -1533,6 +1546,52 @@ class AutoReviewStore:
             self._log_finished((waiting.id,))
         return skipped
 
+    @contextmanager
+    def _attempt_transaction(self) -> Iterator[Any]:
+        """Commit the queue transition and its timing together."""
+        if self._db._backend == "sqlite":
+            with self._cursor() as cur:
+                cur.execute("BEGIN IMMEDIATE")
+                yield cur
+            return
+        from mira.db.postgres import connect
+
+        with closing(connect(self._db._url)) as conn, write_transaction(conn), conn.cursor() as cur:
+            yield _PgCursor(cur)
+
+    @staticmethod
+    def _start_attempt(cur: Any, request_id: str, *, legacy_requested_at: float) -> None:
+        cur.execute(
+            "INSERT INTO auto_review_attempts (run_id, request_id, requested_at, started_at) "
+            "SELECT r.run_id, r.id, "
+            "COALESCE((SELECT MAX(a.ended_at) FROM auto_review_attempts a "
+            "WHERE a.request_id = r.id AND a.ended_at > 0), ?), r.started_at "
+            "FROM auto_review_requests r WHERE r.id = ?",
+            (legacy_requested_at, request_id),
+        )
+
+    @staticmethod
+    def _end_attempts(cur: Any, now: float, reason: str, request_id: str | None = None) -> None:
+        # Match the queue transition made in this transaction. An old worker
+        # whose guarded update lost the lease cannot end its successor's attempt.
+        predicate = "AND r.id = ?" if request_id is not None else ""
+        params = (now, reason, now, request_id) if request_id is not None else (now, reason, now)
+        cur.execute(
+            "UPDATE auto_review_attempts SET ended_at = ?, end_reason = ? "  # noqa: S608
+            "WHERE ended_at = 0 AND run_id IN (SELECT r.run_id FROM auto_review_requests r "
+            "WHERE r.state != 'running' AND r.updated_at = ? " + predicate + ")",
+            params,
+        )
+
+    def attempt_wait(self, run_id: str) -> float | None:
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT started_at, requested_at FROM auto_review_attempts WHERE run_id = ?",
+                (run_id,),
+            )
+            row = cur.fetchone()
+        return max(0.0, float(row[0] - row[1])) if row is not None else None
+
     def claim_next(
         self,
         worker: str,
@@ -1579,7 +1638,8 @@ class AutoReviewStore:
                 break
         self._close_lost_calls(candidate.id)
         now = time.time()
-        with self._cursor() as cur:
+        run_id = _new_run_id()
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "
                 "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ?, "
@@ -1591,7 +1651,7 @@ class AutoReviewStore:
                 "OR retry_result_json != '' OR verify_pending_post = 1)",
                 (
                     worker,
-                    _new_run_id(),
+                    run_id,
                     now + lease_seconds,
                     now,
                     now,
@@ -1602,6 +1662,11 @@ class AutoReviewStore:
                 ),
             )
             claimed = cur.rowcount == 1
+            if claimed:
+                # A pre-upgrade retry has no previous attempt record. Its
+                # last queue update is the earliest wait we can measure.
+                requested = candidate.updated_at if candidate.run_id else candidate.created_at
+                self._start_attempt(cur, candidate.id, legacy_requested_at=min(now, requested))
         if not claimed:
             return None
         return self.get(candidate.id)
@@ -1750,6 +1815,7 @@ class AutoReviewStore:
             ("room_wait_until", "room_wait_until DOUBLE PRECISION NOT NULL DEFAULT 0"),
             ("hand_backs", "hand_backs INTEGER NOT NULL DEFAULT 0"),
             ("usage_json", "usage_json TEXT NOT NULL DEFAULT ''"),
+            ("stage", "stage TEXT NOT NULL DEFAULT ''"),
             # Names the question of an accepted answer, for the request's next run.
             ("replay_key", "replay_key TEXT NOT NULL DEFAULT ''"),
             # Names the question of a call until a run has used its answer.
@@ -2028,6 +2094,7 @@ class AutoReviewStore:
             )
             if cur.rowcount == 1:
                 ids.append(str(request_id))
+                self._end_attempts(cur, now, INTERRUPT_CAP_CODE, request_id)
         if ids:
             logger.warning(
                 "auto review: skipped %d head(s) after %d interruptions (%s)",
@@ -2161,7 +2228,7 @@ class AutoReviewStore:
         Returns True when the row moved back to ``queued``.
         """
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             skipped = self._skip_interrupted(
                 cur,
                 "AND posted_review_id = '' AND id = ? AND lease_owner = COALESCE(?, lease_owner)",
@@ -2177,6 +2244,8 @@ class AutoReviewStore:
                 (now, request_id, MAX_INTERRUPTIONS, lease_owner),
             )
             requeued = cur.rowcount == 1
+            if requeued:
+                self._end_attempts(cur, now, "shutdown", request_id)
         self._log_finished(skipped)
         return requeued
 
@@ -2192,6 +2261,14 @@ class AutoReviewStore:
         now = time.time() if now is None else now
         cutoff = now - max(0.0, grace_seconds)
         with self._cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM auto_review_requests WHERE state = 'running' "
+                "AND posted_review_id IN ('', 'pending') AND lease_expires_at < ? LIMIT 1",
+                (cutoff,),
+            )
+            if cur.fetchone() is None:
+                return 0
+        with self._attempt_transaction() as cur:
             skipped = self._skip_interrupted(cur, "AND lease_expires_at < ?", (cutoff,), now)
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', "
@@ -2204,6 +2281,8 @@ class AutoReviewStore:
                 (now, MAX_INTERRUPTIONS, cutoff),
             )
             requeued = int(cur.rowcount)
+            if requeued:
+                self._end_attempts(cur, now, "lease_expired")
         self._log_finished(skipped)
         return requeued
 
@@ -2214,9 +2293,12 @@ class AutoReviewStore:
         after an unreadable answer do not count.
         """
         now = time.time()
-        with self._cursor() as cur:
+        run_id = _new_run_id()
+        lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
+        with self._attempt_transaction() as cur:
             cur.execute(
-                f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?", (request_id,)
+                f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?{lock}",
+                (request_id,),
             )
             row = cur.fetchone()
             if not row:
@@ -2243,7 +2325,7 @@ class AutoReviewStore:
                     "AND target.state IN ('queued', 'superseded') AND waiting.id IS NULL",
                     (
                         old.lease_owner,
-                        _new_run_id(),
+                        run_id,
                         old.lease_expires_at,
                         now,
                         now,
@@ -2272,7 +2354,7 @@ class AutoReviewStore:
                     "AND waiting.state = 'queued')",
                     (
                         old.lease_owner,
-                        _new_run_id(),
+                        run_id,
                         old.lease_expires_at,
                         now,
                         now,
@@ -2291,6 +2373,16 @@ class AutoReviewStore:
                 "lease_expires_at = 0, finished_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, request_id),
             )
+            cur.execute(
+                "SELECT id, created_at, interrupt_count, seat_retry_count, post_attempts "
+                "FROM auto_review_requests WHERE platform = ? AND owner = ? AND repo = ? "
+                "AND pr_number = ? AND head_sha = ? AND role = ?",
+                (old.platform, old.owner, old.repo, old.pr_number, head_sha, old.role),
+            )
+            target, created, interruptions, seat_retries, post_attempts = cur.fetchone()
+            legacy_requested = now if interruptions or seat_retries or post_attempts else created
+            self._start_attempt(cur, target, legacy_requested_at=min(now, legacy_requested))
+            self._end_attempts(cur, now, "superseded", request_id)
         return self.get_by_head(
             old.owner, old.repo, old.pr_number, head_sha, old.platform, role=old.role
         )
@@ -2319,13 +2411,15 @@ class AutoReviewStore:
     def supersede_running(self, req: AutoReviewRequest) -> None:
         """Release a retry's lease when GitHub already reports a newer head."""
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "
                 "lease_expires_at = 0, finished_at = ?, updated_at = ? "
                 "WHERE id = ? AND state = 'running' AND lease_owner = ? AND posted_review_id = ''",
                 (now, now, req.id, req.lease_owner),
             )
+            if cur.rowcount == 1:
+                self._end_attempts(cur, now, "superseded", req.id)
 
     def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
         """Defer a failed seat attempt under its current lease, or record exhaustion."""
@@ -2339,7 +2433,7 @@ class AutoReviewStore:
             )
             return
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "seat_retry_count = seat_retry_count + 1, error_code = ?, error_message = ?, "
@@ -2358,6 +2452,8 @@ class AutoReviewStore:
                     req.seat_retry_count,
                 ),
             )
+            if cur.rowcount == 1:
+                self._end_attempts(cur, now, PROVIDER_ERROR_CODE, req.id)
 
     def output_retries_ended(self, req: AutoReviewRequest) -> bool:
         """True when a queued retry came too late to run.
@@ -2396,7 +2492,7 @@ class AutoReviewStore:
                 run_id=req.run_id,
             )
             return False
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "output_retry_count = output_retry_count + 1, output_retry_since = ?, "
@@ -2419,6 +2515,8 @@ class AutoReviewStore:
                 ),
             )
             queued = cur.rowcount == 1
+            if queued:
+                self._end_attempts(cur, now, code, req.id)
         if queued:
             logger.warning(
                 "auto review retry after %s request=%s head=%s retry=%d retry_in=%.0fs",
@@ -2440,7 +2538,7 @@ class AutoReviewStore:
         attempt counts toward the transient post retry window.
         """
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', "
                 "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
@@ -2452,7 +2550,10 @@ class AutoReviewStore:
                 "AND lease_owner = ?",
                 (code, message[:1000], now, now, retry_at, request_id, lease_owner),
             )
-            return cur.rowcount == 1
+            deferred = cur.rowcount == 1
+            if deferred:
+                self._end_attempts(cur, now, code, request_id)
+            return deferred
 
     def expire_pending_lease(self, request_id: str, lease_owner: str) -> bool:
         """Let the expired-lease sweep verify a reservation its worker has left.
@@ -2528,7 +2629,7 @@ class AutoReviewStore:
         required_check_incomplete: bool = False,
     ) -> bool:
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'posted', posted_review_id = ?, "
                 "error_code = '', error_message = '', lease_owner = '', lease_expires_at = 0, "
@@ -2549,6 +2650,8 @@ class AutoReviewStore:
                 ),
             )
             posted = cur.rowcount == 1
+            if posted:
+                self._end_attempts(cur, now, "posted", request_id)
         if posted:
             self._log_finished((request_id,))
         return posted
@@ -2568,7 +2671,7 @@ class AutoReviewStore:
         ``run_id`` limits it to that run, for a caller that may have lost the review.
         """
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'skipped', posted_review_id = '', "
                 "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
@@ -2588,6 +2691,8 @@ class AutoReviewStore:
                 ),
             )
             skipped = cur.rowcount == 1
+            if skipped:
+                self._end_attempts(cur, now, code or "skipped", request_id)
         if skipped:
             self._log_finished((request_id,))
         return skipped
@@ -2611,7 +2716,7 @@ class AutoReviewStore:
         deferral starts the retry window.
         """
         now = time.time()
-        with self._cursor() as cur:
+        with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'queued', posted_review_id = '', "
                 "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
@@ -2624,7 +2729,10 @@ class AutoReviewStore:
                 "AND lease_owner = COALESCE(?, lease_owner)",
                 (code, message[:1000], now, now, retry_at, result_json, request_id, lease_owner),
             )
-            return cur.rowcount == 1
+            deferred = cur.rowcount == 1
+            if deferred:
+                self._end_attempts(cur, now, code, request_id)
+            return deferred
 
     def create_work(
         self,
@@ -2638,6 +2746,7 @@ class AutoReviewStore:
         priority: str = "review",
         open_key: str = "",
         run_id: str = "",
+        stage: str = "",
     ) -> str:
         """Queue one seat call. A body the relay would refuse is stored as failed.
 
@@ -2664,6 +2773,7 @@ class AutoReviewStore:
             conversation_json="",
             failure_reason="",
             model_resolution_json="",
+            stage=stage,
         )
         if work.oversized():
             work.state, work.prompt, work.error_code = "failed", "", PROMPT_TOO_LARGE_CODE
@@ -2678,7 +2788,7 @@ class AutoReviewStore:
                 return ""
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}, open_key) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (*astuple(work), open_key),
             )
         return work_id

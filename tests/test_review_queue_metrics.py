@@ -15,7 +15,12 @@ import pytest
 
 from mira.auto_review import queue_metrics
 from mira.auto_review.runner import AutoReviewExecutor
-from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewRequest, AutoReviewStore
+from mira.auto_review.store import (
+    MAX_INTERRUPTIONS,
+    PROVIDER_ERROR_CODE,
+    AutoReviewRequest,
+    AutoReviewStore,
+)
 from mira.dashboard.db import AppDatabase
 from tests.server_db import BACKENDS, app_database
 
@@ -150,7 +155,8 @@ def test_restarted_review_keeps_its_first_queue_time(
     assert store.queue_snapshot(clock[0]).oldest_review_age_seconds == 600
 
     clock[0] += 100
-    _claim(store)
+    restarted = _claim(store)
+    assert store.attempt_wait(restarted.run_id) == 100
     clock[0] += 50
     assert store.begin_post(job.id)
     assert store.mark_posted(job.id, 1)
@@ -324,3 +330,52 @@ def test_failed_finished_line_does_not_change_the_result(
     assert store.mark_skipped(job.id, "review_failed", "x")
     row = store.get(job.id)
     assert row is not None and row.state == "skipped"
+
+
+def test_three_attempts_report_only_the_95_seconds_waiting(
+    store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    request = _enqueue(store)
+    clock[0] = START + 0.389
+    first = _claim(store)
+    clock[0] = START + 1823.373
+    store.retry_seat_failure(first, "first provider failure")
+    clock[0] = START + 1856.288
+    second = _claim(store)
+    clock[0] = START + 5081.254
+    store.retry_seat_failure(second, "second provider failure")
+    clock[0] = START + 5142.446
+    third = _claim(store)
+    clock[0] = START + 7251.491
+    assert store.begin_post(request.id)
+    assert store.mark_posted(request.id, 1)
+
+    assert third.started_at - request.created_at == pytest.approx(5142.446)
+    assert [store.attempt_wait(run.run_id) for run in (first, second, third)] == pytest.approx(
+        [0.389, 32.915, 61.192]
+    )
+    key = (request.platform, request.owner, request.repo, request.pr_number)
+    activity = store.queue_activity([key])[key]
+    assert activity.wait_rounds == 1
+    assert activity.avg_wait_ms == pytest.approx(94_496)
+    (sample,) = store.wait_samples(START, clock[0])
+    assert sample == pytest.approx((third.started_at, 94.496))
+    with store._cursor() as cur:
+        cur.execute(
+            "SELECT run_id, requested_at, started_at, ended_at, end_reason "
+            "FROM auto_review_attempts WHERE request_id = ? ORDER BY started_at",
+            (request.id,),
+        )
+        assert cur.fetchall() == [
+            (first.run_id, START, first.started_at, START + 1823.373, PROVIDER_ERROR_CODE),
+            (
+                second.run_id,
+                START + 1823.373,
+                second.started_at,
+                START + 5081.254,
+                PROVIDER_ERROR_CODE,
+            ),
+            (third.run_id, START + 5081.254, third.started_at, clock[0], "posted"),
+        ]
+    (finished,) = _lines(capsys, "review_finished")
+    assert finished["queued_to_finished_seconds"] == 7251.5
