@@ -14,6 +14,7 @@ stand in for an older router.
 import json
 import os
 import sys
+import time
 
 MODEL = os.environ.get("STUB_ROUTER_MODEL", "grok@" + "ab" * 16 + "/grok-4.7")
 NOTICE = os.environ.get("STUB_ROUTER_NOTICE", "kory")
@@ -121,11 +122,20 @@ def main():
                 continue
             if turns == 1 and not EARLY:
                 routing_notice()
+            if "STALL" in prompt:
+                update("s-1", "started")
+                continue
+            if "STREAM" in prompt:
+                for _ in range(8):
+                    update("s-1", "streaming ")
+                    time.sleep(0.04)
             if EARLY:
                 update(
                     "different-session", "different session text", "claude@fixture/claude-opus-8-2"
                 )
-            if "EMPTY" not in prompt:
+            if "FIXED_REVIEW" in prompt:
+                update("s-1", json.dumps({"summary": "ok", "comments": []}))
+            elif "EMPTY" not in prompt:
                 update("s-1", f"turn {turns}: {prompt}")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
     return 0

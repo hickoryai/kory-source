@@ -75,6 +75,7 @@ UNPINNED = frozenset(
     {"", "auto", "default", "router-default", "kory-default", "router-acp-default"}
 )
 TIMEOUT_CAP_SECONDS = 900
+TURN_SILENCE_SECONDS = 120.0
 _TIMEOUT_CAP_LIMIT_SECONDS = 3600
 CONVERSATION_IDLE_SECONDS = 600
 _CONVERSATION_IDLE_LIMIT_SECONDS = 86_400
@@ -86,6 +87,7 @@ _HANDSHAKE_SECONDS = 30.0
 _KILL_GRACE_SECONDS = 2.0
 _LINE_LIMIT = 64 * 1024 * 1024
 _CONVERSATION_ID = re.compile(r"[\x21-\x7e]{1,200}")
+_REVIEW_ROUTE = re.compile(r"\[router: skill=review-[\w-]+(?=,|\])")
 
 # A router notice can follow a provider limit message on the same line. The
 # marker is the start of the notice. Text before it is not model output.
@@ -133,9 +135,10 @@ COMPLETION_OVERLAY = "\n".join(
 
 
 class RouterError(Exception):
-    def __init__(self, message: str, *, code: str = "") -> None:
+    def __init__(self, message: str, *, code: str = "", timeout_reason: str = "") -> None:
         super().__init__(message)
         self.code = code
+        self.timeout_reason = timeout_reason
 
 
 def config_dir() -> Path:
@@ -349,6 +352,8 @@ def _failure(state: str, error: str, detail: str, retryable: bool) -> dict[str, 
 
 
 def _router_error(err: BaseException, requested: str) -> dict[str, Any]:
+    if isinstance(err, RouterError) and err.code == "TIMEOUT":
+        logger.info("local review call ended reason=%s", err.timeout_reason or "no_start")
     return {**classify_error(err), "requested_model": requested, "actual_model": "unknown"}
 
 
@@ -404,6 +409,7 @@ class _Turn:
     actual: str = ""
     router_candidates: set[str] = field(default_factory=set)
     usage: dict[str, Any] | None = None
+    on_progress: Callable[[], None] | None = None
 
     def note(self, params: Any) -> None:
         """Record one ``session/update``. Tool frames do not replace the model."""
@@ -422,6 +428,17 @@ class _Turn:
             }
             return
         content = update.get("content")
+        if self.on_progress is not None and (
+            kind in {"tool_call", "tool_call_update"}
+            or (
+                kind in {"agent_message_chunk", "agent_message", "agent_thought_chunk"}
+                and isinstance(content, dict)
+                and content.get("type") == "text"
+                and isinstance(chunk := content.get("text"), str)
+                and visible_text(chunk)
+            )
+        ):
+            self.on_progress()
         if kind not in {"agent_message_chunk", "agent_message"} or not isinstance(content, dict):
             return
         text = content.get("text")
@@ -544,7 +561,7 @@ class AcpConnection:
                 future.set_exception(RouterError("agent process exited", code="CHILD_EXIT"))
         self._pending.clear()
 
-    async def request(self, method: str, params: dict[str, Any], timeout: float) -> Any:
+    async def request(self, method: str, params: dict[str, Any], timeout: float | None) -> Any:
         if self.exited:
             raise RouterError(f"{method}: agent process exited", code="CHILD_EXIT")
         request_id = self._next_id
@@ -553,8 +570,12 @@ class AcpConnection:
         self._pending[request_id] = future
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         try:
+            if timeout is None:
+                return await future
             return await asyncio.wait_for(future, timeout)
         except TimeoutError:
+            if timeout is None:
+                raise
             raise RouterError(f"{method}: timed out after {timeout:g}s", code="TIMEOUT") from None
         except RouterError as exc:
             raise RouterError(f"{method}: {exc}", code=exc.code) from None
@@ -671,12 +692,16 @@ class LocalSeat:
                     "state": "bad_request",
                 }
             prompt_timeout = min(float(seconds), float(self._timeout_cap))
-        if key:
-            raw_model = body.get("model")
-            provided = isinstance(raw_model, str) and bool(raw_model.strip())
-            result = await self._kept_call(key, prompt, model, provided, prompt_timeout)
-        else:
-            result = await self._one_shot(prompt, model, prompt_timeout)
+        try:
+            if key:
+                raw_model = body.get("model")
+                provided = isinstance(raw_model, str) and bool(raw_model.strip())
+                result = await self._kept_call(key, prompt, model, provided, prompt_timeout)
+            else:
+                result = await self._one_shot(prompt, model, prompt_timeout)
+        except asyncio.CancelledError:
+            logger.info("local review call ended reason=shutdown")
+            raise
         if not result.get("ok"):
             state = str(result.get("state") or "router_failed")
             payload: dict[str, Any] = {
@@ -799,11 +824,42 @@ class LocalSeat:
     async def _prompt(
         conn: AcpConnection, session_id: str, prompt: str, timeout: float, turn: _Turn
     ) -> None:
-        reply = await conn.request(
-            "session/prompt",
-            {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
-            timeout,
-        )
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        deadline = started + timeout
+        review = _REVIEW_ROUTE.match(prompt) is not None
+        silence_until = started + TURN_SILENCE_SECONDS if review else float("inf")
+        progressing = False
+        watchdog = asyncio.timeout_at(min(deadline, silence_until))
+
+        def progress() -> None:
+            nonlocal progressing, silence_until
+            now = clock()
+            if now < min(deadline, silence_until):
+                progressing = True
+                silence_until = now + TURN_SILENCE_SECONDS
+                watchdog.reschedule(min(deadline, silence_until))
+
+        try:
+            async with watchdog:
+                if review:
+                    turn.on_progress = progress
+                reply = await conn.request(
+                    "session/prompt",
+                    {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+                    None,
+                )
+        except TimeoutError:
+            reason = (
+                "deadline"
+                if deadline <= silence_until
+                else ("no_progress" if progressing else "no_start")
+            )
+            raise RouterError(
+                f"session/prompt: timed out ({reason})", code="TIMEOUT", timeout_reason=reason
+            ) from None
+        finally:
+            turn.on_progress = None
         if tokens := reply_usage(reply):
             turn.usage = {**(turn.usage or {}), **tokens}
 

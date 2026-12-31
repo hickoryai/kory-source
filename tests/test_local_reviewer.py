@@ -16,13 +16,14 @@ import time
 import uuid
 from collections import Counter
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from mira.auto_review import local_seat, worker
+from mira.auto_review import local_seat, runner, worker
 from mira.auto_review.config import skill_line
 from mira.auto_review.local_seat import LocalSeat
 from mira.auto_review.routes import WORKER_HEADER
@@ -41,6 +42,7 @@ from mira.registry.imports import ImportRuns
 from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests.server_db import SERVERS, server_url
+from tests.test_review_saved_answers import _run
 
 HEAD = "a" * 40
 BASE = "c" * 40
@@ -613,6 +615,41 @@ async def test_failures_carry_the_relay_states(
     assert (status, payload["state"]) == (503, "workstation_outage")
 
 
+@pytest.mark.parametrize(
+    ("prompt", "timeout", "reason"),
+    [
+        ("[router: skill=review-pr]\nHANG", 3, "no_start"),
+        ("[router: skill=review-pr]\nSTALL", 3, "no_progress"),
+        ("[router: skill=review-pr]\nHANG", 0.05, "deadline"),
+        ("HANG", 0.3, "deadline"),
+    ],
+)
+async def test_call_timeout_closes_its_router(
+    stub_router: Path, monkeypatch: pytest.MonkeyPatch, caplog, prompt, timeout, reason
+) -> None:
+    monkeypatch.setattr(local_seat, "TURN_SILENCE_SECONDS", 0.2)
+    caplog.set_level("INFO", logger=local_seat.__name__)
+    seat = LocalSeat()
+    body = {"prompt": prompt, "timeout_seconds": timeout, "conversation_id": "stalled"}
+    async with asyncio.timeout(2):
+        status, payload = await seat.complete(body, 30)
+    assert (status, payload["state"]) == (504, "timeout")
+    assert f"reason={reason}" in caplog.text
+    assert seat.open_conversations == 0
+
+
+async def test_progress_extends_the_silence_window(
+    stub_router: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_seat, "TURN_SILENCE_SECONDS", 0.2)
+    seat = LocalSeat()
+    status, payload = await seat.complete(
+        {"prompt": "[router: skill=review-pr]\nSTREAM", "timeout_seconds": 3}, 30
+    )
+    assert status == 200
+    assert payload["text"].count("streaming ") == 8
+
+
 async def test_a_conversation_keeps_one_process_until_closed(stub_router: Path) -> None:
     seat = LocalSeat()
     try:
@@ -878,11 +915,12 @@ async def _wait_for(check, seconds: float = 10.0) -> None:
 
 
 async def test_local_reviewer_claims_and_answers_through_the_service_routes(
-    db: AppDatabase, stub_router: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    db: AppDatabase, stub_router: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    caplog.set_level("INFO", logger=local_seat.__name__)
     store = AutoReviewStore(db)
     job = _running(store)
     work_id = _work(store, job.id, prompt="[router: skill=review-opinion]\nreview this")
@@ -921,6 +959,46 @@ async def test_local_reviewer_claims_and_answers_through_the_service_routes(
     finally:
         await worker.stop_local_reviewer()
     assert worker._local_task is None
+    assert "reason=shutdown" in caplog.text
+
+
+async def test_local_watchdog_retry_asks_only_for_the_stalled_part(
+    db: AppDatabase, stub_router: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
+    monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
+    monkeypatch.setattr(worker, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(runner, "WORK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(runner, "attach_review_decisions", AsyncMock())
+    monkeypatch.setattr(local_seat, "TURN_SILENCE_SECONDS", 0.2)
+    caplog.set_level("INFO", logger=local_seat.__name__)
+
+    complete = LocalSeat.complete
+    asked = []
+
+    async def stall_once(seat, body, timeout):
+        prompt = body.get("prompt", "")
+        for part in ("one", "two", "three"):
+            if f"<{part}>" in prompt:
+                stall = part == "three" and part not in asked
+                asked.append(part)
+                marker = "STALL" if stall else "FIXED_REVIEW"
+                body = {**body, "prompt": f"{prompt}\n{marker}"}
+        return await complete(seat, body, timeout)
+
+    monkeypatch.setattr(LocalSeat, "complete", stall_once)
+    store = AutoReviewStore(db)
+    job = _running(store)
+    assert await worker.start_local_reviewer() is True
+    try:
+        async with asyncio.timeout(5):
+            await _run(store, job, monkeypatch)
+    finally:
+        await worker.stop_local_reviewer()
+    assert store.get(job.id).state == "posted"
+    assert "reason=no_progress" in caplog.text
+    assert asked == ["one", "two", "three", "three"]
 
 
 async def test_outside_worker_that_claims_first_keeps_the_call_from_the_local_reviewer(
