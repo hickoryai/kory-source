@@ -249,6 +249,7 @@ async def poll_work(request: Request) -> Response:
 
 def _poll_work(body: PollBody, worker: SeatWorker) -> Response:
     exclude = tuple(body.exclude)
+    superseded = _store().superseded_work(worker.id, exclude)
     if not body.claim:
         # A personal workstation keeps only the calls it may still run.
         pool = worker.pool() if worker.personal else None
@@ -257,7 +258,7 @@ def _poll_work(body: PollBody, worker: SeatWorker) -> Response:
     else:
         held = None if body.new_reviews else tuple(body.conversations)
         response = _next_work(exclude, body.import_capacity, worker, held)
-    if superseded := _store().superseded_work(worker.id, exclude):
+    if superseded:
         response.headers["X-Kory-Superseded-Work"] = ",".join(superseded)
     return response
 

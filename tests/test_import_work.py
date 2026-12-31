@@ -455,6 +455,21 @@ def _age(store, work_id, seconds):
     )
 
 
+async def test_failed_supersession_lookup_leaves_the_import_unclaimed(queue, busy, monkeypatch):
+    store, _ = queue
+    work_id = enqueue(queue)
+
+    def unreadable(*_args):
+        raise RuntimeError("could not check superseded work")
+
+    monkeypatch.setattr(busy.reviews, "superseded_work", unreadable)
+    with pytest.raises(RuntimeError, match="could not check superseded work"):
+        await busy.poll("aw_previous", import_capacity=1)
+
+    row = store.get(work_id)
+    assert (row["state"], row["attempt"]) == ("pending", 0)
+
+
 async def test_an_overdue_import_goes_ahead_of_a_full_review_queue(queue, busy):
     for _ in range(3):
         busy.review()
