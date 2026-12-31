@@ -235,7 +235,7 @@ describe("a proposed ticket", () => {
   it("names several unwritten boxes of a panel in one label", () => {
     const many = [3, 4, 5].map((n) => ({ id: `p${n}`, place: "lend", title: `Shelf ${n}`, ticket: `LB-${n}` }))
     const { container } = mount({ proposed: [...many, { id: "n", place: "lend", title: "Later" }] })
-    expect(chips(container)).toEqual(["New · Filed LB-5, LB-4, LB-3"])
+    expect(chips(container)).toEqual(["New · 3 Filed"])
   })
 
   it("keeps its chip on the filed ticket when its place is gone from a new read", () => {
@@ -295,8 +295,11 @@ describe("a proposed ticket", () => {
       expect(pose.boxes.filter((b) => b.item.key !== own && meets(t, b))).toEqual([])
       expect(pose.tags.filter((o) => o !== t && meets(t, o))).toEqual([])
     }
-    const said = pose.tags.flatMap((t) => t.lines).join(" ")
-    for (const word of ["New", "LB-3", "LB-4", "LB-5"]) expect(said).toContain(word)
+    // A panel with room for a label marks every proposed box, on its card or in the shared line.
+    for (const panel of pose.by.values()) {
+      const proposed = pose.boxes.filter((b) => b.panel === panel.id && b.item.proposed)
+      if (proposed.length && panel.B.what >= 28) expect(pose.tags.some((t) => t.key.split("|")[0] === panel.id)).toBe(true)
+    }
   })
 
   it("lets a later entry take a filed key that an entry with no place could not", () => {
@@ -310,7 +313,7 @@ describe("a proposed ticket", () => {
     const filedAs = withProposed(graph, [{ ...ask, ticket: "LB-1" }])
     expect(filedAs.items.size).toBe(2)
     const pose = makePose(filedAs, "r", 960, 600, false, (s) => s.length * 6)
-    expect(pose.tags.flatMap((t) => t.lines).join(" ")).toContain("Filed LB-1")
+    expect(pose.tags.map((t) => t.text)).toContain("Filed LB-1")
   })
 
   it("writes over nothing that was read", () => {
@@ -324,21 +327,6 @@ describe("a proposed ticket", () => {
     expect([...out.nodes.values()].filter((n) => n.title === "New Work")).toHaveLength(1)
   })
 
-  it.each([
-    [390, 1],
-    [960, 12],
-  ])("writes every filed key in full, on a %d wide stage", (width, count) => {
-    const keys = Array.from({ length: count }, (_, i) => `LONGTEAMNAME-${100_000 + i}`)
-    const graph = withProposed(library(), keys.map((ticket, i) => ({ id: `${i}`, place: "shelve", title: ticket, ticket })))
-    const measure = (s: string) => s.length * 6
-    for (const focus of ["r", "shelve"]) {
-      const pose = makePose(graph, focus, width, stageHeight(graph, focus, width, 520, width < 660), width < 660, measure)
-      const said = pose.tags.flatMap((t) => t.lines).join("")
-      for (const key of keys) expect(said.replaceAll(" ", "")).toContain(key)
-      for (const t of pose.tags) for (const line of t.lines) expect(measure(line) + 10).toBeLessThanOrEqual(t.w)
-    }
-  })
-
   /** A root of many groups, the first holding filed tickets with long keys. */
   const crowded = (count: number, loose = false) => {
     const graph = library()
@@ -350,44 +338,64 @@ describe("a proposed ticket", () => {
   }
 
   it.each([
-    [390, 12, false],
-    [390, 60, false],
-    [960, 200, false],
-    [390, 200, true],
-  ])("keeps a long label inside its What band, %d wide with %d tickets (loose: %s)", (width, count, loose) => {
+    [390, 12, false, "12 Filed"],
+    [960, 200, false, "200 Filed"],
+    [390, 200, true, "200 Filed"],
+    [390, 1, false, "Filed HAI-16960"],
+  ])("says one bounded line, %d wide with %d tickets (loose: %s)", (width, count, loose, said) => {
     const graph = crowded(count, loose)
     const phone = width < 660
-    const pose = makePose(graph, "r", width, stageHeight(graph, "r", width, 520, phone), phone, (s) => s.length * 6)
+    const height = stageHeight(graph, "r", width, 520, phone)
+    // Labels grow neither the stage nor the loose band.
+    expect(height).toBe(stageHeight(crowded(0, loose), "r", width, 520, phone))
+    const pose = makePose(graph, "r", width, height, phone, (s) => s.length * 6)
     const panel = pose.by.get("shelve")!
+    expect(pose.tags.map((t) => t.text)).toEqual([said])
     const [tag] = pose.tags
-    expect(tag!.y).toBeGreaterThanOrEqual(panel.y + panel.B.hd + panel.B.why)
-    expect(tag!.y + tag!.h).toBeLessThanOrEqual(panel.bands.where.y)
-    for (const box of pose.boxes) expect(Math.min(box.w, box.h)).toBeGreaterThan(0)
-    expect(tag!.lines.join("").replaceAll(" ", "")).toContain(`HAI-${16960 + count - 1}`)
-  })
-
-  it("draws no card label wider than its card once room is made for the shared one", () => {
-    const keys = [...Array.from({ length: 14 }, (_, i) => `LB-${i + 10}`), `AVERYLONGTEAMNAME-${"9".repeat(12)}`]
-    const graph = withProposed(library(), keys.map((ticket, i) => ({ id: `${i}`, place: "shelve", title: "T", ticket })))
-    for (const height of [200, 300, 420, 600]) {
-      const pose = makePose(graph, "shelve", 390, height, true, (s) => s.length * 6)
-      for (const tag of pose.tags.filter((t) => t.key.includes("|"))) {
-        const box = pose.boxes.find((b) => `${b.panel}|${b.item.key}` === tag.key)!
-        expect(tag.x + tag.w).toBeLessThanOrEqual(box.x + box.w)
-        expect(tag.y + tag.h).toBeLessThanOrEqual(box.y + box.h)
-      }
-      const said = pose.tags.flatMap((t) => t.lines).join("").replaceAll(" ", "")
-      for (const key of keys) expect(said).toContain(key)
+    if (count > 1) {
+      expect(tag!.y).toBeGreaterThanOrEqual(panel.y + panel.B.hd + panel.B.why)
+      expect(tag!.y + tag!.h).toBeLessThanOrEqual(panel.bands.where.y)
     }
+    for (const box of pose.boxes) expect(Math.min(box.w, box.h)).toBeGreaterThan(0)
   })
 
-  it("breaks a long key between whole characters", () => {
-    const ticket = "𝔸".repeat(60)
-    const graph = withProposed(library(), [{ ...ask, ticket }])
-    const pose = makePose(graph, "r", 390, 600, true, (s) => s.length * 6)
-    const said = pose.tags.flatMap((t) => t.lines)
-    expect(said.length).toBeGreaterThan(1)
-    for (const line of said) expect(line).not.toMatch(/\p{Surrogate}/u)
+  it("clips a label no wider than its panel, and counts what a card cannot say", () => {
+    const long = `AVERYLONGTEAMNAME-${"9".repeat(60)}`
+    const graph = withProposed(library(), [{ ...ask, ticket: long }])
+    const pose = makePose(graph, "shelve", 390, 600, true, (s) => s.length * 6)
+    const [tag] = pose.tags
+    expect(tag!.text).toBe(`Filed ${long}`)
+    expect(tag!.x + tag!.w).toBeLessThanOrEqual(390)
+    const short = makePose(withProposed(library(), [{ ...ask, ticket: "LB-3" }]), "shelve", 390, 600, true, (s) => s.length * 6)
+    expect(short.tags.map((t) => [t.key, t.text])).toEqual([["shelve|new:atlas", "Filed LB-3"]])
+  })
+
+  it("leaves the shared line out of a panel too short for it", () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ id: `${i}`, place: "shelve", title: "T" }))
+    const pose = makePose(withProposed(library(), many), "shelve", 390, 40, true, (s) => s.length * 6)
+    expect(pose.tags).toEqual([])
+    for (const box of pose.boxes) expect(Math.min(box.w, box.h)).toBeGreaterThan(0)
+  })
+
+  it("drops the pick of a removed proposal though another takes its box's key", () => {
+    let picked: string | undefined
+    const stage = document.createElement("div")
+    const canvas = document.createElement("canvas")
+    stage.append(canvas)
+    const read = () => {
+      const graph = library()
+      graph.items.set("new:atlas", item("new:atlas", "A real ticket"))
+      return graph
+    }
+    const two = [ask, { ...ask, id: "atlas'", title: "Two" }]
+    const before = withProposed(read(), two)
+    const zoom = new ZoomController(canvas, stage, before, (v) => { picked = v.selected?.id }, () => {})
+    zoom.resize()
+    const box = makePose(before, "r", 960, 520, false, (s, size) => s.length * size * 0.55).boxes.find((b) => b.item.proposalId === "atlas")!
+    Object.assign(zoom, { selected: { id: `t:${box.item.key}`, at: [box.x, box.y], hit: { id: `t:${box.item.key}`, at: [box.x, box.y], box } } })
+    zoom.setGraph(withProposed(read(), two.slice(1)))
+    expect(picked).toBeUndefined()
+    zoom.destroy()
   })
 
   it("gives each proposal its own box beside a read item of the same id", () => {

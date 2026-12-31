@@ -259,6 +259,8 @@ export class ZoomController {
     // A proposal is known by the host's id, whatever key its box or ticket has now.
     const proposal = hit?.box?.item.proposalId
     const now = proposal === undefined ? undefined : [...this.graph.items.values()].find((t) => t.proposalId === proposal)
+    // A removed proposal's box takes its pick with it: another may now hold its key.
+    if (proposal !== undefined && !now && hit?.box?.item.noPage) return null
     const id = now ? itemId(now.key) : heldId(this.graph, this.selected.id)
     const again = (next: Hit): Selection => ({ id: next.id, at: next.at, hit: next })
     if (hit?.chip) {

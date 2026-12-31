@@ -60,7 +60,8 @@ export interface Link {
 /** What says "New" or "Filed KEY": on a card's own top line, else in room kept under a panel's boxes. */
 export interface Tag {
   key: string
-  lines: string[]
+  /** One line, clipped to its width where it is longer. */
+  text: string
   x: number
   y: number
   w: number
@@ -197,70 +198,38 @@ function arrange(p: Panel, x: number, y: number, w: number, h: number, leaf: boo
 /** A card this large writes its own words, and its top line is free for the label of a proposed box. */
 export const written = (b: Box) => b.w - 6 >= 58 && b.h - 6 >= 20
 
-const TAG_LINE = 14
-/** Width given to each character of a label: more than the font takes, so a line always fits. */
-const TAG_CHAR = 7
-/** Height the boxes keep above a panel's label. */
-const BOX_ROOM = 24
-const tagText = (items: ZoomItem[]) => {
+/** The height of a label: one line. */
+const TAG_HEIGHT = 16
+/** A panel's shared label needs this much room, to leave its boxes something to draw. */
+const LEAST_ROOM = 24
+
+/** What one box says, or what several say together: their count by state, and the key of a lone filed one. */
+function tagText(items: ZoomItem[]) {
   const news = items.filter((t) => t.proposed === "new").length
-  const keys = items.filter((t) => t.proposed === "filed").map((t) => t.filedKey ?? t.name)
-  return [news ? (news > 1 ? `${news} New` : "New") : "", keys.length ? `Filed ${keys.join(", ")}` : ""].filter(Boolean).join(" · ")
+  const done = items.filter((t) => t.proposed === "filed")
+  const filedWords = done.length > 1 ? `${done.length} Filed` : done.map((t) => `Filed ${t.filedKey ?? t.name}`)[0]
+  return [news ? (news > 1 ? `${news} New` : "New") : "", filedWords].filter(Boolean).join(" · ")
 }
-
-const graphemes = (text: string) => Array.from(new Intl.Segmenter().segment(text), (s) => s.segment)
-
-/**
- * `text` on lines of `w`. A word wider than a line breaks: nothing is left out. It counts
- * characters and measures no text, so a stage is sized for exactly the lines that are drawn.
- */
-function lines(text: string, w: number): string[] {
-  const most = Math.max(1, Math.floor(w / TAG_CHAR))
-  const out: string[] = []
-  let line: string[] = []
-  for (const word of text.split(" ").map(graphemes)) {
-    if (line.length && line.length + 1 + word.length <= most) {
-      line.push(" ", ...word)
-      continue
-    }
-    if (line.length) out.push(line.join(""))
-    let from = 0
-    for (; word.length - from > most; from += most) out.push(word.slice(from, from + most).join(""))
-    line = word.slice(from)
-  }
-  return [...out, line.join("")]
-}
-
-/** The height a label of these lines takes. */
-const tagHeight = (said: string[]) => said.length * TAG_LINE + 2
 
 function boxes(P: Pose, p: Panel, x: number, y: number, w: number, h: number, leaf: boolean, phone: boolean, measure: Measure) {
+  const wide = (items: ZoomItem[]) => Math.ceil(measure(tagText(items), 10.5, 600)) + 10
   /** A card says its own label where all of it fits on the top line. */
-  const says = (b: Box) => written(b) && measure(tagText([b.item]), 10.5, 600) + 10 <= b.w - 14
-  const apart = new Set<ZoomItem>()
+  const says = (b: Box) => written(b) && wide([b.item]) <= b.w - 14
   let list = arrange(p, x, y, w, h, leaf, phone)
-  // Room for the labels shrinks the boxes, which can leave more of them unable to say their own.
-  for (;;) {
-    const more = list.filter((b) => b.item.proposed && !apart.has(b.item) && !says(b))
-    if (!more.length) break
-    for (const b of more) apart.add(b.item)
-    list = arrange(p, x, y, w, Math.max(1, h - tagHeight(lines(tagText([...apart]), w - 10)) - 2), leaf, phone)
-  }
-  if (apart.size) {
-    // The labels get room of their own under the boxes, so they cover nothing.
-    const said = lines(tagText(list.filter((b) => apart.has(b.item)).map((b) => b.item)), w - 10)
-    const tall = tagHeight(said)
-    const wide = Math.min(w, Math.max(...said.map((s) => graphemes(s).length * TAG_CHAR)) + 10)
-    P.tags.push({ key: p.id, lines: said, x, y: y + h - tall, w: wide, h: tall })
-  }
+  // The boxes that cannot say their own share one line under them. It is left out where a
+  // panel is too short for it: picking a box still names its ticket.
+  const share = h >= LEAST_ROOM && list.some((b) => b.item.proposed && !says(b))
+  if (share) list = arrange(p, x, y, w, h - TAG_HEIGHT - 2, leaf, phone)
+  const apart: ZoomItem[] = []
   for (const b of list) {
-    if (b.item.proposed && !apart.has(b.item)) {
-      const text = tagText([b.item])
-      P.tags.push({ key: `${p.id}|${b.item.key}`, lines: [text], x: b.x + 7, y: b.y + 5, w: Math.ceil(measure(text, 10.5, 600)) + 10, h: TAG_LINE + 2 })
+    if (b.item.proposed) {
+      if (says(b)) P.tags.push({ key: `${p.id}|${b.item.key}`, text: tagText([b.item]), x: b.x + 7, y: b.y + 5, w: wide([b.item]), h: TAG_HEIGHT })
+      else apart.push(b.item)
     }
     P.boxes.push(b)
     anchor(P, itemId(b.item.key), b.x + b.w / 2, b.y + b.h / 2)
   }
+  if (share) P.tags.push({ key: p.id, text: tagText(apart), x, y: y + h - TAG_HEIGHT, w: Math.min(w, wide(apart)), h: TAG_HEIGHT })
 }
 
 const TALLEST_LOOSE = 380
@@ -276,10 +245,8 @@ function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: bool
   const isLoose = (id: string) => list.length > 1 && focus === graph.root && Boolean(graph.nodes.get(id)!.loose)
   const loose = list.filter(isLoose)
   const main = list.filter((id) => !isLoose(id))
-  // Its share of the stage, but no more on a stage grown to fit many groups, unless its labels need it.
-  let looseH = loose.length ? Math.min(Math.round(H * (phone ? 0.34 : 0.32)), TALLEST_LOOSE) : 0
-  const needed = Math.max(0, ...loose.map((id) => tagRoom(graph, id, W - gutter)))
-  while (needed && looseH < TALLEST_STAGE && bandHeights(looseH, phone).what < needed) looseH += 20
+  // Its share of the stage, but no more on a stage grown to fit many groups.
+  const looseH = loose.length ? Math.min(Math.round(H * (phone ? 0.34 : 0.32)), TALLEST_LOOSE) : 0
   const gh = H - looseH - (looseH ? gap : 0)
   const gw = W - gutter
   const n = main.length
@@ -294,25 +261,10 @@ function grid(graph: ZoomGraph, focus: string, W: number, H: number, phone: bool
 }
 
 
-/** The height a panel's What band needs, `width` wide, to hold its proposals' labels under its boxes. */
-function tagRoom(graph: ZoomGraph, id: string, width: number): number {
-  const said = tagText(itemsOf(graph, graph.nodes.get(id)!).filter((t) => t.proposed))
-  // The boxes are inset by 3 a side and 2 above and below, and the label's text by 5.
-  return said ? tagHeight(lines(said, width - 16)) + 6 + BOX_ROOM : 0
-}
-
-/** `base`, or taller when a level has so many groups that their panels would be crushed, or labels would not fit. */
+/** `base`, or taller when a level has so many groups that their panels would be crushed. */
 export function stageHeight(graph: ZoomGraph, focus: string, W: number, base: number, phone: boolean): number {
-  const proposals = [...graph.items.values()].some((t) => t.proposed)
   let H = base
-  while (H < TALLEST_STAGE) {
-    const g = grid(graph, focus, W, H, phone)
-    const width = (g.gw - g.gap * (g.cols - 1)) / g.cols
-    const needed = proposals ? g.main.map((id) => tagRoom(graph, id, width)) : []
-    const what = bandHeights(g.rh, phone).what
-    if (g.rh >= SHORTEST_PANEL && needed.every((n) => what >= n)) break
-    H += 40
-  }
+  while (H < TALLEST_STAGE && grid(graph, focus, W, H, phone).rh < SHORTEST_PANEL) H += 40
   return H
 }
 
