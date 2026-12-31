@@ -5,7 +5,7 @@ import { localDay } from "@/lib/date-window"
 import { useAsync } from "@/lib/hooks"
 import { countLevels } from "@/lib/roadmap-names"
 
-import type { MapRead } from "../data"
+import { withErrors, type MapRead } from "../data"
 import { fmt } from "../dates"
 import { PlanZoom } from "../engine/plan-zoom"
 import { TimeWindow, usePlanWindow } from "../engine/time-window"
@@ -21,7 +21,8 @@ export interface RoadmapProps extends ViewProps {
   roadmap: string
 }
 
-export function RoadmapView({ read, roadmap, revision, ...steering }: RoadmapProps) {
+export function RoadmapView({ read: asked, roadmap, revision, ...steering }: RoadmapProps) {
+  const read = withErrors(asked)
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error, retrying, retry } = useGraphRead(read.graph, chosen, undefined, revision)
   const { older, decisionRows, open, error: olderError } = useOlder(data, read.graph)

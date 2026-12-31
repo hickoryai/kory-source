@@ -136,7 +136,8 @@ function follow(file) {
     const found = [`${target}.d.ts`, path.join(target, "index.d.ts")].find((f) => existsSync(f))
     if (!found) throw new Error(`no declaration for "${base}${rest}" in ${file}`)
     follow(found)
-    const relative = path.relative(path.dirname(file), found).replace(/\.d\.ts$/, "")
+    // With its extension, as a host that resolves the way Node does needs it.
+    const relative = path.relative(path.dirname(file), found).replace(/\.d\.ts$/, ".js")
     return `${lead}"${relative.startsWith(".") ? relative : `./${relative}`}"`
   })
   writeFileSync(file, text.replace(/^import "[^"]*\.css";\n/gm, ""))

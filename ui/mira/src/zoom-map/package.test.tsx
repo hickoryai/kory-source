@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { ProcessesMap, RoadmapMap, WorkMap, ZoomMap, type MapRead, type PlanGraph, type ZoomController, type ZoomGraph } from "."
+import { ZoomController } from "./engine/controller"
+import { ProcessesMap, RoadmapMap, WorkMap, ZoomMap, type MapRead, type PlanGraph, type ZoomGraph } from "."
 
 const NOW = Date.parse("2031-04-20T12:00:00Z") / 1000
 
@@ -120,6 +121,83 @@ describe("the three views", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("offline")
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     await waitFor(() => expect(trail()).toEqual(["Work"]))
+  })
+})
+
+describe("a host that changes what it passes", () => {
+  it("keeps the map, its place and its read when a link is given or dropped", async () => {
+    const read = host()
+    const { steer, rerender, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
+    steer((c) => c.travel("t:LIB-1"))
+    const page = document.querySelector("[data-zoom-item]")
+    rerender(
+      <ProcessesMap read={read} onController={onController} link={({ to, ...rest }) => <a {...rest} href={`https://source.example.com${to}`} />} />,
+    )
+    expect((await screen.findByRole("link", { name: "Open In Work" })).getAttribute("href")).toBe("https://source.example.com/work/lib-1")
+    rerender(<ProcessesMap read={read} onController={onController} />)
+    expect(screen.getByRole("link", { name: "Open In Work" }).getAttribute("href")).toBe("/work/lib-1")
+    expect(document.querySelector("[data-zoom-item]")).toBe(page)
+    expect(read.graph).toHaveBeenCalledOnce()
+    expect(onController).toHaveBeenCalledOnce()
+  })
+
+  it.each([["a string", "offline", "offline"], ["nothing", null, "The read failed."]])(
+    "shows a read rejected with %s, and Retry recovers",
+    async (_, reason, shown) => {
+      const read = host()
+      vi.mocked(read.graph).mockRejectedValueOnce(reason)
+      render(<WorkMap read={read} />)
+      expect((await screen.findByRole("alert")).textContent).toContain(shown)
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+      await waitFor(() => expect(trail()).toEqual(["Work"]))
+    },
+  )
+
+  it("does not bring an old error back for a later revision", async () => {
+    const read = host()
+    vi.mocked(read.graph).mockRejectedValueOnce(new Error("offline"))
+    const { rerender } = render(<WorkMap read={read} />)
+    await screen.findByRole("alert")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
+    vi.mocked(read.graph).mockImplementation(() => new Promise(() => {}))
+    rerender(<WorkMap read={read} revision={1} />)
+    await waitFor(() => expect(read.graph).toHaveBeenCalledTimes(3))
+    expect(screen.queryByRole("alert")).toBeNull()
+  })
+
+  it("goes to a start once a later read holds it, and only once", async () => {
+    const read = host()
+    const { rerender, steer, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
+    const newer = structuredClone(GRAPH)
+    newer.tickets.push({ key: "LIB-3", title: "Add a second returns box", state: "todo", jobs: ["library/j1"] })
+    let arrive!: (graph: PlanGraph) => void
+    vi.mocked(read.graph).mockImplementationOnce(() => new Promise((resolve) => (arrive = resolve)))
+    const asked = { read, onController, start: "t:LIB-3", startVisit: "filed" }
+    rerender(<ProcessesMap {...asked} revision={1} />)
+    expect(trail()).toEqual(["Processes"])
+    await act(async () => arrive(newer))
+    await waitFor(() => expect(trail().at(-1)).toContain("LIB-3"))
+    steer((c) => c.travel("j:library/j1"))
+    vi.mocked(read.graph).mockResolvedValue(structuredClone(newer))
+    rerender(<ProcessesMap {...asked} revision={2} />)
+    await waitFor(() => expect(read.graph).toHaveBeenCalledTimes(3))
+    await act(async () => {})
+    expect(trail()).toEqual(["Processes", "Lending", "Lend and take back books"])
+  })
+
+  it("repaints for Night set on a box around it, and not for that box's other classes", async () => {
+    const restyle = vi.spyOn(ZoomController.prototype, "restyle")
+    const box = document.body.appendChild(document.createElement("div"))
+    render(<WorkMap read={host()} />, { container: box })
+    await waitFor(() => expect(trail()).toEqual(["Work"]))
+    await act(async () => {})
+    restyle.mockClear()
+    await act(async () => box.classList.add("open"))
+    expect(restyle).not.toHaveBeenCalled()
+    await act(async () => box.classList.add("dark"))
+    expect(restyle).toHaveBeenCalledOnce()
+    box.remove()
   })
 })
 

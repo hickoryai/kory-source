@@ -6,7 +6,7 @@
 import type { ComponentType, ReactNode } from "react"
 
 import { PlanZoom, type PlanZoomProps } from "./engine/plan-zoom"
-import { LinkContext, type MapLinkProps } from "./link-context"
+import { Anchor, LinkContext, type MapLinkProps } from "./link-context"
 import { ProcessesView, type ProcessesProps } from "./views/processes"
 import { RoadmapView, type RoadmapProps } from "./views/roadmap"
 import { WorkView, type WorkProps } from "./views/work"
@@ -16,8 +16,13 @@ export interface HostProps {
   link?: ComponentType<MapLinkProps>
 }
 
-function Surface({ link, children }: HostProps & { children: ReactNode }) {
-  return <div className="kory-map">{link ? <LinkContext value={link}>{children}</LinkContext> : children}</div>
+// The provider is always there, so that giving or dropping `link` keeps the map mounted.
+function Surface({ link = Anchor, children }: HostProps & { children: ReactNode }) {
+  return (
+    <div className="kory-map">
+      <LinkContext value={link}>{children}</LinkContext>
+    </div>
+  )
 }
 
 export const RoadmapMap = ({ link, ...props }: RoadmapProps & HostProps) => (

@@ -114,3 +114,24 @@ export interface MapRead {
   work: (id: string) => Promise<TicketDetail>
   milestones: (roadmap: string) => Promise<{ roadmap: { key: string }; milestones: RoadmapMilestone[] }>
 }
+
+/** A host may reject with anything. The views show an error's message, so each failure becomes one. */
+export function withErrors(read: MapRead): MapRead {
+  const failed = (reason: unknown): never => {
+    throw reason instanceof Error ? reason : new Error(String(reason ?? "") || "The read failed.")
+  }
+  const guard =
+    <A extends unknown[], T>(call: (...args: A) => Promise<T>) =>
+    async (...args: A) => {
+      try {
+        return await call(...args)
+      } catch (reason) {
+        return failed(reason)
+      }
+    }
+  return {
+    graph: guard((...args) => read.graph(...args)),
+    work: guard((id) => read.work(id)),
+    milestones: guard((roadmap) => read.milestones(roadmap)),
+  }
+}

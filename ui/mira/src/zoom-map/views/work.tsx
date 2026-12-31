@@ -2,7 +2,7 @@ import { useMemo } from "react"
 
 import { Skeleton } from "@/components/ui/skeleton"
 
-import type { MapRead } from "../data"
+import { withErrors, type MapRead } from "../data"
 import { PlanZoom } from "../engine/plan-zoom"
 import { TimeWindow, usePlanWindow } from "../engine/time-window"
 import { useGraphRead } from "../use-plan-graph"
@@ -16,7 +16,8 @@ export interface WorkProps extends ViewProps {
   onBeyond?: () => void
 }
 
-export function WorkView({ read, onBeyond, revision, ...steering }: WorkProps) {
+export function WorkView({ read: asked, onBeyond, revision, ...steering }: WorkProps) {
+  const read = withErrors(asked)
   const [chosen, choose] = usePlanWindow()
   const { data, loading, error, retrying, retry } = useGraphRead(read.graph, chosen, undefined, revision)
   const graph = useMemo(() => (data ? workGraph(data) : null), [data])

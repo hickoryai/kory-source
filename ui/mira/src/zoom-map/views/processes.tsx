@@ -2,7 +2,7 @@ import { useMemo, useState } from "react"
 
 import { Skeleton } from "@/components/ui/skeleton"
 
-import type { MapRead } from "../data"
+import { withErrors, type MapRead } from "../data"
 import { itemId } from "../engine/model"
 import { PlanZoom } from "../engine/plan-zoom"
 import { TimeWindow, usePlanWindow } from "../engine/time-window"
@@ -21,7 +21,8 @@ export interface ProcessesProps extends ViewProps {
   linked?: { decision: string; visit: string; leave: () => void }
 }
 
-export function ProcessesView({ read, linked, revision, start, startVisit, ...steering }: ProcessesProps) {
+export function ProcessesView({ read: asked, linked, revision, start, startVisit, ...steering }: ProcessesProps) {
+  const read = withErrors(asked)
   const [chosen, choose] = usePlanWindow()
   // A link from a decision. The read answers which row it opens.
   const link = linked?.decision ?? ""
@@ -102,4 +103,3 @@ export function ProcessesView({ read, linked, revision, start, startVisit, ...st
     </div>
   )
 }
-

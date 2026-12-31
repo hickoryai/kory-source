@@ -39,7 +39,14 @@ const read: MapRead = {
 
 The package makes no request and needs no router. The host answers the three reads, which have
 the shapes of Kory Source's `/api/registry/plan/graph` (`docs/plan-graph.md`), its Work item read
-and its roadmap milestones read. A rejected read shows its message with a Retry button.
+and its roadmap milestones read. When a read is rejected:
+
+| Read | The map shows |
+|---|---|
+| `graph` | its message, with a Retry button |
+| `graph`, for older finished work | its message; opening the group again asks again |
+| `milestones` | its message, and the roadmap without milestone dates |
+| `work` | "The description could not be loaded." on the ticket's page |
 The map reads when it mounts and when its time window or `revision` changes. A new `read` object
 alone reads nothing: to switch sources, mount the map again with a new `key`.
 
@@ -55,7 +62,7 @@ Every view also takes the controller hooks:
 | Prop | Does |
 |---|---|
 | `onController` | gives the `ZoomController`, and `null` when the map goes. Read at mount |
-| `start`, `startVisit` | travels to a node id or `t:KEY`, once for each `startVisit` |
+| `start`, `startVisit` | travels to a node id or `t:KEY`, once for each `startVisit`; a place not read yet is waited for |
 | `mark` | points out a place |
 | `proposed` | draws tickets as "New", then "Filed" with their key |
 | `slot` | keeps host content under one place |
@@ -72,7 +79,7 @@ Every view also takes the controller hooks:
 The package brings Kory Source's colors, attention color and the Inter font, all inside
 `.kory-map`, and writes its lengths in px, so the host's text size does not change it.
 Night is the `dark` class on an ancestor, such as `<html class="dark">`. The canvas repaints when
-the class on `<html>` changes. Content the host puts in a `slot` gets no style rule of the
+the class of an ancestor changes. Content the host puts in a `slot` gets no style rule of the
 package, but it does inherit the map's text and color variables.
 
 The map remembers the chosen time window in `localStorage` under `kory-plan-window`.

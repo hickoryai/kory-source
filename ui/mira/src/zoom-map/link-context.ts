@@ -7,8 +7,12 @@ export interface MapLinkProps {
   children: ReactNode
 }
 
+const Anchor = ({ to, className, children }: MapLinkProps) => createElement("a", { className, href: to }, children)
+
 /**
  * How the map draws a link to a page of Kory Source. A host with a router gives its own link;
  * without one the map draws a plain anchor.
  */
-export const LinkContext = createContext<ComponentType<MapLinkProps>>(({ to, className, children }) => createElement("a", { className, href: to }, children))
+export const LinkContext = createContext<ComponentType<MapLinkProps>>(Anchor)
+
+export { Anchor }

@@ -34,6 +34,16 @@ describe("@kory-source/map", () => {
     for (const id of imported) expect(needed).toContain(id.startsWith("@") ? id.split("/").slice(0, 2).join("/") : id.split("/")[0])
   })
 
+  it("has types that a host resolving the way Node does can read", () => {
+    const declarations = files().filter((name) => name.endsWith(".d.ts"))
+    const relative = declarations.flatMap((name) => [...text(name).matchAll(/(?:from |import\()"(\.[^"]*)"/g)].map((m) => [name, m[1]]))
+    expect(relative.length).toBeGreaterThan(0)
+    for (const [name, specifier] of relative) {
+      expect(specifier, name).toMatch(/\.js$/)
+      expect(existsSync(path.join(out, path.dirname(name), specifier.replace(/\.js$/, ".d.ts"))), `${name} ${specifier}`).toBe(true)
+    }
+  })
+
   it("keeps every rule in its own box and off the host's slot", () => {
     const outside = []
     postcss.parse(text("map.css")).walkRules((rule) => {

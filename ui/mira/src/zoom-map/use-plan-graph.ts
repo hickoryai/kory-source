@@ -13,7 +13,8 @@ export function useGraphRead(graph: MapRead["graph"], window?: string, decision?
   const [attempt, setAttempt] = useState(0)
   const read = useAsync(() => (decision ? graph(window, decision) : graph(window)), [window, decision, attempt, revision])
   const [failed, setFailed] = useState<{ read: string; error: string } | null>(null)
-  const reading = `${window} ${decision ?? ""}`
+  // A new revision is a new read, so an error of the one before it does not come back.
+  const reading = `${window} ${decision ?? ""} ${revision ?? ""}`
   // Forget it for another read, so that coming back does not show it again.
   if (failed && failed.read !== reading) setFailed(null)
   const retrying = read.loading && failed !== null && failed.read === reading
