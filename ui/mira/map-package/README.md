@@ -59,7 +59,7 @@ Every view also takes the controller hooks:
 | `mark` | points out a place |
 | `proposed` | draws tickets as "New", then "Filed" with their key |
 | `slot` | keeps host content under one place |
-| `revision` | a new number reads again without losing the place |
+| `revision` | a new number reads the graph again without losing the place |
 
 `link` replaces the plain anchor used for Kory Source paths such as `/work/lib-1`:
 
