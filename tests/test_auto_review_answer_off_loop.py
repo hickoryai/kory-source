@@ -145,7 +145,13 @@ async def test_slow_database_runs_each_transaction_whole_in_one_thread(
     work_id = _claimed_work(AutoReviewStore(db))
     loop_thread = threading.get_ident()
     spans: list[tuple[int, int]] = []
+    setup_threads: list[int] = []
     original = AutoReviewStore._cursor
+    initialize = AutoReviewStore.__init__
+
+    def track_setup(self: AutoReviewStore, database: AppDatabase) -> None:
+        setup_threads.append(threading.get_ident())
+        initialize(self, database)
 
     @contextmanager
     def slow_cursor(self: AutoReviewStore) -> Iterator[Any]:
@@ -155,6 +161,7 @@ async def test_slow_database_runs_each_transaction_whole_in_one_thread(
             yield cur
         spans.append((opened, threading.get_ident()))
 
+    monkeypatch.setattr(AutoReviewStore, "__init__", track_setup)
     monkeypatch.setattr(AutoReviewStore, "_cursor", slow_cursor)
     async with AsyncClient(transport=ASGITransport(app=_api(db)), base_url="http://test") as client:
         with _loop_lag() as lag:
@@ -171,8 +178,10 @@ async def test_slow_database_runs_each_transaction_whole_in_one_thread(
     assert answer.status_code == 200
     assert closed.status_code == 409
     assert missing.status_code == 404
-    # Store setup, the work read and the answer for each of three requests.
-    assert len(spans) >= 8
+    assert len(setup_threads) == 1
+    assert setup_threads[0] != loop_thread
+    # The three work reads and the two attempts to answer.
+    assert len(spans) >= 5
     for opened, finished in spans:
         assert opened == finished
         assert opened != loop_thread
