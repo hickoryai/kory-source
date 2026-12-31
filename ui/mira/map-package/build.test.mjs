@@ -19,29 +19,37 @@ beforeAll(() => {
 /** What is wrong with a stylesheet's animations, as lines that name each one. */
 function animationFaults(sheet) {
   const frames = []
-  sheet.walkAtRules(/keyframes$/, (rule) => frames.push(rule.params))
-  const uses = []
-  sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => uses.push(d.value))
+  sheet.walkAtRules(/keyframes$/, (rule) => frames.push(unquoted(rule.params)))
+  const declarations = []
+  sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => declarations.push(d))
+  const uses = declarations.map((d) => d.value)
   const faults = frames.filter((name) => !name.startsWith("kory-map-")).map((name) => `${name} is not the map's own`)
   for (const name of frames.map((frame) => frame.replace(/^kory-map-/, "")))
     if (uses.some((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value))) faults.push(`${name} is used bare`)
-  const used = new Set(uses.flatMap(animationNames))
+  const used = new Set(declarations.flatMap(animationNames))
   for (const name of used) if (!frames.includes(name)) faults.push(`${name} has no @keyframes`)
   for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) if (!used.has(name)) faults.push(`${name} is not used`)
   return faults
 }
 
-/** The words an `animation` value may hold that do not name an animation. */
-const KEYWORDS = new Set(
-  "alternate alternate-reverse backwards both ease ease-in ease-in-out ease-out forwards infinite inherit initial linear none normal paused reverse running step-end step-start unset".split(" "),
-)
+/** Words that name no animation in any declaration, and those that only the shorthand adds. */
+const ANY = "inherit initial none revert revert-layer unset".split(" ")
+const SHORTHAND = "alternate alternate-reverse backwards both ease ease-in ease-in-out ease-out forwards infinite linear normal paused reverse running step-end step-start".split(" ")
 
-/** The animations an `animation` value names, once its functions, numbers and keywords are gone. */
-function animationNames(value) {
+const unquoted = (word) => word.replace(/^(["'])(.*)\1$/, "$2")
+
+/** The animations a declaration names: in its own value and in the fallbacks of its `var()`s. */
+function animationNames({ prop, value }) {
   let rest = value
-  // Innermost first: `var()` may hold another function.
-  for (let last; last !== rest; ) [last, rest] = [rest, rest.replace(/[\w-]+\([^()]*\)/g, " ")]
-  return rest.split(/[\s,]+/).filter((word) => /^-?[a-z_][\w-]*$/i.test(word) && !KEYWORDS.has(word))
+  // Innermost first. `var()` leaves its fallback; any other function names no animation.
+  for (let last; last !== rest; )
+    [last, rest] = [rest, rest.replace(/([\w-]+)\(([^()]*)\)/g, (_, name, inside) => (name === "var" && inside.includes(",") ? ` ${inside.slice(inside.indexOf(",") + 1)} ` : " "))]
+  const skipped = new Set(prop === "animation-name" ? ANY : [...ANY, ...SHORTHAND])
+  return rest
+    .split(/[\s,]+/)
+    .filter((word) => !skipped.has(word))
+    .map(unquoted)
+    .filter((word) => /^-?[a-z_][\w-]*$/i.test(word))
 }
 
 describe("@kory-source/map", () => {
@@ -87,6 +95,16 @@ describe("@kory-source/map", () => {
       })
       expect(animationFaults(without).join("\n"), name).toContain(name)
     }
+  })
+
+  it.each([
+    ["in a var() fallback", "animation: 1s var(--missing, kory-map-late)", "kory-map-late"],
+    ["in a nested var() fallback", "animation: 1s var(--a, var(--b, kory-map-late))", "kory-map-late"],
+    ["in quotes", 'animation-name: "kory-map-late"', "kory-map-late"],
+    ["spelled like a shorthand keyword", "animation-name: linear", "linear"],
+  ])("notices an undefined animation named %s", (_, declaration, name) => {
+    const sheet = postcss.parse(`${text("map.css")}\n.kory-map .late { ${declaration} }`)
+    expect(animationFaults(sheet)).toEqual([`${name} has no @keyframes`])
   })
 
   it("keeps every rule in its own box and off the host's slot", () => {

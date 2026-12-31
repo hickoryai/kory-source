@@ -119,7 +119,7 @@ export interface MapRead {
 function words(reason: unknown): string {
   // Reading it can throw: a getter on the host's object, or a value with no string form.
   try {
-    if (typeof reason !== "object" || reason === null) return String(reason ?? "")
+    if ((typeof reason !== "object" && typeof reason !== "function") || reason === null) return String(reason ?? "")
     const { message } = reason as { message?: unknown }
     return typeof message === "string" ? message : ""
   } catch {
@@ -131,9 +131,9 @@ function words(reason: unknown): string {
 export function withErrors(read: MapRead): MapRead {
   // A view hides an error with no words, so there are always some.
   const failed = (reason: unknown): never => {
+    // Always a new Error: a host's own may answer otherwise the next time it is asked.
     const message = words(reason)
-    if (!message.trim()) throw new Error("The read failed.")
-    throw reason instanceof Error ? reason : new Error(message)
+    throw new Error(message.trim() ? message : "The read failed.")
   }
   const guard =
     <A extends unknown[], T>(call: (...args: A) => Promise<T>) =>
