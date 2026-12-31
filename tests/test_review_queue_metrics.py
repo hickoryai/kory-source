@@ -379,3 +379,23 @@ def test_three_attempts_report_only_the_95_seconds_waiting(
         ]
     (finished,) = _lines(capsys, "review_finished")
     assert finished["queued_to_finished_seconds"] == 7251.5
+
+
+def test_advance_uses_the_last_queue_update_for_a_legacy_retry(
+    store: AutoReviewStore, clock: list[float]
+) -> None:
+    _enqueue(store, head="a")
+    old = _claim(store)
+    clock[0] += 100
+    target = _enqueue(store, head="b")
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET run_id = ?, output_retry_count = 1, "
+            "updated_at = ? WHERE id = ?",
+            ("run_before_upgrade", START + 900, target.id),
+        )
+    clock[0] = START + 925
+    advanced = store.advance(old.id, target.head_sha)
+
+    assert advanced is not None and advanced.id == target.id
+    assert store.attempt_wait(advanced.run_id) == 25

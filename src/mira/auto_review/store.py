@@ -2306,6 +2306,17 @@ class AutoReviewStore:
             old = AutoReviewRequest(*row)
             if old.state != "running" or old.posted_review_id:
                 return None
+            cur.execute(
+                "SELECT id, run_id, created_at, updated_at FROM auto_review_requests "  # noqa: S608
+                "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
+                f"AND head_sha = ? AND role = ? AND state IN ('queued', 'superseded'){lock}",
+                (old.platform, old.owner, old.repo, old.pr_number, head_sha, old.role),
+            )
+            target_row = cur.fetchone()
+            if target_row is None:
+                return None
+            target, previous_run, created, updated = target_row
+            legacy_requested = updated if previous_run else created
             if self._db._backend == "mysql":
                 # MySQL refuses a subquery on the table being updated (error
                 # 1093); a self-join states the same "no other queued head".
@@ -2373,14 +2384,6 @@ class AutoReviewStore:
                 "lease_expires_at = 0, finished_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, request_id),
             )
-            cur.execute(
-                "SELECT id, created_at, interrupt_count, seat_retry_count, post_attempts "
-                "FROM auto_review_requests WHERE platform = ? AND owner = ? AND repo = ? "
-                "AND pr_number = ? AND head_sha = ? AND role = ?",
-                (old.platform, old.owner, old.repo, old.pr_number, head_sha, old.role),
-            )
-            target, created, interruptions, seat_retries, post_attempts = cur.fetchone()
-            legacy_requested = now if interruptions or seat_retries or post_attempts else created
             self._start_attempt(cur, target, legacy_requested_at=min(now, legacy_requested))
             self._end_attempts(cur, now, "superseded", request_id)
         return self.get_by_head(
