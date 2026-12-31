@@ -470,6 +470,26 @@ async def test_failed_supersession_lookup_leaves_the_import_unclaimed(queue, bus
     assert (row["state"], row["attempt"]) == ("pending", 0)
 
 
+async def test_failed_supersession_lookup_preserves_heartbeat_renewal(busy, monkeypatch):
+    running = busy.review()
+    assert await busy.poll() == running
+    cutoff = time.time()
+    with busy.reviews._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_work SET claim_expires_at = ? WHERE id = ?", (cutoff, running)
+        )
+
+    def unreadable(*_args):
+        raise RuntimeError("could not check superseded work")
+
+    monkeypatch.setattr(busy.reviews, "superseded_work", unreadable)
+    with pytest.raises(RuntimeError, match="could not check superseded work"):
+        await busy.client.post("/api/auto-review/work", json={"exclude": [running], "claim": False})
+
+    _owner, expires_at = busy.reviews.work_claim(running)
+    assert expires_at > cutoff
+
+
 async def test_an_overdue_import_goes_ahead_of_a_full_review_queue(queue, busy):
     for _ in range(3):
         busy.review()
