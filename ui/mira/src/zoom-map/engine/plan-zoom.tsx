@@ -101,7 +101,7 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
     themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     void document.fonts?.ready.then(() => c.restyle())
     // Only the canvas may ask for the map's font in a host, and a canvas does not wait for one.
-    void document.fonts?.load?.('12px "Inter Variable"').then(() => c.restyle())
+    void document.fonts?.load?.('12px "Inter Variable"').then(() => c.restyle(), () => {})
     // The stage, so a pinch still works with an item's page over the canvas.
     const el = stage.current!
     el.addEventListener("wheel", c.wheel, { passive: false })

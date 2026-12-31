@@ -20,7 +20,7 @@ describe("@kory-source/map", () => {
   it("is packed for a host to install", () => {
     expect(existsSync(path.join(here, "kory-source-map-0.1.0.tgz"))).toBe(true)
     const manifest = JSON.parse(text("package.json"))
-    expect(Object.keys(manifest.peerDependencies)).toEqual(["react", "react-dom"])
+    expect(manifest.peerDependencies).toEqual({ react: "^19.0.0", "react-dom": "^19.0.0" })
     expect(Object.keys(manifest.dependencies)).not.toContain("react-router")
     for (const entry of ["index.js", "map.css", "types/zoom-map/index.d.ts", "README.md", "LICENSE"])
       expect(files()).toContain(entry)

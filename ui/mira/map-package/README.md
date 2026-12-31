@@ -40,6 +40,8 @@ const read: MapRead = {
 The package makes no request and needs no router. The host answers the three reads, which have
 the shapes of Kory Source's `/api/registry/plan/graph` (`docs/plan-graph.md`), its Work item read
 and its roadmap milestones read. A rejected read shows its message with a Retry button.
+The map reads when it mounts and when its time window or `revision` changes. A new `read` object
+alone reads nothing: to switch sources, mount the map again with a new `key`.
 
 | Export | Takes, besides `read` |
 |---|---|

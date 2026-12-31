@@ -166,7 +166,8 @@ writeFileSync(
       },
       sideEffects: ["*.css"],
       dependencies: versions(DEPENDENCIES),
-      peerDependencies: versions(PEERS),
+      // Any React 19: a host need not be on the newest one.
+      peerDependencies: Object.fromEntries(PEERS.map((name) => [name, "^19.0.0"])),
     },
     null,
     2,
