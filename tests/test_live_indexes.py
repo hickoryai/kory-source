@@ -18,7 +18,7 @@ from mira.registry.wording import Viewer
 from tests.server_db import BACKENDS, SERVERS, fresh_database
 
 NAME = "registry_decisions_newest"
-BUILT = [live_indexes.STATISTICS, NAME]
+BUILT = [live_indexes.STATISTICS, *live_indexes.INDEXES]
 POSTGRES = SERVERS[0]
 
 

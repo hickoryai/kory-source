@@ -41,6 +41,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The ship waiter reports a failed review.** It reads the `Kory Source review` check and
   exits with `FEEDBACK review-failed`, once for each failure, where it used to keep
   waiting for a review that would not come.
+- **A wide decision lookup no longer reads every import row of its sources.** It checks who
+  wrote each source that its 1,000 best matches quote. A source can have thousands of
+  attributions from imports, and PostgreSQL read all of them to find the author. A server now
+  builds a small index of only the author rows in the background after it starts, while saves
+  go on. Results, their order and what stays hidden are the same. See `docs/decision-search.md`.
 - **Three gaps in the zoom engine's host hooks.** The legend explains the dashed border of
   an empty panel that has its own words on its title row. `controller.mark()` draws for a
   host that passes no `mark` prop. The loose panel's ticket count is no longer recounted on

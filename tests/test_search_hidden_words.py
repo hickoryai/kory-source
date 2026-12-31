@@ -22,6 +22,7 @@ import pytest
 
 from mira.registry import (
     Actor,
+    live_indexes,
     mcp,
     readable_words,
     search_rank,
@@ -1603,6 +1604,76 @@ def test_a_source_many_records_quote_is_stamped_once(make, monkeypatch):
 
     walk(plan[0]["Plan"])
     assert loops == {"registry_attributions": 1, "registry_source_revisions": 1}
+
+
+def test_a_stamp_skips_the_import_rows_of_a_source(make):
+    """HAI-17033: reading thousands of them for each source took lookups over their limit."""
+    reg = make([("Gauge 0", "Plain.")])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    source(reg, "ev_1", human=True)
+    [(object_id,)] = reg.db.execute("SELECT id FROM registry_decisions WHERE title = 'Gauge 0'")
+    put(
+        reg,
+        "decision_evidence",
+        id="q0",
+        object_id=object_id,
+        evidence_id="ev_1",
+        evidence_role="supports",
+        quote="Plain.",
+        quote_start=0,
+        quote_end=6,
+        stated_or_inferred="stated",
+        corpus_id="c",
+    )
+    reg.db.execute(
+        "INSERT INTO registry_attributions "
+        "(attribution_id, evidence_id, object_id, role, actor_kind, corpus_id) "
+        "SELECT 'import' || n, 'ev_1', 'dec_other' || n, 'extractor', 'automation', 'c' "
+        "FROM generate_series(1, 3000) n"
+    )
+    reg.db.execute("ANALYZE registry_attributions")
+
+    def rows_read() -> int:
+        """Attribution rows that a stamp reads, with those it drops."""
+        asked = []
+        with pytest.MonkeyPatch.context() as patch:
+            execute = RegistryDB.execute
+            patch.setattr(RegistryDB, "execute", lambda db, *a: asked.append(a) or execute(db, *a))
+            wording.text_stamps(reg.db, [object_id])
+        [(sql, params)] = asked
+        [(plan,)] = reg.db.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params)
+
+        def count(node: dict) -> int:
+            mine = node.get("Relation Name") == "registry_attributions"
+            here = node["Actual Rows"] + node.get("Rows Removed by Filter", 0) if mine else 0
+            return here + sum(count(child) for child in node.get("Plans", ()))
+
+        return count(plan[0]["Plan"])
+
+    before = wording.text_stamps(reg.db, [object_id])
+    assert rows_read() > 3000
+    live_indexes.build(reg.db)
+    assert rows_read() == 1
+    assert wording.text_stamps(reg.db, [object_id]) == before
+    # Whose words the source holds still changes the stamp.
+    reg.db.execute(
+        "UPDATE registry_attributions SET normalized_identity = 'other@example.com' "
+        "WHERE evidence_id = 'ev_1' AND role <> 'extractor'"
+    )
+    changed = wording.text_stamps(reg.db, [object_id])
+    assert changed != before
+    put(
+        reg,
+        "attributions",
+        attribution_id="late",
+        evidence_id="ev_1",
+        role="source_account",
+        actor_kind="human",
+        normalized_identity="late@example.com",
+        corpus_id="c",
+    )
+    assert wording.text_stamps(reg.db, [object_id]) not in (before, changed)
 
 
 def test_a_search_logs_where_its_time_went(make, caplog):

@@ -82,7 +82,8 @@ _BATCH = 500
 # Decisions whose stamps are read at once: a wide search checks 1,000 (``text_stamps``).
 _STAMP_BATCH = 1000
 # The attributions that say whose words a source holds (``Store.revisions``), as SQL.
-_AUTHOR_ROLES = "'decision_author', 'source_account'"
+# ``live_indexes`` has an index of only these rows, which a query must name the same way.
+AUTHOR_ROLES = "'decision_author', 'source_account'"
 
 
 def identity(value: Any) -> str:
@@ -1297,7 +1298,7 @@ class Store:
         for chunk in _chunks(sorted(out)):
             for eid, kind, normalized, original in self.db.execute(
                 "SELECT evidence_id, actor_kind, normalized_identity, original_identity "
-                f"FROM registry_attributions WHERE role IN ({_AUTHOR_ROLES}) "
+                f"FROM registry_attributions WHERE role IN ({AUTHOR_ROLES}) "
                 f"AND evidence_id IN ({_marks(len(chunk))})",
                 chunk,
             ):
@@ -1425,7 +1426,7 @@ def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
     out: dict[str, tuple] = {}
     texts = (
         f"{_versions('registry_source_revisions', 'evidence_id', 'eid')}, 'w', "
-        f"{_versions('registry_attributions', 'evidence_id', 'eid', f' AND x.role IN ({_AUTHOR_ROLES})')}"
+        f"{_versions('registry_attributions', 'evidence_id', 'eid', f' AND x.role IN ({AUTHOR_ROLES})')}"
     )
     renamed = f"(SELECT new_id FROM {_tables.ALIASES} WHERE old_id = other)"
     for chunk in _chunks(ids, _STAMP_BATCH):
