@@ -62,7 +62,6 @@ from mira.auto_review.store import (
     PROVIDER_ERROR_CODE,
     PULL_CLOSED_CODE,
     RETRYABLE_SKIP_CODES,
-    REVIEW_OUTPUT_INVALID_CODE,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -516,16 +515,6 @@ async def execute_request(
             store.mark_skipped, req.id, "repository_disabled", "The repository was disabled."
         )
         return
-    if await finish(store.output_retries_ended, current):
-        code = current.error_code
-        await finish(
-            store.mark_skipped,
-            req.id,
-            code if code in RETRYABLE_SKIP_CODES else REVIEW_OUTPUT_INVALID_CODE,
-            current.error_message or "The time for retries ended.",
-            lease_owner=req.lease_owner,
-        )
-        return
     started = time.monotonic()
     logger.info(
         "auto review started request=%s queue_wait_seconds=%.3f",
@@ -539,9 +528,9 @@ async def execute_request(
     recovery_token = review_recovery_route.set(None)
     routing_token = review_routing_context.set(None)
     try:
-        reader = await reader_factory(req.owner, req.repo, req.installation_id)
         live = None
         try:
+            reader = await reader_factory(req.owner, req.repo, req.installation_id)
             if (
                 current.seat_retry_count
                 or current.verify_pending_post
@@ -927,6 +916,21 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
         message=message,
         lease_owner=row.lease_owner,
     )
+
+
+def _defer_late_retry(store: AutoReviewStore, job: AutoReviewRequest, message: str) -> None:
+    """Queue a retry again after it ran past its deadline.
+
+    A finished review keeps its result and waits to post. The row is read again,
+    because the claim that started ``job`` does not show what the run stored.
+    """
+    row = store.get(job.id)
+    if row is None or row.state != "running" or row.run_id != job.run_id:
+        return
+    if row.retry_result_json:
+        _defer_retry_fetch(store, row, TimeoutError(message))
+    else:
+        store.retry_invalid_output(row, message, code="deadline_exceeded")
 
 
 # Provider failures that can clear by themselves: no free seat, a workstation
@@ -1400,7 +1404,7 @@ class AutoReviewExecutor:
         except TimeoutError:
             late = "the review did not finish in time"
             if job.output_retry_count:
-                await finish(self.store.retry_invalid_output, job, late, code="deadline_exceeded")
+                await finish(_defer_late_retry, self.store, job, late)
             else:
                 await finish(
                     self.store.mark_skipped,

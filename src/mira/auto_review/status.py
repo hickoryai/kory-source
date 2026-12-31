@@ -323,7 +323,8 @@ def _role_status(
             status,
             state="skipped",
             reason=_skip_reason(row),
-            failed_at=_iso(row.finished_at),
+            # A retry that was skipped without a run keeps the time of the last failure.
+            failed_at=_iso(row.output_failed_at or row.finished_at),
             next_step=_NO_ACTION
             if row.error_code == FINAL_REVIEW_POSTED_CODE
             else _RETRY_OR_REQUEST

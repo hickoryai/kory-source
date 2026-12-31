@@ -64,7 +64,11 @@ class QueueActivity:
 
 
 class StatusRow(NamedTuple):
-    """The part of one review round that its status depends on."""
+    """The part of one review round that its status depends on.
+
+    ``status_rows`` builds its SELECT from these names in this order, for current
+    and archived rounds, so a new stored column needs no change there.
+    """
 
     id: str
     pr_number: int
@@ -1566,6 +1570,9 @@ class AutoReviewStore:
             )
             if candidate is None:
                 return None
+            if self.output_retries_ended(candidate):
+                self._skip_ended_retry(candidate)
+                continue
             if keep_gate and candidate.role == "gate":
                 break
             if not self._skip_if_final(candidate):
@@ -1583,6 +1590,32 @@ class AutoReviewStore:
         if not claimed:
             return None
         return self.get(candidate.id)
+
+    def _skip_ended_retry(self, waiting: AutoReviewRequest) -> None:
+        """Skip a retry that came too late, as after a long stop of the service.
+
+        It did not run, so ``output_failed_at`` stays the time of the last failure. A
+        review requested meanwhile has a new window and stays queued.
+        """
+        now = time.time()
+        code = waiting.error_code
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'skipped', error_code = ?, "
+                "error_message = ?, retry_at = 0, finished_at = ?, updated_at = ? "
+                "WHERE id = ? AND state = 'queued' AND output_retry_since < ?",
+                (
+                    code if code in RETRYABLE_SKIP_CODES else REVIEW_OUTPUT_INVALID_CODE,
+                    waiting.error_message or "The time for retries ended.",
+                    now,
+                    now,
+                    waiting.id,
+                    now - OUTPUT_RETRY_WINDOW_SECONDS,
+                ),
+            )
+            skipped = cur.rowcount == 1
+        if skipped:
+            self._log_finished((waiting.id,))
 
     def _close_lost_calls(self, request_id: str) -> None:
         """Close a queued review's calls that nobody holds or no run can take over.
@@ -2309,7 +2342,7 @@ class AutoReviewStore:
             )
 
     def output_retries_ended(self, req: AutoReviewRequest) -> bool:
-        """True when a claimed retry came too late, as after a long stop of the service.
+        """True when a queued retry came too late to run.
 
         A head with a finished review, or one that may be posted, is not a new attempt.
         """
@@ -2317,7 +2350,7 @@ class AutoReviewStore:
             req.output_retry_count
             and not req.retry_result_json
             and not req.verify_pending_post
-            and time.time() > req.output_retry_since + OUTPUT_RETRY_WINDOW_SECONDS
+            and req.output_retry_since < time.time() - OUTPUT_RETRY_WINDOW_SECONDS
         )
 
     def retry_invalid_output(
@@ -2328,7 +2361,9 @@ class AutoReviewStore:
         Later failures of the same review that can clear by themselves use this
         schedule too, so an outage does not end the retries early. ``code`` names this
         failure and must be in ``RETRYABLE_SKIP_CODES``. False when the window has
-        ended and the head is skipped, or when the lease was lost.
+        ended and the head is skipped, or when ``req`` is not the current run.
+        ``verify_pending_post`` stays, because only the next post checks GitHub for a
+        review that an earlier run may have posted.
         """
         now = time.time()
         since = req.output_retry_since or now
@@ -2340,6 +2375,7 @@ class AutoReviewStore:
                 reason,
                 lease_owner=req.lease_owner,
                 unposted_only=True,
+                run_id=req.run_id,
             )
             return False
         with self._cursor() as cur:
@@ -2349,10 +2385,9 @@ class AutoReviewStore:
                 "output_failed_at = ?, "
                 "error_code = ?, error_message = ?, "
                 "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
-                "retry_result_json = '', verify_pending_post = 0, "
-                "post_attempts = 0, post_retry_since = 0, "
+                "retry_result_json = '', post_attempts = 0, post_retry_since = 0, "
                 "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
-                "AND posted_review_id = '' AND lease_owner = ? AND output_retry_count = ?",
+                "AND posted_review_id = '' AND lease_owner = ? AND run_id = ?",
                 (
                     since,
                     now,
@@ -2362,7 +2397,7 @@ class AutoReviewStore:
                     now,
                     req.id,
                     req.lease_owner,
-                    req.output_retry_count,
+                    req.run_id,
                 ),
             )
             queued = cur.rowcount == 1
@@ -2508,8 +2543,12 @@ class AutoReviewStore:
         *,
         lease_owner: str | None = None,
         unposted_only: bool = False,
+        run_id: str | None = None,
     ) -> bool:
-        """Terminal skip. Does not overwrite superseded or posted heads."""
+        """Terminal skip. Does not overwrite superseded or posted heads.
+
+        ``run_id`` limits it to that run, for a caller that may have lost the review.
+        """
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
@@ -2517,8 +2556,18 @@ class AutoReviewStore:
                 "error_code = ?, error_message = ?, lease_owner = '', lease_expires_at = 0, "
                 "retry_at = 0, retry_result_json = '', "
                 "finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
-                "AND lease_owner = COALESCE(?, lease_owner) AND (? = 0 OR posted_review_id = '')",
-                (code, message[:1000], now, now, request_id, lease_owner, int(unposted_only)),
+                "AND lease_owner = COALESCE(?, lease_owner) AND run_id = COALESCE(?, run_id) "
+                "AND (? = 0 OR posted_review_id = '')",
+                (
+                    code,
+                    message[:1000],
+                    now,
+                    now,
+                    request_id,
+                    lease_owner,
+                    run_id,
+                    int(unposted_only),
+                ),
             )
             skipped = cur.rowcount == 1
         if skipped:

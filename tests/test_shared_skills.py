@@ -590,19 +590,38 @@ def test_a_review_that_ended_without_a_result_ends_the_wait(shell, ship):
         line = ship.wait(shell, *args, polls=5)
         assert line.startswith("FEEDBACK review-failed ")
         assert "could not be read" in line and "`@kory-source re-review`" in line
-    assert "ack=2026-01-02T00:00:00Z " in line
+    ack = "-/2026-01-02T00:00:00Z"
+    assert f"ack={ack} " in line
     # The same failure does not end the next wait. A later one does.
-    again = ship.wait(shell, "7", "2026-01-02T00:00:00Z", polls=3)
+    again = ship.wait(shell, "7", ack, polls=3)
     assert again.startswith("FEEDBACK none ") and "could not be read" in again
-    assert "review-failed" in ship.wait(shell, "7", "2026-01-01T00:00:00Z", polls=3)
+    assert f"ack={ack} " in again
+    assert "review-failed" in ship.wait(shell, "7", "-/2026-01-01T00:00:00Z", polls=3)
+    for bad in ("-/", "-/later", "later/2026-01-02T00:00:00Z"):
+        assert ship.wait(shell, "7", bad).startswith("FEEDBACK error bad-since ")
     # The failure is handled, so also an old head is not told to request a review again.
     ship.state["committed"] = "2026-01-01T00:00:00Z"
     ship.state["checks"] = []
-    old = ship.wait(shell, "7", "2026-01-02T00:00:00Z", polls=3)
-    assert old.startswith("FEEDBACK none ") and "re-review" not in old
+    for runs in ([_check()], [_check(conclusion=None)], []):  # also while the request runs
+        ship.state["runs"] = runs
+        old = ship.wait(shell, "7", ack, polls=3)
+        assert old.startswith("FEEDBACK none ") and "re-review" not in old
+    ship.state["runs"] = [_check(completed_at="2026-01-03T00:00:00Z")]
+    assert "ack=-/2026-01-03T00:00:00Z " in ship.wait(shell, "7", ack, polls=3)
+    ship.state["runs"] = [_check()]
     # One poll can still see the check from before a request.
     ship.state["committed"] = "2999-01-01T00:00:00Z"
     assert ship.wait(shell).startswith("FEEDBACK none ")
+
+
+def test_an_ack_for_findings_does_not_hide_a_failed_review(shell, ship):
+    ship.state["runs"] = [_check()]
+    findings = "2026-01-03T00:00:00Z"  # later than the failure
+    line = ship.wait(shell, "7", findings, polls=3)
+    assert line.startswith("FEEDBACK review-failed ")
+    ack = line.split("ack=")[1].split()[0]
+    assert ack == f"{findings}/2026-01-02T00:00:00Z"
+    assert ship.wait(shell, "7", ack, polls=3).startswith("FEEDBACK none ")
 
 
 def test_only_a_failed_review_of_the_app_ends_the_wait(shell, ship):
@@ -619,7 +638,8 @@ def test_only_a_failed_review_of_the_app_ends_the_wait(shell, ship):
         ship.state["runs"] = runs
         assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory "), runs
     ship.state["runs"], ship.state["fail"] = [_check()], ["runs"]
-    ship.state["runs"] = "not a list"
+    assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory ")
+    ship.state["runs"], ship.state["fail"] = "not a list", []
     assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory ")
 
 

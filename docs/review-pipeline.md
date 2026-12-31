@@ -116,7 +116,7 @@ again by itself:
   every time has a cause that retries do not fix, so someone should read the logs.
 - **Sooner.** A requested review starts the waiting retry now and allows 24 more hours.
 - **Posting.** A finished review that GitHub does not accept yet is not one of these
-  retries. It keeps its own schedule.
+  retries. It keeps its own schedule, also when a run passes its deadline.
 
 The gate never passes without a posted review. The late review alert keeps counting
 while a commit waits for a retry.

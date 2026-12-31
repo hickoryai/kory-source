@@ -24,7 +24,9 @@
 #                  one second.
 # The `Kory Source review` check says when a review failed without a result. While
 # this head has no gate review, that ends the wait too, once for each failure: pass
-# the verdict's `ack=` and the same failure does not end the next wait.
+# the verdict's `ack=` and the same failure does not end the next wait. That ack is
+# `<Warning time or ->/<failure time>`, because a handled Warning says nothing about a
+# failed review. Pass it on as it is.
 #
 # Once it starts to poll it exits 0 with one `FEEDBACK …` line in every case,
 # including "nothing yet". A failed setup exits 1 with the reason on stderr.
@@ -71,10 +73,22 @@ for helper in kory_head_review.py kory_source_ship_outage.py; do
   [ -r "$support/$helper" ] || { echo "Missing ship-pr helper: $helper" >&2; exit 1; }
 done
 
-if [ -n "$SINCE" ] && ! [[ "$SINCE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|\+00:00)$ ]]; then
-  echo "FEEDBACK error bad-since pr=$PR — ack timestamp must be UTC YYYY-MM-DDTHH:MM:SSZ"
-  exit 0
-fi
+# The failed review that an earlier verdict reported, apart from the Warnings.
+FAILED_SINCE=""
+case "$SINCE" in
+  */*)
+    FAILED_SINCE="${SINCE#*/}"
+    SINCE="${SINCE%%/*}"
+    [ "$SINCE" != - ] || SINCE=""
+    [ -n "$FAILED_SINCE" ] || FAILED_SINCE=invalid
+    ;;
+esac
+for since in "$SINCE" "$FAILED_SINCE"; do
+  if [ -n "$since" ] && ! [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|\+00:00)$ ]]; then
+    echo "FEEDBACK error bad-since pr=$PR — ack timestamp must be UTC YYYY-MM-DDTHH:MM:SSZ"
+    exit 0
+  fi
+done
 
 # "<state> <headSha> <isDraft>", or nothing when unreadable.
 pr_head() {
@@ -169,8 +183,9 @@ PY
 # Prints nothing when there is no such check or it cannot be read. It only adds to
 # the review reads, so a failed read is not an error.
 review_check() {
-  gh api "repos/$REPO/commits/$1/check-runs?check_name=Kory%20Source%20review&per_page=100" 2>/dev/null |
-    python3 -I -c "$REVIEW_CHECK_PY" "$PR" 2>/dev/null || true
+  local runs
+  runs="$(gh api "repos/$REPO/commits/$1/check-runs?check_name=Kory%20Source%20review&per_page=100" 2>/dev/null)" || return 0
+  printf '%s' "$runs" | python3 -I -c "$REVIEW_CHECK_PY" "$PR" 2>/dev/null || true
 }
 
 # $1: a pr_head answer. A merged or closed PR has nothing left to wait for.
@@ -287,7 +302,9 @@ while :; do
   state="sha=$short ci=${ci:-unreadable} kory_head=$kory_head kory_blockers=$kory_blockers kory_warnings=$kory_warnings"
   # The newest Blocker or Warning time. Without it, the restart this verdict
   # asks for would wake on the same Warning again.
-  [ -z "$kory_ack" ] || state="$state ack=$kory_ack"
+  ack="$kory_ack"
+  [ -z "$FAILED_SINCE" ] || ack="${ack:-${SINCE:--}}/$FAILED_SINCE"
+  [ -z "$ack" ] || state="$state ack=$ack"
 
   if [ "$ci" = failure ]; then
     also=""
@@ -364,16 +381,15 @@ while :; do
   # A failed review can need someone to act, also when Kory Source retries it later. Two
   # polls in a row must say so, because the check of a review requested just now can be seconds old.
   # This is after the outage waiver, which a check from before the outage must not stop.
-  review="" failed_at="" acked_failure=0
+  review="" failed_at=""
   [ "$kory_head" != absent ] || review="$(review_check "$full")"
   case "$review" in
     failed*)
       failed_at="$(printf '%s' "$review" | cut -d' ' -f2)"
       review="$(printf '%s' "$review" | cut -d' ' -f3-)"
       # Both are UTC in one format, so text order is time order.
-      if [ -n "$SINCE" ] && ! [[ "${failed_at%Z}" > "${SINCE:0:19}" ]]; then
+      if [ -n "$FAILED_SINCE" ] && ! [[ "${failed_at%Z}" > "${FAILED_SINCE:0:19}" ]]; then
         review_failures=0
-        acked_failure=1
         review="open $review"
       else
         review_failures=$((review_failures + 1))
@@ -382,7 +398,10 @@ while :; do
     *) review_failures=0 ;;
   esac
   if [ "$review_failures" -ge 2 ]; then
-    [ "$failed_at" = - ] || state="${state%% ack=*} ack=$failed_at"
+    if [ "$failed_at" != - ]; then
+      ack="${kory_ack:-$SINCE}"
+      state="${state%% ack=*} ack=${ack:--}/$failed_at"
+    fi
     echo "FEEDBACK review-failed $state — $review Request the review once for this head, with request_review or a PR comment that says only \`@kory-source re-review\`, then call again with the ack. If it was requested before and failed again, report the reason instead: the cause can be permanent. Never push to get a review."
     exit 0
   fi
@@ -394,8 +413,9 @@ while :; do
   remaining=$((deadline - $(date +%s)))
   if [ "$remaining" -le 0 ] || { [ "$MAX_POLLS" -gt 0 ] && [ "$polls" -ge "$MAX_POLLS" ]; }; then
     # The 30 minutes have passed and the gate review is still absent.
-    # An ack says that the failure it covers is handled, so nothing asks for a review again.
-    if [ "$acked_failure" = 0 ] && [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
+    # An acked failure had its one request for this head. That holds while the requested
+    # review runs, so nothing asks for a review again.
+    if [ -z "$FAILED_SINCE" ] && [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
       note="Kory has not reviewed this head. The ship keeps waiting and does not merge. Request the review with request_review or a PR comment that says only \`@kory-source re-review\`; never push to get one."
       if [ "$ci" = success ]; then
         echo "FEEDBACK waiting-for-kory $state — $note Call again to keep waiting.$review_note"

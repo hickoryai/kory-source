@@ -205,10 +205,17 @@ async def test_a_closed_pull_request_ends_the_retries(line):
 
 async def test_a_retry_claimed_after_the_last_day_does_not_run(line):
     await line.run()
-    line.now += OUTPUT_RETRY_WINDOW_SECONDS + 1
-    row = await line.run(ReviewResult())
+    line.now = (await line.run()).retry_at
+    failure = check_payload("example", "project", line.status())
+    line.now += OUTPUT_RETRY_WINDOW_SECONDS
+    assert line.claim() is None
+    row = line.store.get(line.first.id)
     assert (row.state, row.error_code) == ("skipped", REVIEW_OUTPUT_INVALID_CODE)
-    assert len(line.lines) == 1
+    # It did not run, so the check still shows the last failure and not a new one.
+    after = check_payload("example", "project", line.status())
+    assert after["conclusion"] == "action_required"
+    assert after["completed_at"] == failure["completed_at"]
+    assert len(line.lines) == 2
     line.writer.post_review.assert_not_called()
 
 
@@ -272,16 +279,74 @@ async def test_unreadable_github_does_not_end_the_retries(line):
         line.now = row.retry_at
 
 
-async def test_a_run_past_its_deadline_does_not_end_the_retries(line, monkeypatch):
+async def test_github_setup_that_fails_does_not_end_the_retries(line):
     await line.run()
     job = line.claim()
-    executor = AutoReviewExecutor(line.store, AsyncMock())
-    executor.worker_id = "worker"
-    monkeypatch.setattr(
-        "mira.auto_review.runner.execute_request", AsyncMock(side_effect=TimeoutError)
-    )
-    await executor._run(job)
+    await execute_request(line.store, job, AsyncMock(side_effect=httpx.ConnectError("no route")))
     row = line.store.get(job.id)
+    assert (row.state, row.error_code) == ("queued", "github_unavailable")
+    assert row.retry_at - line.now == 120
+
+
+@pytest.fixture
+def run_late(line, monkeypatch):
+    """Run a claimed review that passes its deadline."""
+
+    async def run(job):
+        executor = AutoReviewExecutor(line.store, AsyncMock())
+        executor.worker_id = "worker"
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "mira.auto_review.runner.execute_request", AsyncMock(side_effect=TimeoutError)
+            )
+            await executor._run(job)
+        return line.store.get(job.id)
+
+    return run
+
+
+async def test_a_finished_review_survives_a_late_post(line, run_late):
+    await line.run()
+    line.writer.post_review.side_effect = httpx.ConnectError("no route")
+    saved = await line.run(ReviewResult())
+    assert saved.retry_result_json
+    line.now = saved.retry_at
+    row = await run_late(line.claim())
+    assert (row.state, row.retry_result_json) == ("queued", saved.retry_result_json)
+    line.now = row.retry_at
+    line.writer.post_review.side_effect = None
+    assert (await line.run()).state == "posted"
+    assert len(line.lines) == 2
+
+
+async def test_a_post_with_an_unknown_outcome_is_still_checked(line, run_late, monkeypatch):
+    await line.run()
+    job = line.claim()
+    with line.store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET posted_review_id = 'pending' WHERE id = ?", (job.id,)
+        )
+    row = await run_late(job)
+    assert (row.state, row.posted_review_id) == ("running", "pending")
+    line.now += 61
+    line.store.interrupt_expired(line.now)
+    # Later failures keep the mark, so the next post looks for the earlier one first.
+    row = await run_late(line.claim())
+    assert (row.state, row.verify_pending_post) == ("queued", 1)
+    line.now = row.retry_at
+    row = await line.run()
+    assert (row.state, row.verify_pending_post) == ("queued", 1)
+    line.now = row.retry_at
+    found = AsyncMock(return_value=17)
+    monkeypatch.setattr("mira.auto_review.poster.find_posted_review", found)
+    assert (await line.run(ReviewResult())).state == "posted"
+    assert found.await_args.kwargs["required"] is True
+    line.writer.post_review.assert_not_called()
+
+
+async def test_a_run_past_its_deadline_does_not_end_the_retries(line, run_late):
+    await line.run()
+    row = await run_late(line.claim())
     assert (row.state, row.output_retry_count) == ("queued", 2)
     assert line.status().reason.startswith("The review did not finish in time.")
 
@@ -304,6 +369,40 @@ def test_a_lost_lease_changes_nothing(line):
     job = line.claim()
     assert not line.store.retry_invalid_output(replace(job, lease_owner="other"), "late")
     assert line.store.get(job.id).state == "running"
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_an_earlier_run_cannot_change_the_next_one(line, ended):
+    await line.run()
+    old = line.claim()
+    line.now += 61
+    line.store.interrupt_expired(line.now)
+    current = line.claim()
+    assert (current.lease_owner, current.output_retry_count) == (
+        old.lease_owner,
+        old.output_retry_count,
+    )
+    if ended:
+        line.now += OUTPUT_RETRY_WINDOW_SECONDS
+    assert not line.store.retry_invalid_output(old, "late")
+    assert line.store.get(old.id) == current
+
+
+async def test_the_status_reads_the_retry_of_current_and_archived_rounds(line):
+    await line.run()
+    waiting = await line.run()
+    (row,) = line.store.status_rows("github", "example", "project", [1])
+    expected = (2, waiting.output_failed_at, waiting.retry_at)
+    assert (row.output_retry_count, row.output_failed_at, row.retry_at) == expected
+    assert (row.archived, row.waiting_for_room, row.seat_error) == (0, 0, "")
+    line.now = waiting.retry_at
+    while (row := await line.run()).state == "queued":
+        line.now = row.retry_at
+    line.request("again")
+    rows = line.store.status_rows("github", "example", "project", [1])
+    counts = {row.archived: (row.output_retry_count, row.output_failed_at) for row in rows}
+    assert counts[0] == (0, 0)
+    assert counts[1][0] > 2 and counts[1][1] == 0
 
 
 def test_the_other_gate_model_goes_first_and_grok_stays_last():

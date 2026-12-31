@@ -47,7 +47,8 @@ The default budget is 30 minutes. A number as the second argument changes it:
 `<pr> 540 <ack>`. When a verdict names more than one event, read all of them. When you
 restart on the same head after handling the events, pass the verdict's `ack=` if it
 supplied one, so the same Warning does not wake you again. A Blocker still does. Leave
-the ack out after a new push.
+the ack out after a new push. The ack can hold two times, one for Warnings and one for a
+failed review. Pass it exactly as printed.
 
 ## The verdict line
 
