@@ -234,7 +234,8 @@ export class ZoomController {
     if (resized) this.poses.clear()
     this.W = W
     this.H = H
-    const full = this.pose(this.canvasLevel).height
+    // An open ticket's page covers the slot, so it takes none of its room.
+    const full = this.atItem && this.depth === this.level ? H : this.pose(this.canvasLevel).height
     if (resized || full !== this.full) {
       this.full = full
       // A very tall stage draws at a lower density rather than not at all.
@@ -271,10 +272,8 @@ export class ZoomController {
       return panel ? again({ id, at: panelTop(panel), panel }) : null
     }
     const copies = P.boxes.filter((b) => b.item.key === key)
-    // The open group holds one copy, whichever level the pick was made on.
-    const leaf = !this.graph.nodes.get(P.focus)!.children.length
-    // A proposal's real ticket can sit in another group than its box did.
-    const box = copies.find((b) => b.panel === hit?.box?.panel) ?? (leaf || id !== this.selected.id ? copies[0] : undefined)
+    // A ticket can have moved to another group, and a proposal's real one can sit elsewhere.
+    const box = copies.find((b) => b.panel === hit?.box?.panel) ?? copies[0]
     return box ? again(boxHit(P, box)) : null
   }
 

@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { ZoomController } from "@/components/plan-zoom/controller"
+import { ZoomController } from "@/components/plan-zoom/controller"
 import { makePose, SLOT_GAP, stageHeight } from "@/components/plan-zoom/layout"
 import { countStates, heldId, itemsOf } from "@/components/plan-zoom/model"
 import { PlanZoom, type PlanZoomProps } from "@/components/plan-zoom/plan-zoom"
@@ -235,7 +235,7 @@ describe("a proposed ticket", () => {
   it("names several unwritten boxes of a panel in one label", () => {
     const many = [3, 4, 5].map((n) => ({ id: `p${n}`, place: "lend", title: `Shelf ${n}`, ticket: `LB-${n}` }))
     const { container } = mount({ proposed: [...many, { id: "n", place: "lend", title: "Later" }] })
-    expect(chips(container)).toEqual(["New · Filed LB-3, LB-4, LB-5"])
+    expect(chips(container)).toEqual(["New · Filed LB-5, LB-4, LB-3"])
   })
 
   it("keeps its chip on the filed ticket when its place is gone from a new read", () => {
@@ -302,6 +302,56 @@ describe("a proposed ticket", () => {
   it("lets a later entry take a filed key that an entry with no place could not", () => {
     const graph = withProposed(library(), [{ ...ask, id: "a", place: "gone", ticket: "LB-3" }, { ...ask, id: "b", ticket: "LB-3" }])
     expect(graph.items.get("new:b")!.proposed).toBe("filed")
+  })
+
+  it("takes a read ticket by its key where its name differs", () => {
+    const graph = library()
+    graph.items.set("LB-1", { ...graph.items.get("LB-1")!, name: "Shelf labels" })
+    const filedAs = withProposed(graph, [{ ...ask, ticket: "LB-1" }])
+    expect(filedAs.items.size).toBe(2)
+    const pose = makePose(filedAs, "r", 960, 600, false, (s) => s.length * 6)
+    expect(pose.tags.flatMap((t) => t.lines).join(" ")).toContain("Filed LB-1")
+  })
+
+  it("writes over nothing that was read", () => {
+    const graph = library()
+    graph.items.set("new:atlas", item("new:atlas", "A real ticket"))
+    graph.nodes.set(newWorkId("lend"), node(newWorkId("lend"), "A real group", "lend", [], []))
+    const out = withProposed(graph, [{ ...ask, place: "lend" }])
+    expect(out.items.get("new:atlas")!.title).toBe("A real ticket")
+    expect(out.nodes.get(newWorkId("lend"))!.title).toBe("A real group")
+    expect([...out.items.values()].filter((t) => t.proposed === "new")).toHaveLength(1)
+    expect([...out.nodes.values()].filter((n) => n.title === "New Work")).toHaveLength(1)
+  })
+
+  it.each([
+    [390, 1],
+    [960, 12],
+  ])("writes every filed key in full, on a %d wide stage", (width, count) => {
+    const keys = Array.from({ length: count }, (_, i) => `LONGTEAMNAME-${100_000 + i}`)
+    const graph = withProposed(library(), keys.map((ticket, i) => ({ id: `${i}`, place: "shelve", title: ticket, ticket })))
+    const measure = (s: string) => s.length * 6
+    for (const focus of ["r", "shelve"]) {
+      const pose = makePose(graph, focus, width, stageHeight(graph, focus, width, 520, width < 660), width < 660, measure)
+      const said = pose.tags.flatMap((t) => t.lines).join("")
+      for (const key of keys) expect(said.replaceAll(" ", "")).toContain(key)
+      for (const t of pose.tags) for (const line of t.lines) expect(measure(line) + 10).toBeLessThanOrEqual(t.w)
+    }
+  })
+
+  it("keeps the pick on a ticket a new read moved to another panel", () => {
+    let picked: string | undefined
+    const stage = document.createElement("div")
+    const canvas = document.createElement("canvas")
+    stage.append(canvas)
+    const zoom = new ZoomController(canvas, stage, library(), (v) => { picked = v.selected?.id }, () => {})
+    zoom.resize()
+    const box = makePose(library(), "r", 960, 520, false, (s, size) => s.length * size * 0.55).boxes.find((b) => b.item.key === "LB-1")!
+    // A box this small is picked through its group, so the pick is set as a tap on it would.
+    Object.assign(zoom, { selected: { id: "t:LB-1", at: [box.x, box.y], hit: { id: "t:LB-1", at: [box.x, box.y], box } } })
+    zoom.setGraph(library({ moved: true }))
+    expect(picked).toBe("t:LB-1")
+    zoom.destroy()
   })
 
   it("takes no ticket for a proposal that has no id to match", () => {
@@ -383,6 +433,19 @@ describe("a slot during a zoom", () => {
     expect(box().style.visibility).toBe("hidden")
     expect(box().style.width).toBe(width)
     expect(width).not.toBe("280px")
+  })
+})
+
+describe("an open ticket with a slot above it", () => {
+  it("has a page of the ordinary height", () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(300)
+    const { container, steer } = mount({ start: "shelve", slot: { place: "shelve", content: "Card" } })
+    const height = () => parseFloat(container.querySelector("canvas")!.style.height)
+    const grown = height()
+    steer((c) => c.travel("t:LB-1"))
+    expect(grown - height()).toBe(300 + SLOT_GAP * 2)
+    steer((c) => c.travel("shelve"))
+    expect(height()).toBe(grown)
   })
 })
 

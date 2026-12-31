@@ -5,6 +5,12 @@ import type { ProposedTicket, ZoomGraph, ZoomNode } from "./types"
 /** The group a proposed ticket sits in where the place holds groups, not tickets. */
 export const newWorkId = (place: string) => `g:${place}|new`
 
+/** `id`, or one like it that `taken` does not hold: nothing read is ever written over. */
+function unused(id: string, taken: ReadonlyMap<string, unknown>): string {
+  while (taken.has(id)) id += "'"
+  return id
+}
+
 export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): ZoomGraph {
   if (!proposed.length) return graph
   const nodes = new Map(graph.nodes)
@@ -22,19 +28,19 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
     // One box for a filed ticket, however often the host lists it. Only a drawn one takes the key.
     if (p.ticket && keys.has(p.ticket)) return
     // Only a place of the given set, or its New Work group, which stands for it.
-    const source = graph.nodes.get(p.place) ?? [...graph.nodes.values()].find((n) => newWorkId(n.id) === p.place)
+    const source = graph.nodes.get(p.place) ?? [...graph.nodes.values()].find((n) => unused(newWorkId(n.id), graph.nodes) === p.place)
     // Once a read holds the filed ticket, that box carries the chip, wherever it now sits.
     const under = source ? itemsOf(graph, source) : []
-    const read = p.ticket ? [...under, ...graph.items.values()].find((t) => t.name === p.ticket) : undefined
+    const read = p.ticket ? (graph.items.get(p.ticket) ?? [...under, ...graph.items.values()].find((t) => t.name === p.ticket)) : undefined
     if (read) {
       keys.add(p.ticket!)
-      items.set(read.key, { ...read, proposed: "filed", proposalId: p.id })
+      items.set(read.key, { ...read, proposed: "filed", filedKey: p.ticket, proposalId: p.id })
       return
     }
     if (!source) return
     if (p.ticket) keys.add(p.ticket)
     let place = nodes.get(source.id)!
-    const key = `new:${p.id}`
+    const key = unused(`new:${p.id}`, graph.items)
     items.set(key, {
       key,
       name: p.ticket ?? "New",
@@ -45,11 +51,12 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
       decisionIds: [],
       links: [],
       proposed: p.ticket ? "filed" : "new",
+      filedKey: p.ticket,
       proposalId: p.id,
       noPage: true,
     })
     if (place.children.length) {
-      const id = newWorkId(place.id)
+      const id = unused(newWorkId(place.id), graph.nodes)
       if (!nodes.has(id)) {
         nodes.set(place.id, { ...place, children: [...place.children, id] })
         const level = graph.levels.some((l) => l.key === "group") ? "group" : place.level

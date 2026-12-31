@@ -98,7 +98,7 @@ export const itemKeyOf = (id: string) => (id.startsWith("t:") ? id.slice(2) : nu
 export function heldId(graph: ZoomGraph, id: string): string {
   const key = itemKeyOf(id)
   if (key === null || graph.items.has(key)) return id
-  const found = [...graph.items.values()].find((t) => (t.proposed === "filed" && t.name === key) || (t.proposalId !== undefined && `new:${t.proposalId}` === key))
+  const found = [...graph.items.values()].find((t) => (t.proposed === "filed" && (t.filedKey === key || t.name === key)) || (t.proposalId !== undefined && `new:${t.proposalId}` === key))
   return found ? itemId(found.key) : id
 }
 
