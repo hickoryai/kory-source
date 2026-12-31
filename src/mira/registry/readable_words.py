@@ -56,6 +56,8 @@ KEPT_OWN = 20_000
 _WARM_BATCH = 500
 # The longest that ``warm`` waits for lookups in each batch, so it ends however many run.
 _GIVE_WAY_SECONDS = 2.0
+# How often a pass that waits for lookups looks whether it was told to end.
+_STOP_CHECK_SECONDS = 0.05
 # A search that checks at least this many decisions reads their stamps beside other rows,
 # in two halves, and also the texts of those with no kept answer if they are as many. For
 # fewer that takes longer than it saves.
@@ -120,17 +122,23 @@ class _Lookups:
                 if not self._running:
                     self._none_runs.notify_all()
 
-    def wait(self, seconds: float) -> float:
+    def wait(self, seconds: float, stop: threading.Event | None = None) -> float:
         """Wait until none runs, at most ``seconds``. Returns what is left of them.
 
-        One that began before this thread woke up counts as well.
+        One that began before this thread woke up counts as well. Once ``stop`` is set
+        nothing is left, so the caller waits no more.
         """
         if seconds <= 0 or not self._running:
             return seconds
-        began = time.monotonic()
+        until = time.monotonic() + seconds
         with self._none_runs:
-            self._none_runs.wait_for(lambda: not self._running, seconds)
-        return max(0.0, seconds - (time.monotonic() - began))
+            while self._running and (left := until - time.monotonic()) > 0:
+                if stop is not None:
+                    if stop.is_set():
+                        return 0.0
+                    left = min(left, _STOP_CHECK_SECONDS)
+                self._none_runs.wait(left)
+        return max(0.0, until - time.monotonic())
 
 
 LOOKUPS = _Lookups()
@@ -162,9 +170,10 @@ class Reader:
         self._ahead: _Ahead | None = None
         # Seconds that this reader may still wait for lookups. Only ``warm`` has any.
         self.patience = 0.0
+        self.stop: threading.Event | None = None
 
     def _give_way(self) -> None:
-        self.patience = LOOKUPS.wait(self.patience)
+        self.patience = LOOKUPS.wait(self.patience, self.stop)
 
     def ahead(self, ids: list[str], side: SideReads) -> None:
         """Begin to read what ``words`` needs for ``ids``, in the open snapshot.
@@ -471,9 +480,9 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
         return known
 
     for start in range(0, len(ids), _WARM_BATCH):
+        patience = LOOKUPS.wait(_GIVE_WAY_SECONDS, stop)
         if stop is not None and stop.is_set():
             return
-        patience = LOOKUPS.wait(_GIVE_WAY_SECONDS)
         began, used = time.monotonic(), time.thread_time()
         with db.reader() as reader, _uncompiled(reader):
             # The answers say which private wording they are from, and a search
@@ -482,7 +491,7 @@ def warm(db: Any, stop: threading.Event | None = None) -> None:
                 runs = _wording.hand_index(reader, _wording.NOBODY)
             batch = ids[start : start + _WARM_BATCH]
             pass_reader = Reader(reader, _wording.NOBODY, runs)
-            pass_reader.patience = patience
+            pass_reader.patience, pass_reader.stop = patience, stop
             pass_reader.prepare(batch, runs_of)
         used = time.thread_time() - used
         time.sleep(max(0.0, 2 * used - (time.monotonic() - began)))

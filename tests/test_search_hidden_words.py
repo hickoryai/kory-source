@@ -8,6 +8,7 @@ is a leak. Every person and phrase here is synthetic.
 from __future__ import annotations
 
 import asyncio
+import queue
 import random
 import threading
 import time
@@ -500,25 +501,28 @@ def lookup_beside_the_startup_pass(reg, monkeypatch, tool: str) -> tuple[int, th
     """How many decisions the pass checked before it ended or waited for one ``tool`` call."""
     seen, waits = checks(monkeypatch), threading.Event()
     startup = threading.Thread(target=readable_words.warm, args=(reg.db,), daemon=True)
+    at_wait: list[int] = []
     during = []
     lookups = readable_words.LOOKUPS
     wait = lookups.wait
 
-    def noted(seconds):
+    def noted(seconds, stop=None):
         if seconds > 0 and lookups._running:
+            at_wait.append(len(seen))
             waits.set()
-        return wait(seconds)
+        return wait(seconds, stop)
 
-    def settled():
+    def settled() -> int:
         until = time.monotonic() + 20
         while startup.is_alive() and not waits.is_set():
             assert time.monotonic() < until
             time.sleep(0.005)
+        # As it was when the pass came to wait, however late this thread sees that.
+        return at_wait[0] if at_wait else len(seen)
 
     async def search(*_args, **_kwargs):
         startup.start()
-        await asyncio.to_thread(settled)
-        during.append(len(seen))
+        during.append(await asyncio.to_thread(settled))
 
     monkeypatch.setattr(lookups, "wait", noted)
     monkeypatch.setattr(mcp, "_bounded_decision_search", search)
@@ -568,22 +572,52 @@ def test_a_lookup_that_fails_no_longer_holds_up_the_startup_pass():
     assert readable_words.LOOKUPS.wait(5.0) == 5.0
 
 
-def test_the_startup_pass_stays_stopped_when_the_next_lookup_begins_at_once():
+def test_the_startup_pass_stays_stopped_when_the_next_lookup_begins_at_once(monkeypatch):
     lookups = readable_words._Lookups()
     first, second = lookups.running(), lookups.running()
+    waits: queue.Queue[None] = queue.Queue()
+    wait = lookups._none_runs.wait
+
+    def noted(timeout=None):
+        waits.put(None)
+        return wait(timeout)
+
+    monkeypatch.setattr(lookups._none_runs, "wait", noted)
     first.__enter__()
     with ThreadPoolExecutor(1) as pool:
-        left = pool.submit(lookups.wait, 0.5)
-        until = time.monotonic() + 20
-        while not lookups._none_runs._waiters:
-            assert time.monotonic() < until
-            time.sleep(0.001)
-        with lookups._none_runs:  # so the waiting thread cannot wake up in between
-            first.__exit__(None, None, None)
-            second.__enter__()
-        assert left.result(20) == 0.0
-    second.__exit__(None, None, None)
-    assert lookups.wait(5.0) == 5.0
+        left = pool.submit(lookups.wait, 60.0)
+        try:
+            waits.get(timeout=20)
+            with lookups._none_runs:  # so the waiting thread cannot wake up in between
+                first.__exit__(None, None, None)
+                second.__enter__()
+            waits.get(timeout=20)  # it woke up, saw the second and waits again
+            assert not left.done()
+        finally:
+            second.__exit__(None, None, None)
+        assert left.result(20) > 0
+
+
+def test_a_startup_pass_told_to_end_does_not_wait_for_a_lookup(make, monkeypatch):
+    reg = make([("Gauge A", "Plain.")])
+    seen = checks(monkeypatch)
+    monkeypatch.setattr(readable_words, "_GIVE_WAY_SECONDS", 60.0)
+    stop, waits = threading.Event(), threading.Event()
+    wait = readable_words.LOOKUPS.wait
+
+    def noted(seconds, stop=None):
+        waits.set()
+        return wait(seconds, stop)
+
+    monkeypatch.setattr(readable_words.LOOKUPS, "wait", noted)
+    startup = threading.Thread(target=readable_words.warm, args=(reg.db, stop), daemon=True)
+    with readable_words.LOOKUPS.running():
+        startup.start()
+        assert waits.wait(20)
+        stop.set()
+        startup.join(20)
+        assert not startup.is_alive()
+    assert not seen
 
 
 @pytest.mark.parametrize("beside_save", [True, False])
