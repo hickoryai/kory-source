@@ -115,13 +115,25 @@ export interface MapRead {
   milestones: (roadmap: string) => Promise<{ roadmap: { key: string }; milestones: RoadmapMilestone[] }>
 }
 
+/** The words of a reject reason: an object's `message` when it is text, or a bare value as a string. */
+function words(reason: unknown): string {
+  // Reading it can throw: a getter on the host's object, or a value with no string form.
+  try {
+    if ((typeof reason !== "object" && typeof reason !== "function") || reason === null) return String(reason ?? "")
+    const { message } = reason as { message?: unknown }
+    return typeof message === "string" ? message : ""
+  } catch {
+    return ""
+  }
+}
+
 /** A host may reject with anything. The views show an error's message, so each failure becomes one. */
 export function withErrors(read: MapRead): MapRead {
   // A view hides an error with no words, so there are always some.
   const failed = (reason: unknown): never => {
-    if (reason instanceof Error && reason.message.trim()) throw reason
-    const message = typeof reason === "object" && reason !== null ? (reason as { message?: unknown }).message : reason
-    throw new Error(typeof message !== "object" && String(message ?? "").trim() ? String(message) : "The read failed.")
+    // Always a new Error: a host's own may answer otherwise the next time it is asked.
+    const message = words(reason)
+    throw new Error(message.trim() ? message : "The read failed.")
   }
   const guard =
     <A extends unknown[], T>(call: (...args: A) => Promise<T>) =>

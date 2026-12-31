@@ -16,6 +16,42 @@ beforeAll(() => {
   execFileSync("node", [path.join(here, "build.mjs")], { stdio: "pipe", env: { ...process.env, NODE_ENV: "production" } })
 }, 180_000)
 
+/** What is wrong with a stylesheet's animations, as lines that name each one. */
+function animationFaults(sheet) {
+  const frames = []
+  sheet.walkAtRules(/keyframes$/, (rule) => frames.push(unquoted(rule.params)))
+  const declarations = []
+  sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => declarations.push(d))
+  const uses = declarations.map((d) => d.value)
+  const faults = frames.filter((name) => !name.startsWith("kory-map-")).map((name) => `${name} is not the map's own`)
+  for (const name of frames.map((frame) => frame.replace(/^kory-map-/, "")))
+    if (uses.some((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value))) faults.push(`${name} is used bare`)
+  const used = new Set(declarations.flatMap(animationNames))
+  for (const name of used) if (!frames.includes(name)) faults.push(`${name} has no @keyframes`)
+  for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) if (!used.has(name)) faults.push(`${name} is not used`)
+  return faults
+}
+
+/** Words that name no animation in any declaration, and those that only the shorthand adds. */
+const ANY = "inherit initial none revert revert-layer unset".split(" ")
+const SHORTHAND = "alternate alternate-reverse backwards both ease ease-in ease-in-out ease-out forwards infinite linear normal paused reverse running step-end step-start".split(" ")
+
+const unquoted = (word) => word.replace(/^(["'])(.*)\1$/, "$2")
+
+/** The animations a declaration names: in its own value and in the fallbacks of its `var()`s. */
+function animationNames({ prop, value }) {
+  let rest = value
+  // Innermost first. `var()` leaves its fallback; any other function names no animation.
+  for (let last; last !== rest; )
+    [last, rest] = [rest, rest.replace(/([\w-]+)\(([^()]*)\)/g, (_, name, inside) => (name === "var" && inside.includes(",") ? ` ${inside.slice(inside.indexOf(",") + 1)} ` : " "))]
+  const skipped = new Set(prop === "animation-name" ? ANY : [...ANY, ...SHORTHAND])
+  return rest
+    .split(/[\s,]+/)
+    .filter((word) => !skipped.has(word))
+    .map(unquoted)
+    .filter((word) => /^-?[a-z_][\w-]*$/i.test(word))
+}
+
 describe("@kory-source/map", () => {
   it("is packed for a host to install", () => {
     expect(existsSync(path.join(here, "kory-source-map-0.1.0.tgz"))).toBe(true)
@@ -45,16 +81,30 @@ describe("@kory-source/map", () => {
   })
 
   it("keeps its animations apart from the host's", () => {
+    expect(animationFaults(postcss.parse(text("map.css")))).toEqual([])
+  })
+
+  it("notices an animation whose definition is gone", () => {
     const sheet = postcss.parse(text("map.css"))
-    const frames = []
-    sheet.walkAtRules(/keyframes$/, (rule) => frames.push(rule.params))
-    expect(frames.length).toBeGreaterThan(0)
-    for (const name of frames) expect(name).toMatch(/^kory-map-/)
-    const bare = frames.map((name) => name.slice("kory-map-".length))
-    const uses = []
-    sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => uses.push(d.value))
-    for (const name of bare) expect(uses.filter((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value)), name).toEqual([])
-    for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) expect(uses.some((value) => value.includes(name)), name).toBe(true)
+    const names = []
+    sheet.walkAtRules(/keyframes$/, (rule) => names.push(rule.params))
+    for (const name of names) {
+      const without = sheet.clone()
+      without.walkAtRules(/keyframes$/, (rule) => {
+        if (rule.params === name) rule.remove()
+      })
+      expect(animationFaults(without).join("\n"), name).toContain(name)
+    }
+  })
+
+  it.each([
+    ["in a var() fallback", "animation: 1s var(--missing, kory-map-late)", "kory-map-late"],
+    ["in a nested var() fallback", "animation: 1s var(--a, var(--b, kory-map-late))", "kory-map-late"],
+    ["in quotes", 'animation-name: "kory-map-late"', "kory-map-late"],
+    ["spelled like a shorthand keyword", "animation-name: linear", "linear"],
+  ])("notices an undefined animation named %s", (_, declaration, name) => {
+    const sheet = postcss.parse(`${text("map.css")}\n.kory-map .late { ${declaration} }`)
+    expect(animationFaults(sheet)).toEqual([`${name} has no @keyframes`])
   })
 
   it("keeps every rule in its own box and off the host's slot", () => {

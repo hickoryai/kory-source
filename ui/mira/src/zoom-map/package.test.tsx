@@ -164,6 +164,52 @@ describe("a host that changes what it passes", () => {
       },
       "no session",
     ],
+    ["an Error whose message is null", () => Promise.reject(Object.assign(new Error(), { message: null })), "The read failed."],
+    ["an Error whose message is a number", () => Promise.reject(Object.assign(new Error(), { message: 42 })), "The read failed."],
+    ["an object whose message is a number", () => Promise.reject({ message: 42 }), "The read failed."],
+    [
+      "a message that cannot be read",
+      () =>
+        Promise.reject({
+          get message(): string {
+            throw new Error("no message")
+          },
+        }),
+      "The read failed.",
+    ],
+    [
+      "a message that can be read only once",
+      () => {
+        let reads = 0
+        return Promise.reject(
+          Object.defineProperty(new Error(), "message", {
+            get: () => {
+              if (reads++) throw new Error("read twice")
+              return "offline"
+            },
+          }),
+        )
+      },
+      "offline",
+    ],
+    [
+      "an object whose prototype cannot be read",
+      () =>
+        Promise.reject(
+          new Proxy(
+            { message: "offline" },
+            {
+              getPrototypeOf: () => {
+                throw new Error("no prototype")
+              },
+            },
+          ),
+        ),
+      "offline",
+    ],
+    ["a function whose message is a number", () => Promise.reject(Object.assign(() => {}, { message: 42 })), "The read failed."],
+    ["a function with a message", () => Promise.reject(Object.assign(() => {}, { message: "offline" })), "offline"],
+    ["a bare number", () => Promise.reject(500), "500"],
   ])("keeps the map and shows a later read that fails with %s", async (_, fail, shown) => {
     const read = host()
     const { rerender, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
