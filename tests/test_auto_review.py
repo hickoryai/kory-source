@@ -2258,18 +2258,19 @@ async def test_executor_starts_every_queued_review_and_cancels_all_on_stop(
     assert all(store.get(job).posted_review_id == "" for job in started)
 
 
-async def test_worker_checks_again_quickly_after_an_empty_poll(
+async def test_worker_picks_up_a_call_queued_halfway_through_the_idle_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "seat-secret")
     empty = asyncio.Event()
+    ready = asyncio.Event()
     started = asyncio.Event()
 
     async def handle(request: Request) -> Response:
         if request.url.path == "/api/auto-review/work":
-            if not empty.is_set():
+            if not ready.is_set():
                 empty.set()
                 return Response(204)
             if started.is_set():
@@ -2287,6 +2288,10 @@ async def test_worker_checks_again_quickly_after_an_empty_poll(
         worker = asyncio.create_task(run_worker(client=client))
         try:
             await asyncio.wait_for(empty.wait(), 2)
+            # An arrival halfway through the one-second wait has half of the
+            # pickup target left for the next poll and delivery.
+            await asyncio.sleep(0.5)
+            ready.set()
             await asyncio.wait_for(started.wait(), 1)
         finally:
             worker.cancel()

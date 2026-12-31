@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 POLL_SECONDS = 2.0
 # A healthy poll can pick up a new turn or a close even when all places are
 # occupied. Keep the slower interval for paused workers and failed polls.
-PICKUP_POLL_SECONDS = 0.25
+PICKUP_POLL_SECONDS = 1.0
 # One request for work may take this long in all before the worker asks again.
 POLL_TIMEOUT = 90.0
 # The service keeps a thread of its shared pool on a poll until its database

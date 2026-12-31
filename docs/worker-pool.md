@@ -166,7 +166,7 @@ new one, also when the same workstation takes a call again.
 ### 2. Renew
 
 Poll at least every 30 seconds with the call in `exclude`. The bundled worker
-waits 250 ms after a healthy empty poll and 2 seconds after a failed poll.
+waits one second after a healthy empty poll and two seconds after a failed poll.
 After 30 seconds without a poll, another worker may take the call. A
 call left out of `exclude` is offered to the same workstation again.
 
