@@ -551,6 +551,9 @@ def test_attention_order() -> None:
     failed = ReviewStatus(1, NEW, "retrying", "", "", retry_at="2026-01-02T00:00:00+00:00")
     running = ReviewStatus(2, NEW, "reviewing", "", "")
     assert review_check.most_urgent([running, failed]) is failed
+    # Nothing runs a review that gave up again, so it shows before one that retries.
+    gave_up = ReviewStatus(0, NEW, "skipped", "", "")
+    assert review_check.most_urgent([running, failed, gave_up]) is gave_up
 
 
 async def test_disabled_repository_gets_no_new_check_but_finishes_an_open_one(

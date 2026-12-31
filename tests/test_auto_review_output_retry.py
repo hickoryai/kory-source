@@ -219,6 +219,32 @@ async def test_a_retry_claimed_after_the_last_day_does_not_run(line):
     line.writer.post_review.assert_not_called()
 
 
+async def test_an_old_read_cannot_skip_a_finished_review(line):
+    await line.run()
+    waiting = line.store.get(line.first.id)
+    line.writer.post_review.side_effect = httpx.ConnectError("no route")
+    saved = await line.run(ReviewResult())
+    line.now += OUTPUT_RETRY_WINDOW_SECONDS + 1
+    line.store._skip_ended_retry(waiting)
+    assert line.store.get(waiting.id) == saved
+    line.writer.post_review.side_effect = None
+    assert (await line.run()).state == "posted"
+
+
+async def test_a_retry_whose_time_ends_during_the_claim_does_not_run(line, monkeypatch):
+    await line.run()
+
+    def slow(_waiting):
+        line.now += OUTPUT_RETRY_WINDOW_SECONDS + 1
+        return False
+
+    monkeypatch.setattr(line.store, "_skip_if_final", slow)
+    assert line.claim() is None
+    assert line.store.get(line.first.id).state == "queued"
+    assert line.claim() is None
+    assert line.store.get(line.first.id).state == "skipped"
+
+
 async def test_a_finished_review_waits_for_github_on_its_own_schedule(line):
     for _ in range(2):
         line.now = (await line.run()).retry_at

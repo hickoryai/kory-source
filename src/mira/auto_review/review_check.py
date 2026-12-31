@@ -150,7 +150,11 @@ def most_urgent(statuses: Iterable[ReviewStatus]) -> ReviewStatus | None:
     known = [status for status in statuses if status.state in CHECK_STATES]
     return min(
         known,
-        key=lambda status: (ATTENTION_ORDER.index(_shown_state(status)), -status.pr_number),
+        key=lambda status: (
+            ATTENTION_ORDER.index(_shown_state(status)),
+            bool(status.retry_at),  # A review that gave up comes before one that retries.
+            -status.pr_number,
+        ),
         default=None,
     )
 

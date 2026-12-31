@@ -1583,8 +1583,19 @@ class AutoReviewStore:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "
                 "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ?, "
-                "output_failed_at = 0 WHERE id = ? AND state = 'queued'",
-                (worker, _new_run_id(), now + lease_seconds, now, now, candidate.id),
+                "output_failed_at = 0 WHERE id = ? AND state = 'queued' "
+                # The window of a retry can end after the check above.
+                "AND (output_retry_count = 0 OR output_retry_since >= ? "
+                "OR retry_result_json != '' OR verify_pending_post = 1)",
+                (
+                    worker,
+                    _new_run_id(),
+                    now + lease_seconds,
+                    now,
+                    now,
+                    candidate.id,
+                    now - OUTPUT_RETRY_WINDOW_SECONDS,
+                ),
             )
             claimed = cur.rowcount == 1
         if not claimed:
@@ -1595,7 +1606,8 @@ class AutoReviewStore:
         """Skip a retry that came too late, as after a long stop of the service.
 
         It did not run, so ``output_failed_at`` stays the time of the last failure. A
-        review requested meanwhile has a new window and stays queued.
+        review requested meanwhile has a new window and stays queued. So does one that
+        another executor ran after ``waiting`` was read, which can hold a finished review.
         """
         now = time.time()
         code = waiting.error_code
@@ -1603,7 +1615,8 @@ class AutoReviewStore:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'skipped', error_code = ?, "
                 "error_message = ?, retry_at = 0, finished_at = ?, updated_at = ? "
-                "WHERE id = ? AND state = 'queued' AND output_retry_since < ?",
+                "WHERE id = ? AND state = 'queued' AND output_retry_since < ? "
+                "AND run_id = ? AND retry_result_json = '' AND verify_pending_post = 0",
                 (
                     code if code in RETRYABLE_SKIP_CODES else REVIEW_OUTPUT_INVALID_CODE,
                     waiting.error_message or "The time for retries ended.",
@@ -1611,6 +1624,7 @@ class AutoReviewStore:
                     now,
                     waiting.id,
                     now - OUTPUT_RETRY_WINDOW_SECONDS,
+                    waiting.run_id,
                 ),
             )
             skipped = cur.rowcount == 1
