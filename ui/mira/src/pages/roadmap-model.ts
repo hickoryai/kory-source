@@ -3,6 +3,7 @@
 
 import { createContext, useContext } from "react"
 
+import { fmt } from "@/zoom-map/dates"
 import type { ChangeRow, ItemStateName, Measure, Person, Proof } from "@/lib/api/roadmap"
 
 export type ViewName = "over" | "init" | "ms" | "cal" | "graph" | "team" | "zoom"
@@ -47,14 +48,9 @@ const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Frida
 /** A day as a number. Dates are calendar days, so they are read as UTC. */
 export const dayNumber = (iso: string) => Date.parse(`${iso}T00:00:00Z`) / DAY
 
-export const daysBetween = (from: string, to: string) => dayNumber(to) - dayNumber(from)
+export { fmt }
 
-export function fmt(iso: string | null | undefined, asOf: string): string {
-  if (!iso) return ""
-  const [year, month, day] = iso.split("-").map(Number)
-  const text = `${MONTHS[month - 1]} ${day}`
-  return year === Number(asOf.slice(0, 4)) ? text : `${text}, ${year}`
-}
+export const daysBetween = (from: string, to: string) => dayNumber(to) - dayNumber(from)
 
 export const dated = (row: { date: string; proposed?: boolean }, asOf: string) =>
   fmt(row.date, asOf) + (row.proposed ? "?" : "")

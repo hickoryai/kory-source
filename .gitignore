@@ -69,3 +69,8 @@ ui/mira/.vite/
 
 # npm cache and debug logs, when npm is pointed at the checkout
 .npm-cache/
+
+# The map package build
+ui/mira/map-package/dist/
+ui/mira/map-package/.build/
+ui/mira/map-package/*.tgz

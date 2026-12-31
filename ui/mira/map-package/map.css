@@ -1,0 +1,54 @@
+/*
+ * The package's one stylesheet. `build.mjs` compiles it, adds Kory Source's own color tokens
+ * (read from ../src/index.css, so there is one source), scopes every rule to `.kory-map`,
+ * writes every length in px and appends the font.
+ */
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "./.build/tokens.css";
+
+@source "../src/zoom-map";
+@source "../src/components/ui/button.tsx";
+@source "../src/components/ui/sheet.tsx";
+@source "../src/components/ui/skeleton.tsx";
+@source "../src/components/ui/segmented.tsx";
+
+/* `:root` here is the map's own box. Its words keep one size whatever the host's text size is. */
+:root {
+  display: block;
+  color: var(--foreground);
+  background: var(--background);
+  font-family: "Inter Variable", Inter, system-ui, sans-serif;
+  font-size: 16px;
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1.5;
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  -webkit-font-smoothing: antialiased;
+  text-size-adjust: 100%;
+}
+
+/* Outside the layer: a host's own rule for bare controls must not change the map's font. */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  letter-spacing: inherit;
+  text-transform: none;
+}
+
+@layer base {
+  :root,
+  * {
+    border-color: var(--border);
+    outline-color: color-mix(in srgb, var(--ring) 50%, transparent);
+  }
+}
+
+@import "../src/zoom-map/engine/plan-zoom.css";

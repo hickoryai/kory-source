@@ -1694,3 +1694,17 @@ No upstream behavior changes. No migration, route or write.
   is the legend, moved out of `plan-zoom.tsx`.
 - `processes-model.ts`, `work-model.ts`, `roadmap-zoom-model.ts`: each node set names the
   marks it writes, for the legend.
+
+## The zoom engine is one package (HAI-16962)
+
+No upstream behavior changes. No migration, route or write, and no upstream file changes.
+Earlier sections name these files by their old paths.
+
+- `ui/mira/src/zoom-map/` (new): the map package's source. `engine/` is the former
+  `components/plan-zoom/`. `views/` holds the Roadmap, Processes and Work zoom views, their
+  models and the older-work reads, formerly in `pages/`. `index.tsx` is the public entry and
+  `data.ts` the shapes of the reads a host passes.
+- `ui/mira/src/pages/processes-zoom.tsx`, `work-zoom.tsx`, `roadmap-zoom.tsx`: now only mount
+  the views, with Kory Source's reads (`zoom-host.ts`, new) and router link.
+- `ui/mira/map-package/` (new): builds and packs `@kory-source/map` (`npm run pack:map`). It is
+  not part of the image. Its theme is read from `src/index.css` at build time.

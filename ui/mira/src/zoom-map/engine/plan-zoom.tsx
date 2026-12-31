@@ -7,7 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import type { PlanGraph } from "@/lib/api/plan-graph"
+import type { PlanGraph } from "../data"
 import { cn } from "@/lib/utils"
 
 import { inSlot, ZoomController, type SheetRequest, type ZoomView } from "./controller"
@@ -100,6 +100,8 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
     const themed = new MutationObserver(() => c.restyle())
     themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     void document.fonts?.ready.then(() => c.restyle())
+    // Only the canvas may ask for the map's font in a host, and a canvas does not wait for one.
+    void document.fonts?.load?.('12px "Inter Variable"').then(() => c.restyle())
     // The stage, so a pinch still works with an item's page over the canvas.
     const el = stage.current!
     el.addEventListener("wheel", c.wheel, { passive: false })

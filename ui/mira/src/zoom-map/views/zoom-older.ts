@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react"
 
-import { planGraphApi, type PlanGraph } from "@/lib/api/plan-graph"
+import type { MapRead, PlanGraph } from "../data"
 import { useAsync } from "@/lib/hooks"
 
 import { olderRows, type Older } from "./zoom-older-rows"
@@ -12,7 +12,7 @@ const NONE: ReadonlySet<string> = new Set()
  * group is opened, and again for each windowed read that replaces `data`. Only the whole graph
  * asked for with `data` is used. A new time window closes the groups again.
  */
-export function useOlder(data: PlanGraph | null) {
+export function useOlder(data: PlanGraph | null, read: MapRead["graph"]) {
   const window = data?.window ?? ""
   const [asked, setAsked] = useState({ window, ids: NONE })
   // Forget the opened groups, so that coming back to a window finds them closed.
@@ -21,7 +21,7 @@ export function useOlder(data: PlanGraph | null) {
   const wanted = opened.size > 0
   const [attempt, setAttempt] = useState(0)
   // Keyed by the read itself: two reads within one second carry the same `as_of`.
-  const full = useAsync(async () => (wanted ? { of: data, graph: await planGraphApi.graph("all") } : null), [wanted, data, attempt])
+  const full = useAsync(async () => (wanted ? { of: data, graph: await read("all") } : null), [wanted, data, attempt])
   const failed = full.error !== null
   const open = useCallback(
     (id: string) => {

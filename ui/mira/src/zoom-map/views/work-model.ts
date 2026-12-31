@@ -1,6 +1,6 @@
 /** The planning graph as the Work view zooms it: state, epic, ticket. */
-import type { ZoomBand, ZoomGraph, ZoomState } from "@/components/plan-zoom/types"
-import type { PlanGraph } from "@/lib/api/plan-graph"
+import type { ZoomBand, ZoomGraph, ZoomState } from "../engine/types"
+import type { PlanGraph } from "../data"
 
 import { jobNodeId, planParts, ROOT, UNPLACED } from "./processes-model"
 

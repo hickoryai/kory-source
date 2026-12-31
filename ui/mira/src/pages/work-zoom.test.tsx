@@ -2,15 +2,15 @@ import { act, cleanup, fireEvent, render, renderHook, screen, within, waitFor } 
 import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { makePose } from "@/components/plan-zoom/layout"
-import { itemPath } from "@/components/plan-zoom/model"
+import { makePose } from "@/zoom-map/engine/layout"
+import { itemPath } from "@/zoom-map/engine/model"
 import { planGraphApi, usePlanGraph, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type WorkView } from "@/lib/api/registry"
 
 import { MapPage } from "./map"
 import { WorkPage } from "./work"
-import { workGraph } from "./work-model"
+import { workGraph } from "@/zoom-map/views/work-model"
 
 const NOW = 1_900_000_000
 

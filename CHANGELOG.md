@@ -12,6 +12,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and "Initiative" now reads "Sub initiative", on the Roadmap pages, the zoom view, the
   side panel and the roadmap tools' text. Keys, stored data and the `kory-roadmap/1` file
   format do not change.
+- **The zoom view is one package another tool can mount.** `npm run pack:map` in `ui/mira`
+  packs `@kory-source/map`: the engine and the Roadmap, Processes and Work views, with their own
+  colors and font. The host passes the reads. Kory Source's pages behave as before.
 - **The zoom view fits inside a narrow panel.** It picks its phone or desktop layout from
   its own width, not the window's. Under 480 px its path and status each keep to one row.
   Its side list opens over the zoom view only, on the part of it that is on screen.

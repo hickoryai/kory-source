@@ -1,5 +1,5 @@
 /** The older finished work a reader opens in a zoom view. Pure. */
-import { rowId, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
+import { rowId, type PlanGraph, type PlanTicket } from "../data"
 
 /** The whole graph, and the groups whose older work was asked for. */
 export interface Older {

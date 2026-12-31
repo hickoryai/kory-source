@@ -1,0 +1,170 @@
+/** The package as a host mounts it: its own reads, no router, no request. River Libraries sample. */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { ProcessesMap, RoadmapMap, WorkMap, ZoomMap, type MapRead, type PlanGraph, type ZoomController, type ZoomGraph } from "."
+
+const NOW = Date.parse("2031-04-20T12:00:00Z") / 1000
+
+const GRAPH: PlanGraph = {
+  window: "90",
+  as_of: NOW,
+  tickets: [
+    { key: "LIB-1", title: "Print the reader cards", state: "progress", jobs: ["library/j1"], items: ["cp-cards"], moved: NOW },
+    { key: "LIB-2", title: "Check the returns box", state: "todo" },
+  ],
+  epics: [],
+  maps: [{
+    key: "library", name: "River Libraries",
+    processes: [{ id: "p1", title: "Lending", left_out: 0 }],
+    jobs: [{ id: "library/j1", process: "p1", activity: "Front desk", title: "Lend and take back books", decisions: 1, left_out: 0 }],
+  }],
+  roadmaps: [{
+    key: "library", name: "River Libraries",
+    initiatives: [{ key: "lending", name: "Easy borrowing", left_out: 0 }],
+    items: [{ key: "cp-cards", initiative: "lending", title: "Cards printed", kind: "checkpoint", state: "building", word: "Building", date: "2031-05-14", left_out: 0 }],
+  }],
+  decisions: { "LIB-1": ["d1"] },
+  left_out: { total: 0, no_epic: 0, no_job: 0, no_item: 0 },
+}
+
+const host = (): MapRead => ({
+  graph: vi.fn(async () => structuredClone(GRAPH)),
+  work: vi.fn(async () => ({
+    work: { body: "Print the first batch." },
+    decisions: [{ id: "d1", title: "Cards are printed at the desk" }],
+  })),
+  milestones: vi.fn(async (key: string) => ({ roadmap: { key }, milestones: [{ key: "m1", name: "Doors open", date: "2031-05-01" }] })),
+})
+
+const trail = () => [...document.querySelectorAll('nav[aria-label="Zoom path"] button span')].map((e) => e.textContent)
+const request = vi.fn(() => Promise.reject(new Error("the package made a request")))
+
+beforeEach(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+  vi.stubGlobal("fetch", request)
+  window.localStorage.clear()
+})
+afterEach(() => {
+  cleanup()
+  expect(request).not.toHaveBeenCalled()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+/** Mounts a view and waits for its engine. */
+async function mounted(view: (onController: (c: ZoomController | null) => void) => React.ReactNode) {
+  let controller: ZoomController | null = null
+  const onController = vi.fn((c: ZoomController | null) => {
+    controller = c
+  })
+  const shown = render(view(onController))
+  await waitFor(() => expect(controller).not.toBeNull())
+  return { ...shown, onController, steer: (run: (c: ZoomController) => void) => act(() => run(controller!)) }
+}
+
+describe("the three views", () => {
+  it("draws the roadmap from the host's reads, inside its own box", async () => {
+    const read = host()
+    const { container } = await mounted((c) => <RoadmapMap read={read} roadmap="library" onController={c} />)
+    expect(container.firstElementChild!.className).toBe("kory-map")
+    expect(read.graph).toHaveBeenCalledWith("90")
+    expect(read.milestones).toHaveBeenCalledWith("library")
+    expect(await screen.findByRole("list", { name: "Milestones" })).toBeTruthy()
+    expect(screen.getByRole("group", { name: "Legend" })).toBeTruthy()
+  })
+
+  it("draws the processes, and a ticket's page with plain links and no router", async () => {
+    const read = host()
+    const { steer } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
+    steer((c) => c.travel("t:LIB-1"))
+    const link = await screen.findByRole("link", { name: "Cards are printed at the desk" })
+    expect(link.getAttribute("href")).toBe("/decisions/d1")
+    expect(screen.getByRole("link", { name: "Open In Work" }).getAttribute("href")).toBe("/work/lib-1")
+    expect(screen.getByText("Print the first batch.")).toBeTruthy()
+    expect(read.work).toHaveBeenCalledWith("LIB-1")
+  })
+
+  it("uses the host's own link when it gives one", async () => {
+    const { steer } = await mounted((c) => (
+      <ProcessesMap read={host()} onController={c} link={({ to, ...rest }) => <a {...rest} href={`https://source.example.com${to}`} />} />
+    ))
+    steer((c) => c.travel("t:LIB-1"))
+    expect((await screen.findByRole("link", { name: "Open In Work" })).getAttribute("href")).toBe("https://source.example.com/work/lib-1")
+  })
+
+  it("draws the work by state, and tells the host when the reader zooms out past it", async () => {
+    const onBeyond = vi.fn()
+    const { steer } = await mounted((c) => <WorkMap read={host()} onBeyond={onBeyond} onController={c} />)
+    expect(trail()).toEqual(["Work"])
+    steer((c) => c.out())
+    expect(onBeyond).toHaveBeenCalledOnce()
+  })
+
+  it("draws a node set the host prepared itself", async () => {
+    const graph: ZoomGraph = {
+      root: "r",
+      asOf: NOW,
+      levels: [{ key: "view", label: "View" }, { key: "ticket", label: "Ticket" }],
+      items: new Map(),
+      nodes: new Map([["r", { id: "r", level: "view", title: "River Libraries", parent: null, children: [], items: [], why: {}, where: {} }]]),
+    }
+    await mounted((c) => <ZoomMap graph={graph} label="Libraries" renderItem={() => null} onController={c} />)
+    expect(trail()).toEqual(["River Libraries"])
+  })
+
+  it("shows a failed read with a way to ask again", async () => {
+    const read = host()
+    vi.mocked(read.graph).mockRejectedValueOnce(new Error("offline"))
+    render(<WorkMap read={read} />)
+    expect((await screen.findByRole("alert")).textContent).toContain("offline")
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(trail()).toEqual(["Work"]))
+  })
+})
+
+describe("the controller hooks", () => {
+  it("starts at a place, points it out, draws a proposed ticket and keeps the host's slot", async () => {
+    const { container, onController, unmount } = await mounted((c) => (
+      <ProcessesMap
+        read={host()}
+        onController={c}
+        start="j:library/j1"
+        startVisit="1"
+        mark="j:library/j1"
+        proposed={[{ id: "a", place: "j:library/j1", title: "Add a second returns box" }]}
+        slot={{ place: "j:library/j1", content: <p>Host card</p> }}
+      />
+    ))
+    expect(trail()).toEqual(["Processes", "Lending", "Lend and take back books"])
+    expect(screen.getByText("Host card").closest("[data-zoom-slot]")).toBeTruthy()
+    expect(container.querySelector("[data-zoom-mark]")).toBeTruthy()
+    expect(screen.getByRole("group", { name: "Legend" }).textContent).toContain('"New": proposed, not filed')
+    unmount()
+    expect(onController).toHaveBeenLastCalledWith(null)
+  })
+
+  it("reads again for a new revision without losing the place", async () => {
+    const read = host()
+    const { rerender, steer, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)
+    steer((c) => c.travel("j:library/j1"))
+    const newer = structuredClone(GRAPH)
+    newer.tickets.push({ key: "LIB-3", title: "Add a second returns box", state: "todo", jobs: ["library/j1"] })
+    vi.mocked(read.graph).mockResolvedValue(newer)
+    rerender(<ProcessesMap read={read} onController={onController} revision={1} />)
+    await waitFor(() => expect(document.querySelector("[data-zoom-status]")!.textContent).toContain("2 tickets"))
+    expect(trail()).toEqual(["Processes", "Lending", "Lend and take back books"])
+    expect(read.graph).toHaveBeenCalledTimes(2)
+  })
+
+  it("asks the host to drop a decision link once the reader picks a time window", async () => {
+    const read = host()
+    vi.mocked(read.graph).mockResolvedValue({ ...GRAPH, linked: { decision: "d1", row: "LIB-1" } })
+    const leave = vi.fn()
+    await mounted((c) => <ProcessesMap read={read} onController={c} linked={{ decision: "d1", visit: "1", leave }} />)
+    expect(read.graph).toHaveBeenCalledWith("90", "d1")
+    await waitFor(() => expect(trail().at(-1)).toContain("LIB-1"))
+    fireEvent.click(screen.getByRole("button", { name: "30 Days" }))
+    expect(leave).toHaveBeenCalledOnce()
+  })
+})

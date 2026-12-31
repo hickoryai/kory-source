@@ -2,16 +2,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter, useLocation, useNavigate } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { ZoomController } from "@/components/plan-zoom/controller"
-import { makePose, SHORTEST_PANEL, stageHeight } from "@/components/plan-zoom/layout"
-import { healthOf, itemPath, itemsOf } from "@/components/plan-zoom/model"
+import { ZoomController } from "@/zoom-map/engine/controller"
+import { makePose, SHORTEST_PANEL, stageHeight } from "@/zoom-map/engine/layout"
+import { healthOf, itemPath, itemsOf } from "@/zoom-map/engine/model"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { processMapApi } from "@/lib/api/process-map"
 import { registryApi, type WorkView } from "@/lib/api/registry"
 import { localDate } from "@/lib/local-time"
 
 import { MapPage } from "./map"
-import { MOST_EPICS, placedShare, processesGraph } from "./processes-model"
+import { MOST_EPICS, placedShare, processesGraph } from "@/zoom-map/views/processes-model"
 
 const NOW = 1_900_000_000
 const DAY = 86_400

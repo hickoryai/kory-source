@@ -3,7 +3,7 @@
  * are written here only. Keys, routes and data keep `initiative`.
  * The server's copy is in `src/mira/registry/roadmap_state.py`.
  */
-import { many } from "@/components/plan-zoom/model"
+import { many } from "@/zoom-map/engine/model"
 
 export const TOP = "initiative"
 export const SUB = "sub initiative"
