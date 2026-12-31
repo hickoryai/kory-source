@@ -224,10 +224,11 @@ async def replay_legacy_gate(request_id: str, head_sha: str) -> str | None:
 def seat_transport(
     store: AutoReviewStore, request_id: str = "", run_id: str = ""
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
-    """Park one relay body, including conversation id and close, until answered.
+    """Queue relay work and wait for model answers.
 
     A request with ``take_over`` waits for that stored call instead of a new one.
     ``run_id`` tells this run from the next one of the same review.
+    Review conversation closes only wait for the queue write.
     """
     from mira.llm.kory import RouterTransportError
 
@@ -301,6 +302,8 @@ def seat_transport(
                 raise RouterTransportError("auto review is no longer running", kind="router_failed")
             if usage is not None and not close:
                 usage.sent(str(body.get("prompt") or ""))
+        if close and request_id:
+            return {"state": "queued", "conversation_id": conversation}
         started = time.monotonic()
         budget, holding = _review_budget.get(), False
         try:
@@ -1096,7 +1099,7 @@ async def _review(
                     store.drop_calls, req.id, req.run_id, [call.work_id for call in calls]
                 ):
                     abandoned = [call.conversation_id for call in calls if call.conversation_id]
-        # Close before checking the head: cleanup can itself take a seat call.
+        # Queue the closes while this run still owns the review.
         await _close_seats(engine, abandoned)
 
 

@@ -18,6 +18,7 @@ import time
 from concurrent.futures import CancelledError as ThreadCancelled
 from contextlib import suppress
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from anyio import CancelScope, from_thread, to_thread
@@ -26,6 +27,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
+from mira.auto_review import queue_metrics
 from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import IMPORT_TURN_SETTING, AutoReviewStore, AutoReviewWork
@@ -35,12 +37,16 @@ from mira.registry import busy
 from mira.tracing.review_usage import token_fields
 
 if TYPE_CHECKING:
+    from mira.dashboard.db import AppDatabase
     from mira.registry.import_work import ImportWorkStore
     from mira.registry.worker_pool import ReviewPool
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auto-review", tags=["auto-review"])
+
+_store_lock = Lock()
+_route_store: AutoReviewStore | None = None
 
 # An import request that has waited this long goes ahead of the next review call.
 IMPORT_WAIT_SECONDS = 120
@@ -128,7 +134,14 @@ def _db() -> Any:
 
 
 def _store() -> AutoReviewStore:
-    return AutoReviewStore(_db())
+    global _route_store
+    db: AppDatabase = _db()
+    with _store_lock:
+        if _route_store is None or _route_store._db is not db:
+            # Store construction migrates the schema. Do it once for this
+            # database, not on each worker poll, answer, or hand-back.
+            _route_store = AutoReviewStore(db)
+        return _route_store
 
 
 def _import_store():
@@ -424,19 +437,23 @@ def _next_work(
             store.end_import_turn(turn)
     if work is None:
         return Response(status_code=204)
+    queue_wait = max(0, time.time() - work.created_at)
     offer: dict[str, Any] = {
         "work_id": work.id,
         "request_id": work.request_id,
         "close": work.is_close,
         "body": work.seat_body(),
         "timeout_seconds": work.timeout_seconds,
-        "queue_wait_seconds": max(0, time.time() - work.created_at),
+        "queue_wait_seconds": queue_wait,
     }
     if worker.box and pool is not None:
         offer["claim_id"] = work.claim_id
         models = () if work.is_close else prompt_models(work.prompt, work.model)
         offer["pool"] = pool.terms(pool.chosen_model(models))
-    return JSONResponse(offer)
+    response = JSONResponse(offer)
+    if work.request_id and not work.is_close:
+        queue_metrics.review_call_offered(time.time() - work.created_at)
+    return response
 
 
 @router.post("/work/{work_id}/hand-back")

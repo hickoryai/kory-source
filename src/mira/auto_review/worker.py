@@ -67,6 +67,9 @@ from mira.tracing.review_usage import token_fields
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 2.0
+# A healthy poll can pick up a new turn or a close even when all places are
+# occupied. Keep the slower interval for paused workers and failed polls.
+PICKUP_POLL_SECONDS = 0.25
 # One request for work may take this long in all before the worker asks again.
 POLL_TIMEOUT = 90.0
 # The service keeps a thread of its shared pool on a poll until its database
@@ -384,11 +387,11 @@ async def run_worker(
                 if active:
                     await asyncio.wait(
                         active.values(),
-                        timeout=POLL_SECONDS,
+                        timeout=POLL_SECONDS if paused else PICKUP_POLL_SECONDS,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 else:
-                    await asyncio.sleep(POLL_SECONDS)
+                    await asyncio.sleep(PICKUP_POLL_SECONDS)
             except asyncio.CancelledError:
                 raise
             except Exception:
