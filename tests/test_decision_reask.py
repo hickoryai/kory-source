@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,6 +13,7 @@ import pytest
 from mira.config import LLMConfig
 from mira.llm.kory import KoryProvider
 from mira.models import DecisionReviewReceipt, ReviewResult
+from mira.registry import review_decisions
 from mira.registry.review_decisions import MAX_REASKS, attach_review_decisions
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta
 
@@ -176,3 +179,68 @@ async def test_tools_and_format_come_before_evidence_that_reads_line_by_line() -
     assert first.index("## Required output") < evidence < first.rindex("## Required output")
     assert '\n    "+new line",\n' in first
     assert '\n{"group": "linked", "id": "dec_example", ' in second
+    assert "Arguments schema:" not in second
+    assert "## Required output" in second
+
+
+@pytest.mark.parametrize("stall_at", [0, 1], ids=["before lookups", "after lookups"])
+async def test_a_stalled_turn_is_retried_with_its_evidence(
+    stall_at: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(review_decisions, "MODEL_TURN_SECONDS", 0.05)
+
+    class StallingRelay(_Relay):
+        async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+            body = request["body"]
+            if not body.get("close") and len(self.prompts) == stall_at:
+                self.prompts.append(body)
+                await asyncio.Event().wait()
+            return await super().__call__(request)
+
+    relay = StallingRelay([LOOKUPS, SUBMISSION])
+    with caplog.at_level(logging.INFO, logger=review_decisions.__name__):
+        result = await _review(relay)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
+    stalled, retry = relay.prompts[stall_at : stall_at + 2]
+    assert stalled["conversation_id"] != retry["conversation_id"]
+    assert stalled["conversation_id"] in relay.closes
+    assert "+new line" in retry["prompt"]
+    assert ("tool result for" in retry["prompt"]) == (stall_at == 1)
+    assert sum("decision check read tool=get_context" in m for m in caplog.messages) == 1
+    assert any("model_turns=3 model_turn_timeouts=1" in m for m in caplog.messages)
+
+
+async def test_a_repeated_turn_timeout_leaves_an_unchecked_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(review_decisions, "MODEL_TURN_SECONDS", 0.01)
+
+    class UnresponsiveRelay(_Relay):
+        async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+            if not request["body"].get("close"):
+                await asyncio.Event().wait()
+            return await super().__call__(request)
+
+    with caplog.at_level(logging.INFO, logger=review_decisions.__name__):
+        result = await _review(UnresponsiveRelay([]))
+    assert result.decision_review == DecisionReviewReceipt(
+        "v1", HEAD, "unchecked", "model_turn_timed_out"
+    )
+    assert any("model_turns=2 model_turn_timeouts=2" in m for m in caplog.messages)
+
+
+async def test_many_lookup_turns_fit_the_default_text_budget() -> None:
+    registry = review_decisions.get_registry(create=False)
+    registry.chain.side_effect = lambda decision_id, _access: [
+        {"id": decision_id, "body": "evidence " * 900}
+    ]
+    chains = [
+        json.dumps({"calls": [{"tool": "get_decision_chain", "arguments": {"id": f"dec_{index}"}}]})
+        for index in range(30)
+    ]
+    relay = _Relay([LOOKUPS, *chains, SUBMISSION])
+    result = await _review(relay)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
+    assert registry.chain.call_count == len(chains)
+    assert len(relay.prompts) == len(chains) + 2
+    assert len({prompt["conversation_id"] for prompt in relay.prompts}) == 1
