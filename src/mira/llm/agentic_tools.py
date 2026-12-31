@@ -11,6 +11,7 @@ loop itself lives in ``passes.py:agentic_review_loop``.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import logging
 import re
@@ -97,6 +98,8 @@ _MAX_GREP_BYTES_PER_HIT = 240
 _MAX_TOTAL_OUTPUT_BYTES = 50_000  # all tool calls in one review combined
 # Each scanned file is a network round-trip via source_fetcher; keep tight.
 _MAX_GREP_FILES = 15
+# Files read from the source at the same time.
+_READS_AT_ONCE = 8
 
 
 # A model-supplied glob like `{a,b}{c,d}...` expands multiplicatively; refuse
@@ -205,6 +208,21 @@ class AgenticToolExecutor:
         self.bytes_used += len(result)
         return result
 
+    async def prefetch(self, calls: list[tuple[str, dict]]) -> None:
+        """Read the files of one step's ``read_file`` calls together, before they run."""
+        if self.bytes_used >= _MAX_TOTAL_OUTPUT_BYTES:
+            return
+        paths = [str((args or {}).get("path") or "") for name, args in calls if name == "read_file"]
+        await self._load([p for p in paths if p and (not self.repo_tree or p in self.repo_tree)])
+
+    async def _load(self, paths: list[str]) -> None:
+        """Put the content of ``paths`` in the cache, a few files at a time."""
+        missing = [p for p in dict.fromkeys(paths) if p not in self._content_cache]
+        for start in range(0, len(missing), _READS_AT_ONCE):
+            batch = missing[start : start + _READS_AT_ONCE]
+            contents = await asyncio.gather(*(self.source_fetcher.fetch(p) for p in batch))
+            self._content_cache.update(zip(batch, contents, strict=True))
+
     async def _read_file(self, path: str) -> str:
         # Don't waste tokens hunting for files we know don't exist.
         if self.repo_tree and path not in self.repo_tree:
@@ -299,11 +317,11 @@ class AgenticToolExecutor:
         for cand in eligible:
             if len(hits) >= _MAX_GREP_HITS or files_scanned >= _MAX_GREP_FILES:
                 break
+            if files_scanned % _READS_AT_ONCE == 0:
+                end = min(files_scanned + _READS_AT_ONCE, _MAX_GREP_FILES)
+                await self._load(eligible[files_scanned:end])
             files_scanned += 1
             content = self._content_cache.get(cand)
-            if content is None and cand not in self._content_cache:
-                content = await self.source_fetcher.fetch(cand)
-                self._content_cache[cand] = content
             if not content:
                 continue
 

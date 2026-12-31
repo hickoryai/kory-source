@@ -298,7 +298,7 @@ class SavedAnswers:
         for call in open_calls:
             self._open.setdefault(call.key, []).append(call)
         self._lost = list(lost)
-        self._keep: Callable[[str, str], None] | None = keep
+        self._keep = keep
         self._mark = mark
         self._excluded = excluded
         self._resumed: set[int] = set()
@@ -309,6 +309,8 @@ class SavedAnswers:
 
     def take(self, key: str) -> SavedAnswer | None:
         """The oldest usable answer to this question. Each is given once."""
+        if beside_review.get():
+            return None
         waiting = self._answers.get(key, [])
         for index, answer in enumerate(waiting):
             if not self._excluded(answer.actual_model):
@@ -331,11 +333,6 @@ class SavedAnswers:
         """The open calls whose question this run did not ask."""
         return [call for calls in self._open.values() for call in calls]
 
-    def forget_finished(self) -> None:
-        """From here on, use and keep no finished answer. Open calls stay."""
-        self._answers = {}
-        self._keep = None
-
     async def close(self, work_id: str, open_key: str = "") -> None:
         """No later run takes this call over: its answer was used or rejected.
 
@@ -354,7 +351,7 @@ class SavedAnswers:
 
     async def keep(self, work_id: str, key: str, open_key: str) -> None:
         """Offer an accepted answer to a later run. A failed write only loses that."""
-        if self._keep is None:
+        if beside_review.get():
             await self.close(work_id, open_key)
             return
         try:
@@ -372,6 +369,10 @@ class SavedAnswers:
 
 # Set around the parts of a review that may use an earlier run's answers.
 saved_answers: ContextVar[SavedAnswers | None] = ContextVar("mira_saved_answers", default=None)
+# True in the decision check, which shares the provider with the review it runs beside.
+# Its calls use and keep no finished answer, and stay out of the review's token total.
+# They can still take over an open call.
+beside_review: ContextVar[bool] = ContextVar("mira_beside_review", default=False)
 
 
 def answer_key(model: str, text: str) -> str:
@@ -1129,6 +1130,8 @@ class KoryProvider:
             await saved.close(answer.work_id, "" if rejected else answer.open_key)
 
     def _account(self, prompt: str, result: str, usage: dict[str, Any] | None) -> None:
+        if beside_review.get():
+            return
         prompt_tokens = usage.get("input_tokens") if usage else None
         completion_tokens = usage.get("output_tokens") if usage else None
         if isinstance(prompt_tokens, int):

@@ -15,7 +15,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
@@ -68,8 +68,13 @@ from mira.auto_review.store import (
 )
 from mira.db import naming
 from mira.exceptions import LLMError, MiraError
+from mira.models import ReviewResult
 from mira.off_loop import finish
-from mira.registry.review_decisions import attach_review_decisions, without_decision_pass
+from mira.registry.review_decisions import (
+    add_decision_pass,
+    attach_review_decisions,
+    without_decision_pass,
+)
 from mira.review_api.snapshot import (
     FrozenSnapshot,
     ReadOnlySnapshotProvider,
@@ -1057,19 +1062,20 @@ async def _review(
         saved = await asyncio.to_thread(_saved_answers, store, req.id, req.run_id)
         reusing = saved_answers.set(saved)
         try:
-            result = await engine.review_snapshot(pr_info, diff_text, **kwargs)
-            # The decision check uses no finished answer. It only takes over its
-            # own call that a worker was still answering, with the same text.
-            saved.forget_finished()
-            await attach_review_decisions(
-                engine,
-                reader,
-                snapshot,
-                snapshot.diff_text,
-                result,
-                required=req.role == "gate",
-                recorded=partial(_recorded_findings, store, req, snapshot.meta.head_sha),
+            decided = ReviewResult()
+            result = await _beside(
+                engine.review_snapshot(pr_info, diff_text, **kwargs),
+                attach_review_decisions(
+                    engine,
+                    reader,
+                    snapshot,
+                    snapshot.diff_text,
+                    decided,
+                    required=req.role == "gate",
+                    recorded=partial(_recorded_findings, store, req, snapshot.meta.head_sha),
+                ),
             )
+            add_decision_pass(result, decided)
         finally:
             saved_answers.reset(reusing)
         if result.decision_review is not None:
@@ -1098,6 +1104,31 @@ async def _review(
                     abandoned = [call.conversation_id for call in calls if call.conversation_id]
         # Close before checking the head: cleanup can itself take a seat call.
         await _close_seats(engine, abandoned)
+
+
+async def _beside(
+    review: Coroutine[Any, Any, ReviewResult], decisions: Coroutine[Any, Any, None]
+) -> ReviewResult:
+    """Run the review and its decision check at the same time, and wait for both.
+
+    A failed check still lets the review finish, so that its answers are saved. A
+    failed or stopped review ends the check first: no call outlives this function.
+    """
+    from mira.llm.kory import beside_review
+
+    token = beside_review.set(True)
+    try:
+        checking = asyncio.create_task(decisions)  # keeps the value set here
+    finally:
+        beside_review.reset(token)
+    try:
+        result = await review
+        await checking
+    except BaseException:
+        checking.cancel()
+        await asyncio.gather(checking, return_exceptions=True)
+        raise
+    return result
 
 
 def _recorded_findings(

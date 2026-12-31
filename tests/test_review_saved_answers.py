@@ -388,7 +388,9 @@ async def test_the_decision_check_runs_fresh_with_its_whole_text_limit(store, mo
     job = _running(store)
     async with _seated(store, lambda _prompt: json.dumps(REVIEW)) as seat:
         await _run(store, job, monkeypatch)
-        assert seat.asked("one", "two", "three", "decide") == ["one", "two", "three", "decide"]
+        # The check runs beside the review, and its failure lets the review finish.
+        asked = seat.asked("one", "two", "three", "decide")
+        assert sorted(asked) == ["decide", "one", "three", "two"]
         await _run(store, _again(store, job.id), monkeypatch)
         assert seat.asked("one", "two", "three", "decide") == ["decide"]
     first, second = budgets

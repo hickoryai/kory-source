@@ -287,6 +287,14 @@ def without_decision_pass(result: ReviewResult) -> ReviewResult:
     )
 
 
+def add_decision_pass(result: ReviewResult, decided: ReviewResult) -> None:
+    """Add to a review what this pass attached to its own ``decided`` result."""
+    result.comments = [*result.comments, *decided.comments]
+    result.decisions_section = decided.decisions_section
+    result.decision_review = decided.decision_review
+    result.decision_settlements = decided.decision_settlements
+
+
 async def attach_review_decisions(
     engine: Any,
     reader: Any,
