@@ -66,6 +66,7 @@ _EVENT_START_TOLERANCE = 0.25
 _EVENT_DELAY_SECONDS = 60.0
 
 _NO_ACTION = "No action needed."
+_WAIT_OR_REQUEST = "No action needed. To run it now, request a review."
 _RETRY_OR_REQUEST = (
     "The next pull request event retries this commit. To run it now, request a review."
 )
@@ -109,6 +110,8 @@ class RoleStatus:
     max_attempts: int | None = None
     blockers: int | None = None
     warnings: int | None = None
+    # When a review that failed more than once runs again.
+    retry_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,7 @@ class ReviewStatus:
     max_attempts: int | None = None
     blockers: int | None = None
     warnings: int | None = None
+    retry_at: str | None = None
     roles: tuple[RoleStatus, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
@@ -276,6 +280,7 @@ def _head_status(
         max_attempts=settled.max_attempts,
         blockers=settled.blockers,
         warnings=settled.warnings,
+        retry_at=settled.retry_at,
         roles=tuple(roles.values()),
     )
 
@@ -323,7 +328,14 @@ def _role_status(
             status, state="waiting", reason="Waiting for the previous commit's review to finish."
         )
     if attempt > 1 or row.post_attempts:
-        return replace(status, state="retrying", reason=_retry_reason(row))
+        return replace(
+            status,
+            state="retrying",
+            reason=_retry_reason(row),
+            next_step=_WAIT_OR_REQUEST if row.output_retry_count else _NO_ACTION,
+            # The first retry runs at once. After it, the review waits for the next one.
+            retry_at=_iso(row.retry_at) if row.output_retry_count > 1 else None,
+        )
     return status
 
 
@@ -375,16 +387,19 @@ def _passed_next_step(warnings: int | None) -> str:
     return "Read the warnings on the pull request." if warnings else _NO_ACTION
 
 
-def _attempts(row: StatusRow) -> tuple[int, int]:
+def _attempts(row: StatusRow) -> tuple[int, int | None]:
     """This attempt, and the attempt at which the review can first give up.
 
     Interruptions and model failures have separate limits, so a review that
-    met both can run more often than either limit alone allows.
+    met both can run more often than either limit alone allows. Retries after an
+    unreadable answer end by time, so they have no last attempt.
     """
     # The final interruption is counted when the review is skipped, not run.
     # A shutdown gives one back before its requeue counts one, so it can be -1.
     interruptions = max(0, min(row.interrupt_count, MAX_INTERRUPTIONS - 1))
-    attempt = 1 + interruptions + row.seat_retry_count
+    attempt = 1 + interruptions + row.seat_retry_count + row.output_retry_count
+    if row.output_retry_count:
+        return attempt, None
     left = min(
         MAX_INTERRUPTIONS - 1 - interruptions,
         max(0, len(SEAT_RETRY_DELAYS) - row.seat_retry_count),
@@ -401,6 +416,13 @@ def _skip_reason(row: StatusRow) -> str:
 
 
 def _retry_reason(row: StatusRow) -> str:
+    if row.error_code == REVIEW_OUTPUT_INVALID_CODE:
+        # Built from stored values only, so the check is not rewritten as time passes.
+        when = "now"
+        if row.output_retry_count > 1:
+            when = f"at {datetime.fromtimestamp(row.retry_at, UTC):%H:%M} UTC"
+        cause = _SEAT_REASONS.get(row.seat_error, _SKIP_REASONS[REVIEW_OUTPUT_INVALID_CODE])
+        return f"{cause} The review will try again {when}."
     if row.check_incomplete_error:
         return _INCOMPLETE_REASON + " The review will try again."
     if reason := _SEAT_REASONS.get(row.seat_error):

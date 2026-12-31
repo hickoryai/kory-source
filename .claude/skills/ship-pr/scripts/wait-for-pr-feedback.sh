@@ -22,6 +22,10 @@
 #   ack-timestamp  hide Warnings at or before this UTC instant (the previous
 #                  verdict's `ack=`). Omit it after a new push. Resolution is
 #                  one second.
+# The `Kory Source review` check says when a review failed without a result. While
+# this head has no gate review, that ends the wait too, once for each failure: pass
+# the verdict's `ack=` and the same failure does not end the next wait.
+#
 # Once it starts to poll it exits 0 with one `FEEDBACK …` line in every case,
 # including "nothing yet". A failed setup exits 1 with the reason on stderr.
 set -uo pipefail
@@ -132,6 +136,38 @@ required_ci() {
   esac
 }
 
+# stdin: the check runs of the head. Prints "failed <time> <title>" when the newest check
+# of the Kory Source app says the review failed, and "open <title>" while it is not done.
+read -r -d '' REVIEW_CHECK_PY <<'PY' || true
+import json
+import os
+import re
+import sys
+
+text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read())
+login = os.environ.get("KORY_SOURCE_APP_LOGIN", "").strip().lower() or "kory-source[bot]"
+slug = login[: -len("[bot]")] if login.endswith("[bot]") else login
+runs = [
+    run
+    for run in json.loads(text, strict=False)["check_runs"]
+    if run["name"] == "Kory Source review" and (run.get("app") or {}).get("slug") == slug
+]
+if runs:
+    run = max(runs, key=lambda item: item["id"])
+    title = " ".join(str((run.get("output") or {}).get("title") or "").split())[:200]
+    if run["status"] != "completed":
+        print("open", title)
+    elif run.get("conclusion") == "action_required":
+        print("failed", run.get("completed_at") or "-", title)
+PY
+
+# Prints nothing when there is no such check or it cannot be read. It only adds to
+# the review reads, so a failed read is not an error.
+review_check() {
+  gh api "repos/$REPO/commits/$1/check-runs?check_name=Kory%20Source%20review&per_page=100" 2>/dev/null |
+    python3 -I -c "$REVIEW_CHECK_PY" 2>/dev/null || true
+}
+
 # $1: a pr_head answer. A merged or closed PR has nothing left to wait for.
 stop_if_ended() {
   case "$1" in
@@ -166,6 +202,7 @@ check_misses=0
 commit_misses=0
 pull_misses=0
 review_misses=0
+review_failures=0
 polls=0
 while :; do
   polls=$((polls + 1))
@@ -319,18 +356,47 @@ while :; do
     fi
   fi
 
+  # A failed review can need someone to act, also when Kory Source retries it later. Two
+  # polls in a row must say so, because the check of a review requested just now can be seconds old.
+  # This is after the outage waiver, which a check from before the outage must not stop.
+  review="" failed_at=""
+  [ "$kory_head" != absent ] || review="$(review_check "$full")"
+  case "$review" in
+    failed*)
+      failed_at="$(printf '%s' "$review" | cut -d' ' -f2)"
+      review="$(printf '%s' "$review" | cut -d' ' -f3-)"
+      # Both are UTC in one format, so text order is time order.
+      if [ -n "$SINCE" ] && ! [[ "${failed_at%Z}" > "${SINCE:0:19}" ]]; then
+        review_failures=0
+        review="open $review"
+      else
+        review_failures=$((review_failures + 1))
+      fi
+      ;;
+    *) review_failures=0 ;;
+  esac
+  if [ "$review_failures" -ge 2 ]; then
+    [ "$failed_at" = - ] || state="${state%% ack=*} ack=$failed_at"
+    echo "FEEDBACK review-failed $state — $review Request the review once for this head, with request_review or a PR comment that says only \`@kory-source re-review\`, then call again with the ack. If it was requested before and failed again, report the reason instead: the cause can be permanent. Never push to get a review."
+    exit 0
+  fi
+  review_note=""
+  case "$review" in
+    "open "?*) review_note=" Review check: ${review#open }" ;;
+  esac
+
   remaining=$((deadline - $(date +%s)))
   if [ "$remaining" -le 0 ] || { [ "$MAX_POLLS" -gt 0 ] && [ "$polls" -ge "$MAX_POLLS" ]; }; then
     # The 30 minutes have passed and the gate review is still absent.
     if [ "$kory_head" = absent ] && [ "$kory_wait" = done ]; then
       note="Kory has not reviewed this head. The ship keeps waiting and does not merge. Request the review with request_review or a PR comment that says only \`@kory-source re-review\`; never push to get one."
       if [ "$ci" = success ]; then
-        echo "FEEDBACK waiting-for-kory $state — $note Call again to keep waiting."
+        echo "FEEDBACK waiting-for-kory $state — $note Call again to keep waiting.$review_note"
       else
-        echo "FEEDBACK none $state — budget exhausted, call again to keep waiting. $note"
+        echo "FEEDBACK none $state — budget exhausted, call again to keep waiting. $note$review_note"
       fi
     else
-      echo "FEEDBACK none $state — budget exhausted, call again to keep waiting."
+      echo "FEEDBACK none $state — budget exhausted, call again to keep waiting.$review_note"
     fi
     exit 0
   fi

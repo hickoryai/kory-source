@@ -1523,7 +1523,11 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
         assert len(prompts) == 6
         assert "prefer=grok" in prompts[4]
         assert github.calls == []
-        assert (row.state, row.error_code) == ("skipped", "review_output_invalid")
+        assert (row.state, row.error_code) == ("queued", "review_output_invalid")
+        assert row.output_retry_count == 1
+        # The retry is due at once.
+        again = store.claim_next("again", lease_seconds=60, deadline_seconds=60)
+        assert again is not None and again.id == job.id
     else:
         assert len(prompts) == 4
         assert HEAD_NEXT in prompts[3]

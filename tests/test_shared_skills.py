@@ -410,6 +410,8 @@ if args.startswith("api " + R + "/pulls/7 --jq"):
 for key in ("reviews", "comments"):
     if args.endswith("/pulls/7/" + key):
         out(state[key], 1 if key in state["fail"] else 0)
+if "/check-runs?" in args:
+    out({"check_runs": state["runs"]}, 1 if "runs" in state["fail"] else 0)
 if "/commits/" in args:
     if "commit" in state["fail"]:
         sys.exit(1)
@@ -451,6 +453,7 @@ class Ship:
             "pr_state": "open",
             "reviews": [],
             "comments": [],
+            "runs": [],
             "committed": "2020-01-01T00:00:00Z",
             "fleet": "",
             "fail": [],
@@ -562,6 +565,59 @@ def test_the_branch_s_own_gate_does_not_judge_it(shell, ship):
     assert "only `@kory-source re-review`; never push to get one." in line
     ship.state["reviews"] = [ship.review(sha="2" * 40), ship.review(role="opinion")]
     assert "kory_head=absent" in ship.wait(shell)
+
+
+def _check(ident: int = 1, conclusion: str | None = "action_required", **over: object) -> dict:
+    status = "completed" if conclusion else "in_progress"
+    title = "The review model returned an answer that could not be read."
+    return {
+        "id": ident,
+        "name": "Kory Source review",
+        "app": {"slug": "kory-source"},
+        "status": status,
+        "conclusion": conclusion,
+        "completed_at": "2026-01-02T00:00:00Z" if conclusion else None,
+        "output": {"title": title},
+    } | over
+
+
+def test_a_review_that_ended_without_a_result_ends_the_wait(shell, ship):
+    ship.state["committed"] = "2999-01-01T00:00:00Z"  # not 30 minutes old
+    ship.state["checks"] = [{"bucket": "pending"}]
+    ship.state["runs"] = [_check()]
+    for args in (("7",), ("--ship", "7")):
+        line = ship.wait(shell, *args, polls=5)
+        assert line.startswith("FEEDBACK review-failed ")
+        assert "could not be read" in line and "`@kory-source re-review`" in line
+    assert "ack=2026-01-02T00:00:00Z " in line
+    # The same failure does not end the next wait. A later one does.
+    again = ship.wait(shell, "7", "2026-01-02T00:00:00Z", polls=3)
+    assert again.startswith("FEEDBACK none ") and "could not be read" in again
+    assert "review-failed" in ship.wait(shell, "7", "2026-01-01T00:00:00Z", polls=3)
+    # One poll can still see the check from before a request.
+    assert ship.wait(shell).startswith("FEEDBACK none ")
+
+
+def test_only_a_failed_review_of_the_app_ends_the_wait(shell, ship):
+    other = _check(app={"slug": "someone-else"})
+    for runs in ([], [other], [_check(), _check(2, "neutral")], [_check(), _check(2, None)]):
+        ship.state["runs"] = runs
+        assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory "), runs
+    ship.state["runs"], ship.state["fail"] = [_check()], ["runs"]
+    ship.state["runs"] = "not a list"
+    assert ship.wait(shell, polls=3).startswith("FEEDBACK waiting-for-kory ")
+
+
+def test_a_review_that_is_retrying_shows_its_next_retry(shell, ship):
+    ship.state["runs"] = [_check(conclusion=None, output={"title": "Next try at 19:41 UTC."})]
+    line = ship.wait(shell, polls=3)
+    assert line.startswith("FEEDBACK waiting-for-kory ")
+    assert line.endswith("Review check: Next try at 19:41 UTC.")
+
+
+def test_a_posted_gate_review_outranks_the_check(shell, ship):
+    ship.state["reviews"], ship.state["runs"] = [ship.review()], [_check()]
+    assert ship.wait(shell, polls=3).startswith("FEEDBACK complete ")
 
 
 def test_a_blocker_always_wakes_and_a_warning_wakes_once(shell, ship):

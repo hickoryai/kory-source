@@ -121,6 +121,10 @@ class _Installation:
 def check_payload(owner: str, repo: str, status: ReviewStatus) -> dict[str, Any]:
     """The check run fields that show ``status``."""
     state, conclusion = CHECK_STATES[status.state]
+    if status.retry_at:
+        # It failed again right after its first retry, so the check says so while
+        # the next retry waits. A repeated failure can need a person.
+        state, conclusion = CHECK_STATES["skipped"]
     payload: dict[str, Any] = {
         "status": state,
         "details_url": f"{_web_url()}/{owner}/{repo}/pull/{status.pr_number}",

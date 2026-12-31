@@ -62,7 +62,8 @@ says why on stderr. `complete` does not mean "no findings".
 | `FEEDBACK complete … bar=outage-waiver` | Required CI passed, the outage was confirmed, and the PR comment that records the skip is posted | Read findings with `--outage --report`. Pin the merge to that sha. The `outage waiver` line on stderr names the basis. For `basis=declared`, check the declaration again right before the merge ([gate reference](kory-source-gate.md)) |
 | `FEEDBACK outage-draft …` | A confirmed outage on a draft | Mark it ready and start with `--ship` again |
 | `FEEDBACK waiting-for-kory …` | CI passed. 30 minutes after the head commit there is still no gate review | Request the review with `request_review` or a PR comment that says only `@kory-source re-review`. Post one separate comment for that head, then start again. Never push to get a review. Do not merge |
-| `FEEDBACK none … budget exhausted` | Nothing to act on yet | Start again with the same ack |
+| `FEEDBACK review-failed …` | The review of this head failed without a result. The line gives the reason, and the time of the next retry when Kory Source has one | Request the review the same way, once for each head, then start again with the verdict's `ack=`. When it fails again, do not request it again: tell your user the reason, because the cause can be permanent. Never push to get a review. Do not merge |
+| `FEEDBACK none … budget exhausted` | Nothing to act on yet. `Review check:` says where an unfinished review stands, with the time of its next retry | Start again with the same ack |
 | `FEEDBACK sha-changed …` | The head moved during a poll or since the last one | Read the new head, then start again |
 | `FEEDBACK merged …` | The PR merged | Stop |
 | `FEEDBACK closed …` | The PR was closed without a merge | Stop and report it. Do not reopen it |

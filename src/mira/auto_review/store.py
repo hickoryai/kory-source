@@ -15,8 +15,9 @@ A posted head is left on the commit it reviewed. A running head whose lease
 lapses goes back to ``queued``. A post interrupted during shutdown waits for
 lease expiry before checking GitHub for the outcome. After three interruptions
 the head is skipped, so a head that keeps stopping the service is not retried forever.
-An orderly shutdown is not one of the three. ``auto_review_runners`` lists the live
-executors, so one that a newer release has replaced claims nothing new.
+An orderly shutdown is not one of the three. A gate review whose answer could not
+be read is queued again on ``OUTPUT_RETRY_DELAYS`` for ``OUTPUT_RETRY_WINDOW_SECONDS``.
+``auto_review_runners`` lists the live executors, so one that a newer release has replaced claims nothing new.
 A waiting automatic review is skipped when every posted review of its head is 5/5.
 """
 
@@ -80,6 +81,8 @@ class StatusRow(NamedTuple):
     posted_review_id: str
     posted_confidence: int
     required_check_incomplete: int
+    output_retry_count: int
+    retry_at: float
     check_incomplete_error: int
     seat_error: str
     waiting_for_room: int
@@ -151,6 +154,10 @@ UNANCHORED_POST_FAILED_CODE = "post_unanchored_failed"
 # The review stopped on a model provider outage, exhaustion or timeout.
 PROVIDER_ERROR_CODE = "provider_error"
 REVIEW_OUTPUT_INVALID_CODE = "review_output_invalid"
+# A gate review whose answer could not be read runs again at once, then after these
+# waits. The last one repeats until the window since the first failure ends.
+OUTPUT_RETRY_DELAYS = (0.0, 120.0, 600.0, 3600.0)
+OUTPUT_RETRY_WINDOW_SECONDS = 24 * 3600.0
 SEAT_RETRY_EXHAUSTED_CODE = "seat_retry_exhausted"
 SEAT_RETRY_DELAYS = (30.0, 60.0)
 # The head earned a 5/5 while this review waited. Not retryable: the head is final.
@@ -214,7 +221,9 @@ _REQUEST_SCHEMA = """
     seat_retry_count INTEGER NOT NULL DEFAULT 0,
     verify_pending_post INTEGER NOT NULL DEFAULT 0,
     required_check_incomplete INTEGER NOT NULL DEFAULT 0,
-    run_id TEXT NOT NULL DEFAULT ''
+    run_id TEXT NOT NULL DEFAULT '',
+    output_retry_count INTEGER NOT NULL DEFAULT 0,
+    output_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0
 """
 
 _DISPOSITION_KEY = "platform, owner, repo, pr_number, head_sha, role, finding_key"
@@ -384,7 +393,8 @@ _REQUEST_COLUMNS = (
     "state, posted_review_id, error_code, error_message, lease_owner, lease_expires_at, "
     "created_at, updated_at, started_at, finished_at, interrupt_count, role, skill, reviewer_routing_json, "
     "post_attempts, post_retry_since, retry_at, retry_result_json, posted_confidence, "
-    "seat_retry_count, verify_pending_post, required_check_incomplete, run_id"
+    "seat_retry_count, verify_pending_post, required_check_incomplete, run_id, "
+    "output_retry_count, output_retry_since"
 )
 # Queue mutations address the current table. Reads that include earlier rounds use both.
 _REQUEST_HISTORY = (
@@ -459,6 +469,9 @@ class AutoReviewRequest:
     # Names the newest run. A new claim changes it, and a requeue keeps it, so a run
     # that lost the review stays distinct from the next one while the review waits.
     run_id: str = ""
+    # Retries after an answer that could not be read, and when the first one failed.
+    output_retry_count: int = 0
+    output_retry_since: float = 0.0
 
 
 _DISPOSITION_COLUMNS = (
@@ -1120,6 +1133,13 @@ class AutoReviewStore:
                     "UPDATE review_deliveries SET request_id = ? WHERE delivery_key = ?",
                     (row.id, delivery_key),
                 )
+                if row.state == "queued" and row.output_retry_count and row.retry_at > now:
+                    # Someone asked for this review now, so its next retry does not wait.
+                    cur.execute(
+                        "UPDATE auto_review_requests SET retry_at = ?, updated_at = ? "
+                        "WHERE id = ? AND state = 'queued'",
+                        (now, now, row.id),
+                    )
             else:
                 datadog.remember_origin(f"auto_review:{request_id}")
             return row, row.id == request_id
@@ -1783,10 +1803,14 @@ class AutoReviewStore:
             ("verify_pending_post", "verify_pending_post INTEGER NOT NULL DEFAULT 0"),
             ("required_check_incomplete", "required_check_incomplete INTEGER NOT NULL DEFAULT 0"),
         )
-        run_id = ("run_id", "run_id TEXT NOT NULL DEFAULT ''")
+        newer = (
+            ("run_id", "run_id TEXT NOT NULL DEFAULT ''"),
+            ("output_retry_count", "output_retry_count INTEGER NOT NULL DEFAULT 0"),
+            ("output_retry_since", "output_retry_since DOUBLE PRECISION NOT NULL DEFAULT 0"),
+        )
         for table, added in (
-            ("auto_review_requests", (*columns, run_id)),
-            ("auto_review_history", (run_id,)),
+            ("auto_review_requests", (*columns, *newer)),
+            ("auto_review_history", newer),
         ):
             names: set[str] = set()
             exists = "IF NOT EXISTS "
@@ -2267,6 +2291,57 @@ class AutoReviewStore:
                     req.seat_retry_count,
                 ),
             )
+
+    def retry_invalid_output(self, req: AutoReviewRequest, reason: str) -> bool:
+        """Queue a gate review again after an answer that could not be read.
+
+        Later failures of the same review that can clear by themselves use this
+        schedule too, so an outage does not end the retries early. False when the
+        window has ended and the head is skipped, or when the lease was lost.
+        """
+        now = time.time()
+        since = req.output_retry_since or now
+        delay = OUTPUT_RETRY_DELAYS[min(req.output_retry_count, len(OUTPUT_RETRY_DELAYS) - 1)]
+        if now + delay > since + OUTPUT_RETRY_WINDOW_SECONDS:
+            self.mark_skipped(
+                req.id,
+                REVIEW_OUTPUT_INVALID_CODE,
+                reason,
+                lease_owner=req.lease_owner,
+                unposted_only=True,
+            )
+            return False
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET state = 'queued', "
+                "output_retry_count = output_retry_count + 1, output_retry_since = ?, "
+                "error_code = ?, error_message = ?, "
+                "lease_owner = '', lease_expires_at = 0, started_at = 0, finished_at = 0, "
+                "retry_result_json = '', verify_pending_post = 0, "
+                "post_attempts = 0, post_retry_since = 0, "
+                "retry_at = ?, updated_at = ? WHERE id = ? AND state = 'running' "
+                "AND posted_review_id = '' AND lease_owner = ? AND output_retry_count = ?",
+                (
+                    since,
+                    REVIEW_OUTPUT_INVALID_CODE,
+                    reason[:1000],
+                    now + delay,
+                    now,
+                    req.id,
+                    req.lease_owner,
+                    req.output_retry_count,
+                ),
+            )
+            queued = cur.rowcount == 1
+        if queued:
+            logger.warning(
+                "auto review unreadable answer request=%s head=%s retry=%d retry_in=%.0fs",
+                req.id,
+                req.head_sha,
+                req.output_retry_count + 1,
+                delay,
+            )
+        return queued
 
     def defer_recovery(
         self, request_id: str, *, retry_at: float, code: str, message: str, lease_owner: str

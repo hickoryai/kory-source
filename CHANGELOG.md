@@ -24,6 +24,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A review whose answer could not be read is retried.** Kory Source used to give up on
+  the commit until the next pull request event, which a finished pull request never gets.
+  It now runs the gate review again at once with the other gate model, then after 2 and 10
+  minutes and then hourly, for up to 24 hours. Between retries the check shows the
+  failure as "Action required" with the next retry time. See `docs/review-pipeline.md`.
+- **The ship waiter reports a failed review.** It reads the `Kory Source review` check and
+  exits with `FEEDBACK review-failed`, once for each failure, where it used to keep
+  waiting for a review that would not come.
 - **Decision searches finish sooner, most of all just after a server starts.** The startup
   pass that prepares which words a reader may see no longer rests for the time it waited for
   the database, so it finishes sooner. A search that arrives first reads the texts it needs
