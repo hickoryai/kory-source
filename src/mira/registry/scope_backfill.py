@@ -1012,7 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
     dry_run = getattr(args, "dry_run", False)
     registry = get_registry(create=not dry_run)
     if registry is None:
-        raise RegistryError("there is no registry here, and a dry run creates none")
+        sys.stderr.write("there is no registry here, and a dry run creates none\n")
+        return 1
     if args.command == "queue-preview":
         out = QueuedPreview(registry, access=access, model=_model()).run(args.run)
         sys.stdout.write(json.dumps(out) + "\n")

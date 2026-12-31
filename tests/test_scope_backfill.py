@@ -954,13 +954,15 @@ def test_a_dry_run_counts_an_earlier_change_of_the_same_run(reg, replacement_fir
 
 
 @pytest.mark.parametrize("command", ["apply", "undo"])
-def test_a_dry_run_creates_no_registry(tmp_path, monkeypatch, command):
+def test_a_dry_run_creates_no_registry(tmp_path, monkeypatch, capsys, command):
     path = tmp_path / "none" / "registry.db"
     monkeypatch.setattr("mira.registry.default_location", lambda: (None, str(path)))
     monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
     set_registry(None)
-    with rp.policy(rp.manifest()), pytest.raises(RegistryError, match="no registry here"):
-        sb.main([command, "--run", "r", "--approval", "d", "--dry-run"])
+    with rp.policy(rp.manifest()):
+        assert sb.main([command, "--run", "r", "--approval", "d", "--dry-run"]) == 1
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("", "there is no registry here, and a dry run creates none\n")
     assert not path.parent.exists()
 
 
