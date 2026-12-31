@@ -1,6 +1,6 @@
 /** The planning graph as the Processes view zooms it: map, process, job, epic, ticket. */
-import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "@/components/plan-zoom/types"
-import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "@/lib/api/plan-graph"
+import type { ZoomGraph, ZoomItem, ZoomNode, ZoomState } from "../engine/types"
+import { rowId, type PlanGraph, type PlanMap, type PlanTicket } from "../data"
 
 import { olderIndex, openedIn, type Older } from "./zoom-older-rows"
 

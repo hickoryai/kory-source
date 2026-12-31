@@ -1,11 +1,10 @@
 /** A group's decisions in the side list: what each says, who decided it and when. */
-import { Link } from "react-router"
-
-import type { PlanGraph } from "@/lib/api/plan-graph"
+import type { PlanGraph } from "../data"
 import { decisionDate, PENDING_TITLE } from "@/lib/decision-format"
 import { decisionPath } from "@/lib/decision-links"
 import { ROBOT, whoOf } from "@/lib/who"
 
+import { MapLink } from "../map-link"
 import { decisionsOf } from "./model"
 import type { ZoomItem } from "./types"
 
@@ -39,7 +38,7 @@ export function DecisionRows({
         const t = tied[0]!
         return (
           <li key={id} className="[overflow-wrap:anywhere]">
-            <Link className="font-semibold underline underline-offset-2" to={decisionPath(id)}>
+            <MapLink className="font-semibold underline underline-offset-2" to={decisionPath(id)}>
               {!obj ? (
                 `Decision ${t.decisionIds.indexOf(id) + 1} on ${t.name}`
               ) : obj.plain_title_written === false ? (
@@ -47,7 +46,7 @@ export function DecisionRows({
               ) : (
                 obj.plain_title
               )}
-            </Link>
+            </MapLink>
             {obj && who && (
               <p>
                 {who.kind === "agent" && `${ROBOT} `}

@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.app.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "rootDir": "../src",
+    "outDir": "./dist/types",
+    "tsBuildInfoFile": null,
+    "paths": { "@/*": ["../src/*"] }
+  },
+  "include": [],
+  "files": ["../src/zoom-map/index.tsx", "../node_modules/vite/client.d.ts"]
+}

@@ -1,10 +1,10 @@
 /** The planning graph as the Roadmap zooms it: initiative, sub initiative, item, epic, ticket. */
-import type { ZoomFlag, ZoomGraph, ZoomStatus } from "@/components/plan-zoom/types"
-import { rowId, type PlanEpic, type PlanGraph, type PlanRoadmap } from "@/lib/api/plan-graph"
+import type { ZoomFlag, ZoomGraph, ZoomStatus } from "../engine/types"
+import { rowId, type PlanEpic, type PlanGraph, type PlanRoadmap, type RoadmapMilestone } from "../data"
 import { localDay } from "@/lib/date-window"
 import { SUB_TITLE, TOP_TITLE } from "@/lib/roadmap-names"
 
-import { fmt } from "./roadmap-model"
+import { fmt } from "../dates"
 import { jobNodeId, MOST_EPICS, planParts } from "./processes-model"
 import { olderIndex, openedIn, type Older } from "./zoom-older-rows"
 
@@ -64,11 +64,7 @@ function itemFlag(item: Item, asOf: string): ZoomFlag | undefined {
 /** States the server gives a finished item. */
 const FINISHED_ITEM = ["shipped", "in_use", "met"]
 
-export interface RoadmapMilestone {
-  key: string
-  name: string
-  date: string | null
-}
+export type { RoadmapMilestone }
 
 export interface RoadmapZoom {
   graph: ZoomGraph

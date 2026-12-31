@@ -7,7 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import type { PlanGraph } from "@/lib/api/plan-graph"
+import type { PlanGraph } from "../data"
 import { cn } from "@/lib/utils"
 
 import { inSlot, ZoomController, type SheetRequest, type ZoomView } from "./controller"
@@ -96,10 +96,21 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
     window.addEventListener("resize", resize)
     const sized = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null
     sized?.observe(stage.current!)
-    // The theme is a class on the document; repaint when it changes.
-    const themed = new MutationObserver(() => c.restyle())
-    themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+    // The theme is a class on the document, or on a box around the engine in a host; repaint
+    // when it changes.
+    const around = stage.current!
+    let night = around.closest(".dark") !== null
+    const themed = new MutationObserver((changes) => {
+      const now = around.closest(".dark") !== null
+      // Another box's own classes change often; only Day or Night there is a new theme.
+      if (now === night && !changes.some((m) => m.target === document.documentElement)) return
+      night = now
+      c.restyle()
+    })
+    for (let at: Element | null = around; at; at = at.parentElement) themed.observe(at, { attributes: true, attributeFilter: ["class"] })
     void document.fonts?.ready.then(() => c.restyle())
+    // Only the canvas may ask for the map's font in a host, and a canvas does not wait for one.
+    void document.fonts?.load?.('12px "Inter Variable"').then(() => c.restyle(), () => {})
     // The stage, so a pinch still works with an item's page over the canvas.
     const el = stage.current!
     el.addEventListener("wheel", c.wheel, { passive: false })
@@ -130,9 +141,17 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   useEffect(() => {
     controller.current?.makeRoom(slotPlace ? { place: slotPlace, height: slotHeight } : null)
   }, [slotPlace, slotHeight])
+  // A start the node set does not hold yet waits for the read that brings it, and is used once.
+  const waiting = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (start) controller.current?.travel(start)
+    waiting.current = start
   }, [start, startVisit])
+  useEffect(() => {
+    const to = waiting.current
+    if (!to || !controller.current?.holds(to)) return
+    waiting.current = undefined
+    controller.current.travel(to)
+  }, [graph, start, startVisit])
   useEffect(() => {
     if (controller.current) controller.current.beyond = beyond
   }, [beyond])

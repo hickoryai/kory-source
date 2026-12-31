@@ -3,12 +3,12 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { ZoomController } from "@/components/plan-zoom/controller"
-import { makePose, SLOT_GAP, stageHeight } from "@/components/plan-zoom/layout"
-import { countStates, heldId, itemsOf } from "@/components/plan-zoom/model"
-import { PlanZoom, type PlanZoomProps } from "@/components/plan-zoom/plan-zoom"
-import { newWorkId, withProposed } from "@/components/plan-zoom/proposed"
-import type { ZoomGraph, ZoomItem, ZoomNode } from "@/components/plan-zoom/types"
+import { ZoomController } from "@/zoom-map/engine/controller"
+import { makePose, SLOT_GAP, stageHeight } from "@/zoom-map/engine/layout"
+import { countStates, heldId, itemsOf } from "@/zoom-map/engine/model"
+import { PlanZoom, type PlanZoomProps } from "@/zoom-map/engine/plan-zoom"
+import { newWorkId, withProposed } from "@/zoom-map/engine/proposed"
+import type { ZoomGraph, ZoomItem, ZoomNode } from "@/zoom-map/engine/types"
 
 // A made-up library.
 const item = (key: string, title: string, over: Partial<ZoomItem> = {}): ZoomItem => ({

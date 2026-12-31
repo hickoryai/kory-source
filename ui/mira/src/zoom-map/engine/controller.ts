@@ -544,6 +544,15 @@ export class ZoomController {
   }
 
   /** Travel to a node or an item from outside the canvas. */
+  /** Whether `travel` can reach `to` in the node set as it is now. */
+  holds(to: string): boolean {
+    const id = heldId(this.graph, to)
+    const key = itemKeyOf(id)
+    if (key === null) return this.graph.nodes.has(id)
+    const item = this.graph.items.get(key)
+    return item !== undefined && !item.noPage
+  }
+
   travel(to: string) {
     const id = heldId(this.graph, to)
     const key = itemKeyOf(id)
