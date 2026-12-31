@@ -94,9 +94,9 @@ DEFAULT_EXTRA_BYTES = 400_000
 # How often a gate review runs an unfinished check, inside the one time limit.
 MAX_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 15.0
-# A single call must leave time for the rest of the check and for a fresh turn.
-# This does not change the total check allowance or the review seat's timeout.
-MODEL_TURN_SECONDS = 120.0
+# Above the measured p99 of late turns in completed production checks (164 s).
+# Two full turn attempts leave two minutes of the default check allowance.
+MODEL_TURN_SECONDS = 240.0
 # Kept back from the time limit to close the model session.
 _CLOSE_SECONDS = 10.0
 # Kept free in the text limit for the tool list and output rules of a last step.
@@ -108,6 +108,7 @@ _FINAL_REASONS = frozenset(
         "invalid_package",
         "no_registry",
         "no_seat",
+        "model_turn_timed_out",
         "over_budget",
         "step_cap",
         "timed_out",

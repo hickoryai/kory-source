@@ -210,10 +210,12 @@ async def test_a_stalled_turn_is_retried_with_its_evidence(
     assert any("model_turns=3 model_turn_timeouts=1" in m for m in caplog.messages)
 
 
+@pytest.mark.parametrize("required", [False, True])
 async def test_a_repeated_turn_timeout_leaves_an_unchecked_reason(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    required: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(review_decisions, "MODEL_TURN_SECONDS", 0.01)
+    monkeypatch.setattr(review_decisions, "RETRY_DELAY_SECONDS", 0)
 
     class UnresponsiveRelay(_Relay):
         async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -222,7 +224,7 @@ async def test_a_repeated_turn_timeout_leaves_an_unchecked_reason(
             return await super().__call__(request)
 
     with caplog.at_level(logging.INFO, logger=review_decisions.__name__):
-        result = await _review(UnresponsiveRelay([]))
+        result = await _review(UnresponsiveRelay([]), required=required)
     assert result.decision_review == DecisionReviewReceipt(
         "v1", HEAD, "unchecked", "model_turn_timed_out"
     )
