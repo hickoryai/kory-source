@@ -3121,6 +3121,7 @@ class AutoReviewStore:
                 if cur.rowcount != 1:
                     skipped.append(work.id)
                     continue
+                first_claim = not work.claim_id
                 work.claim_id = claim_id
                 if work.request_id and not work.is_close:
                     cur.execute(
@@ -3131,6 +3132,8 @@ class AutoReviewStore:
                 break
             else:
                 return None
+        if first_claim and work.request_id and not work.is_close:
+            queue_metrics.review_call_claimed(time.time() - work.created_at)
         if pool is not None and placed[work.id]:
             pool.started(work.request_id)
         return work

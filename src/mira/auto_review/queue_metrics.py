@@ -79,9 +79,9 @@ def review_queue(snapshot: QueueSnapshot) -> None:
     _emit({"event": QUEUE_EVENT, **record})
 
 
-def review_call_offered(seconds: float) -> None:
-    """Measure from queue insertion to the server building the worker's response."""
-    _emit({"event": "review_call_offered", "ready_to_offer_seconds": round(max(0.0, seconds), 3)})
+def review_call_claimed(seconds: float) -> None:
+    """Measure from queue insertion to the first committed worker claim."""
+    _emit({"event": "review_call_claimed", "ready_to_claim_seconds": round(max(0.0, seconds), 3)})
 
 
 def review_finished(

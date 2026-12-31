@@ -117,6 +117,7 @@ def seat(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRA_KORY_TOKEN", BEARER)
     monkeypatch.delenv("KORY_SOURCE_WORKER_TICKETS", raising=False)
     monkeypatch.setattr(seat_worker, "POLL_SECONDS", 0.005)
+    monkeypatch.setattr(seat_worker, "PICKUP_POLL_SECONDS", 0.005)
     monkeypatch.setattr(tickets, "ROUND_SECONDS", 0.01)
     monkeypatch.setattr(tickets, "NOT_READY_SECONDS", 0.01)
     path = tmp_path / "workstation" / "association.json"

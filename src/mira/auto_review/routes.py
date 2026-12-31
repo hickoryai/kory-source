@@ -27,7 +27,6 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
-from mira.auto_review import queue_metrics
 from mira.auto_review.config import ENV_TOKEN, MAX_ASSOCIATION_CHARS, set_paused, switch_view
 from mira.auto_review.reviewer_routing import prompt_models
 from mira.auto_review.store import IMPORT_TURN_SETTING, AutoReviewStore, AutoReviewWork
@@ -437,23 +436,19 @@ def _next_work(
             store.end_import_turn(turn)
     if work is None:
         return Response(status_code=204)
-    queue_wait = max(0, time.time() - work.created_at)
     offer: dict[str, Any] = {
         "work_id": work.id,
         "request_id": work.request_id,
         "close": work.is_close,
         "body": work.seat_body(),
         "timeout_seconds": work.timeout_seconds,
-        "queue_wait_seconds": queue_wait,
+        "queue_wait_seconds": max(0, time.time() - work.created_at),
     }
     if worker.box and pool is not None:
         offer["claim_id"] = work.claim_id
         models = () if work.is_close else prompt_models(work.prompt, work.model)
         offer["pool"] = pool.terms(pool.chosen_model(models))
-    response = JSONResponse(offer)
-    if work.request_id and not work.is_close:
-        queue_metrics.review_call_offered(time.time() - work.created_at)
-    return response
+    return JSONResponse(offer)
 
 
 @router.post("/work/{work_id}/hand-back")
