@@ -154,6 +154,14 @@ this once for that sha, as its own comment, then start the waiter again:
 🤖 Kory has not reviewed head <full sha>. This ship is waiting for a qualifying review of this head or a confirmed Kory Source outage.
 ```
 
+The waiter also reads the `Kory Source review` check of the head. When that check says the
+review failed without a result, the waiter prints `review-failed` without waiting for the 30
+minutes. Request the review once for that head and start the waiter again with the verdict's
+`ack=`, so only a later failure ends the wait. Pull requests on one commit share the
+check. While it shows another pull request, the waiter does not use it. When it fails again, tell your user the
+reason and do not request it again. Kory Source keeps retrying an unreadable answer for 24
+hours, but a cause that is always there fails every time.
+
 An empty body, bad JSON, an error object or a failed page is unreadable, not absent. `[]`
 is absent. Do not ship on an unreadable read.
 

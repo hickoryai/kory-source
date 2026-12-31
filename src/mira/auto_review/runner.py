@@ -60,8 +60,8 @@ from mira.auto_review.reviewer_routing import (
 from mira.auto_review.store import (
     POST_TRANSIENT_FAILED_CODE,
     PROVIDER_ERROR_CODE,
+    PULL_CLOSED_CODE,
     RETRYABLE_SKIP_CODES,
-    REVIEW_OUTPUT_INVALID_CODE,
     AutoReviewRequest,
     AutoReviewStore,
     AutoReviewWork,
@@ -528,18 +528,40 @@ async def execute_request(
     recovery_token = review_recovery_route.set(None)
     routing_token = review_routing_context.set(None)
     try:
-        reader = await reader_factory(req.owner, req.repo, req.installation_id)
         live = None
         try:
-            if current.seat_retry_count or current.verify_pending_post:
+            reader = await reader_factory(req.owner, req.repo, req.installation_id)
+            if (
+                current.seat_retry_count
+                or current.verify_pending_post
+                or current.output_retry_count
+            ):
                 live = await reader.get_pull(req.pr_number)
+            if (
+                live is not None
+                and live.state != "open"
+                and current.output_retry_count
+                and not current.verify_pending_post
+            ):
+                # Reopening the pull request queues this head again.
+                await finish(
+                    store.mark_skipped,
+                    req.id,
+                    PULL_CLOSED_CODE,
+                    "The pull request closed before the retry.",
+                    lease_owner=req.lease_owner,
+                )
+                return
             if live is None or live.head_sha == req.head_sha:
                 fetch_started = time.monotonic()
                 snapshot = await capture(reader, req)
                 await finish(store.set_author, req.id, snapshot.meta.author)
         except Exception as exc:
             if not (
-                current.seat_retry_count or current.verify_pending_post or current.retry_result_json
+                current.seat_retry_count
+                or current.verify_pending_post
+                or current.retry_result_json
+                or current.output_retry_count
             ):
                 raise
             if isinstance(exc, SnapshotError) and exc.code not in RETRYABLE_SKIP_CODES:
@@ -600,7 +622,13 @@ async def execute_request(
                 history_unavailable = True
             previous = await _previous_company(reader, req, posted_reviews)
             routing = review_routing(
-                role, req.skill, detected, previous, history_unavailable=history_unavailable
+                role,
+                req.skill,
+                detected,
+                previous,
+                history_unavailable=history_unavailable,
+                # A retry after an unreadable answer starts with the other gate model.
+                alternate=req.output_retry_count % 2 == 1,
             )
             review_routing_context.set(routing)
             review_skill_line.set(
@@ -775,7 +803,12 @@ async def execute_request(
         await finish(store.requeue_unposted, req.id, lease_owner=req.lease_owner)
         raise
     except SnapshotError as exc:
-        await finish(store.mark_skipped, req.id, exc.code, str(exc), lease_owner=req.lease_owner)
+        if req.output_retry_count and exc.code in RETRYABLE_SKIP_CODES:
+            await finish(store.retry_invalid_output, req, str(exc), code=exc.code)
+        else:
+            await finish(
+                store.mark_skipped, req.id, exc.code, str(exc), lease_owner=req.lease_owner
+            )
     except Exception as exc:
         logger.exception("auto review %s failed", req.id)
         if (
@@ -783,13 +816,12 @@ async def execute_request(
             and isinstance(exc, LLMError)
             and exc.code in {"kory_bad_response", "kory_empty_response"}
         ):
+            await finish(store.retry_invalid_output, req, exc.safe_message)
+        elif req.output_retry_count and (outage := _provider_outage_code(exc)):
+            # An outage between retries must not end them.
+            message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
             await finish(
-                store.mark_skipped,
-                req.id,
-                REVIEW_OUTPUT_INVALID_CODE,
-                exc.safe_message,
-                lease_owner=req.lease_owner,
-                unposted_only=True,
+                store.retry_invalid_output, req, f"{outage}: {message}", code=PROVIDER_ERROR_CODE
             )
         elif seat_failure := _provider_outage_code(exc, seat_only=True):
             message = exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__
@@ -853,12 +885,16 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
     """Queue a retrying head again after GitHub could not be read.
 
     A head with a saved review waits on the transient post schedule and
-    fails once its window is spent. A seat retry uses one of its retries.
+    fails once its window is spent. A retry after an unreadable answer stays on
+    that schedule. A seat retry uses one of its retries.
     """
     message = f"{type(exc).__name__}: {exc}"
     logger.warning("auto review retry could not read GitHub request=%s: %s", row.id, message)
     if not (row.verify_pending_post or row.retry_result_json):
-        store.retry_seat_failure(row, f"pull_unavailable: {message}")
+        if row.output_retry_count:
+            store.retry_invalid_output(row, message, code="github_unavailable")
+        else:
+            store.retry_seat_failure(row, f"pull_unavailable: {message}")
         return
     now = time.time()
     attempt = int(row.post_attempts or 0) + 1
@@ -880,6 +916,21 @@ def _defer_retry_fetch(store: AutoReviewStore, row: AutoReviewRequest, exc: Exce
         message=message,
         lease_owner=row.lease_owner,
     )
+
+
+def _defer_late_retry(store: AutoReviewStore, job: AutoReviewRequest, message: str) -> None:
+    """Queue a retry again after it ran past its deadline.
+
+    A finished review keeps its result and waits to post. The row is read again,
+    because the claim that started ``job`` does not show what the run stored.
+    """
+    row = store.get(job.id)
+    if row is None or row.state != "running" or row.run_id != job.run_id:
+        return
+    if row.retry_result_json:
+        _defer_retry_fetch(store, row, TimeoutError(message))
+    else:
+        store.retry_invalid_output(row, message, code="deadline_exceeded")
 
 
 # Provider failures that can clear by themselves: no free seat, a workstation
@@ -1351,14 +1402,18 @@ class AutoReviewExecutor:
                         self.store, job, self.reader_factory, on_request_changed=request_changed
                     )
         except TimeoutError:
-            await finish(
-                self.store.mark_skipped,
-                job.id,
-                "deadline_exceeded",
-                "the review did not finish in time",
-                lease_owner=self.worker_id,
-                unposted_only=True,
-            )
+            late = "the review did not finish in time"
+            if job.output_retry_count:
+                await finish(_defer_late_retry, self.store, job, late)
+            else:
+                await finish(
+                    self.store.mark_skipped,
+                    job.id,
+                    "deadline_exceeded",
+                    late,
+                    lease_owner=self.worker_id,
+                    unposted_only=True,
+                )
         except asyncio.CancelledError:
             await finish(self.store.requeue_unposted, job.id, lease_owner=self.worker_id)
             raise

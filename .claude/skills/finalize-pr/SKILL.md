@@ -115,6 +115,8 @@ Each round:
    the current head, each further one the same way, then request the re-review.
 6. **Wait with `<ship-pr>/scripts/wait-for-pr-feedback.sh <n>`** in the background. How to
    start it and what each verdict means: [Waiting on a PR](../ship-pr/references/ci-wait.md).
+   `review-failed` means the review failed without a result: request it once for that head,
+   and report the reason when it fails again.
    `waiting-for-kory` means request the review once for that head, start the waiter again
    and say so.
 

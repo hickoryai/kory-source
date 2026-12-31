@@ -118,9 +118,18 @@ class _Installation:
     next_at: float = 0.0
 
 
+def _shown_state(status: ReviewStatus) -> ReviewState:
+    """The state whose check shows ``status``.
+
+    A review with a ``retry_at`` failed again right after its first retry. It shows as
+    failed while the next retry waits, because a repeated failure can need a person.
+    """
+    return "skipped" if status.retry_at else status.state
+
+
 def check_payload(owner: str, repo: str, status: ReviewStatus) -> dict[str, Any]:
     """The check run fields that show ``status``."""
-    state, conclusion = CHECK_STATES[status.state]
+    state, conclusion = CHECK_STATES[_shown_state(status)]
     payload: dict[str, Any] = {
         "status": state,
         "details_url": f"{_web_url()}/{owner}/{repo}/pull/{status.pr_number}",
@@ -128,6 +137,10 @@ def check_payload(owner: str, repo: str, status: ReviewStatus) -> dict[str, Any]
     }
     if conclusion:
         payload["conclusion"] = conclusion
+    if conclusion == "action_required" and status.failed_at:
+        # Tells one failure from the next. GitHub's own time would be the time of the
+        # write, and a check that goes from one failure to the next can keep the old one.
+        payload["completed_at"] = status.failed_at.replace("+00:00", "Z")
     if status.started_at and state != "queued":
         payload["started_at"] = status.started_at.replace("+00:00", "Z")
     return payload
@@ -137,7 +150,11 @@ def most_urgent(statuses: Iterable[ReviewStatus]) -> ReviewStatus | None:
     known = [status for status in statuses if status.state in CHECK_STATES]
     return min(
         known,
-        key=lambda status: (ATTENTION_ORDER.index(status.state), -status.pr_number),
+        key=lambda status: (
+            ATTENTION_ORDER.index(_shown_state(status)),
+            bool(status.retry_at),  # A review that gave up comes before one that retries.
+            -status.pr_number,
+        ),
         default=None,
     )
 

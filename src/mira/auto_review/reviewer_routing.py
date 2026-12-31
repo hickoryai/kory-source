@@ -165,12 +165,16 @@ def review_routing(
     previous: str,
     *,
     history_unavailable: bool = False,
+    alternate: bool = False,
 ) -> ReviewerRouting:
+    """The models a review may use, in order. ``alternate`` swaps the two gate models."""
     avoided = detected | {previous}
     exclude: tuple[str, ...] = ()
     if role == "gate":
         # Keep both gate models ahead of Grok even when variety steers the first pick.
         sol_first = previous == "claude" or ("claude" in detected and "codex" not in detected)
+        if alternate:
+            sol_first = not sol_first
         order = ("sol", "opus", "grok") if sol_first else ("opus", "sol", "grok")
     elif pass_id == GROK_OPINION_PASS:
         order = ("grok",)
