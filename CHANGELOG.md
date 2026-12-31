@@ -40,8 +40,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The startup pass gives way to the search beside a save.** The pass that prepares which
   words a reader may see pauses at selected points while a `search_decisions` call runs, for
   at most two seconds in each batch. Then it goes on, also beside a search that still runs.
-  A pass that is told to end now also ends within a batch. Results and what stays hidden are
-  the same.
+  A pass that is told to end now also ends within a batch, also while it keeps the answers
+  it prepared. Results and what stays hidden are the same.
 - **Decision searches finish sooner, most of all just after a server starts.** The startup
   pass that prepares which words a reader may see no longer rests for the time it waited for
   the database, so it finishes sooner. A search that arrives first reads the texts it needs
