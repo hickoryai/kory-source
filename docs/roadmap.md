@@ -72,7 +72,7 @@ The load file can also carry a written conflict.
 The Roadmap page has one tab per loaded roadmap. It shows real time only.
 
 - **Overview:** Today (everyone or one person), four answers, the timeline, the
-  sub initiatives grouped by initiative, and the fleets.
+  initiatives, with sub initiatives grouped under theirs, and the fleets.
 - **Initiatives:** filters, sorting, a side panel and one page per initiative.
 - **Milestones:** each milestone's journey, deliverables, decision and what it
   needs.
@@ -82,7 +82,7 @@ The Roadmap page has one tab per loaded roadmap. It shows real time only.
   opens a panel with everything dated on it.
 - **Graph:** deliverables in columns by milestone, the needs between them and the
   path that decides a date.
-- **Team and fleets:** each person's sub initiatives, boxes, live sessions and what
+- **Team and fleets:** each person's initiatives, boxes, live sessions and what
   shipped this week, the items with no owner, and a section per person. A session
   names an item only through its ticket; otherwise it reads `No agent work
   linked`.
@@ -147,7 +147,7 @@ and neither does being a dashboard admin.
 
 | Change | Who |
 |---|---|
-| Owner of an item or of an initiative | The leader, or the sponsor of its initiative. |
+| Owner of an item or of a sub initiative | The leader, or the sponsor of the top-level initiative that contains the item or sub initiative. |
 | Sponsor of an initiative | The leader. |
 | Item date | Owner side. A reason is required. |
 | Milestone date | The leader. A reason is required. |
@@ -293,7 +293,7 @@ sessions are those the Agents page shows.
 | `/{key}/decisions/{ticket}/context` | The layers above a decision's ticket, and what waits on that work. Empty when no item counts the ticket. |
 | `/{key}/decision-contexts?ticket=&ticket=` | The same for up to 100 tickets in one read, keyed by ticket. More are refused with status 400. |
 | `/{key}/graph?milestone=` | Deliverables, needs, critical path. |
-| `/{key}/team` | People, their sub initiatives, workstations and sessions. |
+| `/{key}/team` | People, their initiatives, workstations and sessions. |
 | `/{key}/people/{person}` | One person's section. |
 
 ## Snapshots

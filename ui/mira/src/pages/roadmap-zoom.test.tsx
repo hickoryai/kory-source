@@ -9,7 +9,7 @@ import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-gr
 import { roadmapApi } from "@/lib/api/roadmap"
 
 import { processesGraph } from "./processes-model"
-import { countLevels } from "@/lib/roadmap-names"
+import { countLevels, listName } from "@/lib/roadmap-names"
 
 import { RoadmapZoomView } from "./roadmap-zoom"
 import { roadmapGraph, type RoadmapMilestone } from "./roadmap-zoom-model"
@@ -271,6 +271,10 @@ describe("the roadmap zoom graph", () => {
   it("counts each level by its own name in a list that holds both", () => {
     expect(countLevels([{}, { parent: "a" }, { parent: "a" }])).toBe("1 initiative, 2 sub initiatives")
     expect(countLevels([{ parent: "a" }])).toBe("1 sub initiative")
+    expect(countLevels([])).toBe("0 initiatives")
+    expect(listName([])).toBe("initiative")
+    expect(listName([{ parent: "a" }])).toBe("sub initiative")
+    expect(listName([{ parent: "a" }, {}])).toBe("initiative")
   })
 
   it("mutes a group with no work in the window and counts what the read left out", () => {

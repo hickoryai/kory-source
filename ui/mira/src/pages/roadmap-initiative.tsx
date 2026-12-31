@@ -13,7 +13,7 @@ import {
 } from "@/lib/api/roadmap"
 import { registryApi } from "@/lib/api/registry"
 import { useAsync } from "@/lib/hooks"
-import { levelName, SUB } from "@/lib/roadmap-names"
+import { levelName, SUB, TOP } from "@/lib/roadmap-names"
 
 import {
   ago,
@@ -89,7 +89,7 @@ export function InitiativesView({
           <Table groups={list.groups} history={history} sort={sort} onSort={onSort} />
         ) : (
           <p className="quiet" style={{ padding: "14px 16px" }}>
-            No {SUB} matches this filter.
+            No {TOP} matches this filter.
           </p>
         )}
         {started && <Legend expected />}
@@ -506,17 +506,17 @@ function Page({ roadmap, page, onBack }: { roadmap: string; page: InitiativePage
           ))}
           {!deliverables.length && <p className="quiet">No deliverable is linked to this {levelName(ini.company)}.</p>}
         </Card>
-        <Card title="Needs and unblocks" note={`other ${SUB}s`}>
+        <Card title="Needs and unblocks" note={`other ${TOP}s`}>
           <h4 style={{ marginTop: 2 }}>Needs</h4>
           {needs.map((e) => (
             <ItemLine key={e.key} item={e} />
           ))}
-          {!needs.length && <p className="quiet">Nothing from another {SUB}.</p>}
+          {!needs.length && <p className="quiet">Nothing from another {TOP}.</p>}
           <h4>Unblocks</h4>
           {feeds.map((e) => (
             <ItemLine key={e.key} item={e} />
           ))}
-          {!feeds.length && <p className="quiet">Nothing in another {SUB}.</p>}
+          {!feeds.length && <p className="quiet">Nothing in another {TOP}.</p>}
         </Card>
         <Card title="History" note={weeks.length ? `last ${plural(weeks.length, "week")}` : "no snapshot yet"}>
           {weeks.map((w) => {

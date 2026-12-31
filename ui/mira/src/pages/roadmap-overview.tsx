@@ -699,7 +699,7 @@ export function OverviewView({
           <Table groups={over.groups} history={over.changes.available} />
         ) : (
           <p className="quiet" style={{ padding: "14px 16px" }}>
-            {who ? `${who} owns no ${SUB}.` : "No initiative is loaded."}
+            {who ? `${who} owns no ${TOP}.` : "No initiative is loaded."}
           </p>
         )}
         {over.started && count > 0 && <Legend expected />}
