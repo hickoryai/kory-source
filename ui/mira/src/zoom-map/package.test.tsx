@@ -164,6 +164,19 @@ describe("a host that changes what it passes", () => {
       },
       "no session",
     ],
+    ["an Error whose message is null", () => Promise.reject(Object.assign(new Error(), { message: null })), "The read failed."],
+    ["an Error whose message is a number", () => Promise.reject(Object.assign(new Error(), { message: 42 })), "The read failed."],
+    ["an object whose message is a number", () => Promise.reject({ message: 42 }), "The read failed."],
+    [
+      "a message that cannot be read",
+      () =>
+        Promise.reject({
+          get message(): string {
+            throw new Error("no message")
+          },
+        }),
+      "The read failed.",
+    ],
   ])("keeps the map and shows a later read that fails with %s", async (_, fail, shown) => {
     const read = host()
     const { rerender, onController } = await mounted((c) => <ProcessesMap read={read} onController={c} />)

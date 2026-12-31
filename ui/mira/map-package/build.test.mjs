@@ -16,6 +16,34 @@ beforeAll(() => {
   execFileSync("node", [path.join(here, "build.mjs")], { stdio: "pipe", env: { ...process.env, NODE_ENV: "production" } })
 }, 180_000)
 
+/** What is wrong with a stylesheet's animations, as lines that name each one. */
+function animationFaults(sheet) {
+  const frames = []
+  sheet.walkAtRules(/keyframes$/, (rule) => frames.push(rule.params))
+  const uses = []
+  sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => uses.push(d.value))
+  const faults = frames.filter((name) => !name.startsWith("kory-map-")).map((name) => `${name} is not the map's own`)
+  for (const name of frames.map((frame) => frame.replace(/^kory-map-/, "")))
+    if (uses.some((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value))) faults.push(`${name} is used bare`)
+  const used = new Set(uses.flatMap(animationNames))
+  for (const name of used) if (!frames.includes(name)) faults.push(`${name} has no @keyframes`)
+  for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) if (!used.has(name)) faults.push(`${name} is not used`)
+  return faults
+}
+
+/** The words an `animation` value may hold that do not name an animation. */
+const KEYWORDS = new Set(
+  "alternate alternate-reverse backwards both ease ease-in ease-in-out ease-out forwards infinite inherit initial linear none normal paused reverse running step-end step-start unset".split(" "),
+)
+
+/** The animations an `animation` value names, once its functions, numbers and keywords are gone. */
+function animationNames(value) {
+  let rest = value
+  // Innermost first: `var()` may hold another function.
+  for (let last; last !== rest; ) [last, rest] = [rest, rest.replace(/[\w-]+\([^()]*\)/g, " ")]
+  return rest.split(/[\s,]+/).filter((word) => /^-?[a-z_][\w-]*$/i.test(word) && !KEYWORDS.has(word))
+}
+
 describe("@kory-source/map", () => {
   it("is packed for a host to install", () => {
     expect(existsSync(path.join(here, "kory-source-map-0.1.0.tgz"))).toBe(true)
@@ -45,16 +73,20 @@ describe("@kory-source/map", () => {
   })
 
   it("keeps its animations apart from the host's", () => {
+    expect(animationFaults(postcss.parse(text("map.css")))).toEqual([])
+  })
+
+  it("notices an animation whose definition is gone", () => {
     const sheet = postcss.parse(text("map.css"))
-    const frames = []
-    sheet.walkAtRules(/keyframes$/, (rule) => frames.push(rule.params))
-    expect(frames.length).toBeGreaterThan(0)
-    for (const name of frames) expect(name).toMatch(/^kory-map-/)
-    const bare = frames.map((name) => name.slice("kory-map-".length))
-    const uses = []
-    sheet.walkDecls(/^(animation|animation-name|--animate-.+)$/, (d) => uses.push(d.value))
-    for (const name of bare) expect(uses.filter((value) => new RegExp(`(^|[\\s,])${name}([\\s,]|$)`).test(value)), name).toEqual([])
-    for (const name of ["kory-map-enter", "kory-map-pz-pulse"]) expect(uses.some((value) => value.includes(name)), name).toBe(true)
+    const names = []
+    sheet.walkAtRules(/keyframes$/, (rule) => names.push(rule.params))
+    for (const name of names) {
+      const without = sheet.clone()
+      without.walkAtRules(/keyframes$/, (rule) => {
+        if (rule.params === name) rule.remove()
+      })
+      expect(animationFaults(without).join("\n"), name).toContain(name)
+    }
   })
 
   it("keeps every rule in its own box and off the host's slot", () => {
