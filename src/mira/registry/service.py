@@ -24,7 +24,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
@@ -5184,7 +5184,7 @@ class Registry:
         actor: Actor,
         *,
         still: Callable[[dict], bool],
-        dry_run: bool = False,
+        rehearsed: set[str] | None = None,
     ) -> bool:
         """Make an older shared decision Personal, for the operator's ``scope_backfill``.
 
@@ -5192,8 +5192,11 @@ class Registry:
         digest is in the text they typed, so an approval of anything else counts for
         nothing. An imported decision never changes, nor one whose scope ever changed: an
         old approval cannot answer a later choice. The event in the decision's history
-        is what an undo goes by. With ``dry_run`` it answers or refuses the same and
-        writes nothing.
+        is what an undo goes by.
+
+        With ``rehearsed`` it answers or refuses the same and writes nothing. That is the
+        set of decisions whose change was rehearsed before in the same run. Each counts as
+        made for the next one, and this one is added.
         """
         row = next((r for r in candidates if r["decision_id"] == object_id), None)
         if row is None:
@@ -5212,7 +5215,7 @@ class Registry:
             return still(obj)
 
         return self._backfill(
-            object_id, _access.PERSONAL, actor, own, approval, text, labels, dry_run=dry_run
+            object_id, _access.PERSONAL, actor, own, approval, text, labels, rehearsed=rehearsed
         )
 
     def undo_backfill_scope(
@@ -5223,12 +5226,12 @@ class Registry:
         actor: Actor,
         *,
         still: Callable[[dict], bool],
-        dry_run: bool = False,
+        rehearsed: set[str] | None = None,
     ) -> bool:
         """Give a decision back the scope it had before ``backfill_scope`` changed it.
 
         Its owner approves the undo of the whole ``run``, for their own decisions.
-        ``dry_run`` is as in ``backfill_scope``.
+        ``rehearsed`` is as in ``backfill_scope``.
         """
         events = [e for e in self._scope_events(object_id) if e.get(_BACKFILL_RUN) == run]
         if not events:
@@ -5243,7 +5246,7 @@ class Registry:
         text = _approval.undo_text(run)
         before = events[0]["scope_before"]
         return self._backfill(
-            object_id, before, actor, only, approval, text, labels, dry_run=dry_run
+            object_id, before, actor, only, approval, text, labels, rehearsed=rehearsed
         )
 
     def scope_backfill_events(self, run: str) -> list[dict]:
@@ -5275,7 +5278,7 @@ class Registry:
         text: str,
         labels: dict[str, Any],
         *,
-        dry_run: bool,
+        rehearsed: set[str] | None,
     ) -> bool:
         """``set_scope`` by its owner's approval instead of a person's own rights.
 
@@ -5304,7 +5307,7 @@ class Registry:
                 parent=_BACKFILL_PARENT
                 + str(labels.get(_BACKFILL_RUN, labels.get(_BACKFILL_UNDONE))),
                 hold={approval},
-                dry_run=dry_run,
+                rehearsed=rehearsed,
             )
         except NotFound:
             raise Forbidden("the approval or the decision does not exist") from None
@@ -5323,13 +5326,13 @@ class Registry:
         labels: dict[str, Any] | None = None,
         parent: str = "",
         hold: Iterable[str] = (),
-        dry_run: bool = False,
+        rehearsed: set[str] | None = None,
     ) -> dict:
         """Write a scope. ``current`` reads the locked row, and raises to refuse.
 
         ``people`` are the caller's own identities, to pick an owner known by two.
         ``hold`` are other records to lock with it, because ``current`` reads them.
-        ``dry_run`` stops after the last check, before the first write.
+        ``rehearsed`` stops it after the last check, before the first write.
         """
         requeued = False
         # Both ends of each replacement, so that no other one's scope changes
@@ -5355,9 +5358,10 @@ class Registry:
                     if self._replaced_by_link(rel):
                         self._require_same_audience(obj, self.get(rel["target_id"]))
             elif before == _access.PERSONAL:
-                self.require_shareable(object_id)
+                self.require_shareable(object_id, shared=rehearsed or ())
             self._validate(obj)
-            if dry_run:
+            if rehearsed is not None:
+                rehearsed.add(object_id)
                 return obj
             # Shared decisions recorded while it was Personal were not compared with it.
             requeued = self.conflict_check_reason(object_id) == PRIVATE or (
@@ -5384,9 +5388,14 @@ class Registry:
             _wake_recheck()
         return saved
 
-    def require_shareable(self, object_id: str) -> None:
-        """Refuse to share a decision that a Personal one replaced."""
+    def require_shareable(self, object_id: str, *, shared: Collection[str] = ()) -> None:
+        """Refuse to share a decision that a Personal one replaced.
+
+        Those in ``shared`` count as shared already.
+        """
         for rel in self.relationships(object_id, direction="in"):
+            if rel["source_id"] in shared:
+                continue
             if self._replaced_by_link(rel) and _access.is_personal(self.get(rel["source_id"])):
                 raise RegistryError(
                     f"a personal decision replaced {object_id}; share that one first"

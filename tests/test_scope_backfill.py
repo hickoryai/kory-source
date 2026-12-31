@@ -941,6 +941,29 @@ def test_a_dry_run_counts_what_the_real_run_then_does(reg):
     assert rehearsed(reg, undo)["counts"] == {**left, "already_undone": 1}
 
 
+@pytest.mark.parametrize("replacement_first", [True, False])
+def test_a_dry_run_counts_an_earlier_change_of_the_same_run(reg, replacement_first):
+    """A shared replacement lets the decision that it replaced be shared after it."""
+    first, second = sorted((put(reg, "I prefer tea"), put(reg, "I prefer coffee")))
+    run = applied(reg)["run"]
+    ends = (first, second) if replacement_first else (second, first)
+    reg._add_rel(*ends, "supersedes", MINE)
+    approval = says(reg, undo_text(run))
+    counts = rehearsed(reg, lambda passes: passes.undo(run, approval))["counts"]
+    assert counts == ({"undone": 2} if replacement_first else {"undone": 1, "refused": 1})
+
+
+@pytest.mark.parametrize("command", ["apply", "undo"])
+def test_a_dry_run_creates_no_registry(tmp_path, monkeypatch, command):
+    path = tmp_path / "none" / "registry.db"
+    monkeypatch.setattr("mira.registry.default_location", lambda: (None, str(path)))
+    monkeypatch.setenv("REGISTRY_IMPORT_OPERATOR", rp.OPERATOR)
+    set_registry(None)
+    with rp.policy(rp.manifest()), pytest.raises(RegistryError, match="no registry here"):
+        sb.main([command, "--run", "r", "--approval", "d", "--dry-run"])
+    assert not path.parent.exists()
+
+
 @pytest.mark.parametrize("flaw", [*FLAWS, "someone_else"])
 def test_a_dry_run_refuses_what_the_real_run_refuses(reg, flaw):
     put(reg, "I prefer tea")

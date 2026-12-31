@@ -313,6 +313,10 @@ class ScopeBackfill:
         # ``apply`` and ``undo`` run every check and count, and stop before each write.
         self.dry_run = dry_run
 
+    def _rehearsal(self) -> set[str] | None:
+        """For ``Registry.backfill_scope``: what one dry run would have changed so far."""
+        return set() if self.dry_run else None
+
     def _operator(self) -> str:
         """The operator's corpus, while the live policy still lists them."""
         require_import(self.access)
@@ -572,7 +576,7 @@ class ScopeBackfill:
                 approval,
                 ACTOR,
                 still=still,
-                dry_run=self.dry_run,
+                rehearsed=self._rehearsal(),
             ),
             row["decision_id"],
             APPLIED,
@@ -599,6 +603,7 @@ class ScopeBackfill:
         events = self.registry.scope_backfill_events(run)
         if not events:
             raise RegistryError(f"{run} is no apply run")
+        rehearsed = self._rehearsal()
         undone = {e["object_id"] for e in events if e.get("undone_run") == run}
         counts: Counter[str] = Counter()
         for event in events:
@@ -627,7 +632,7 @@ class ScopeBackfill:
                         approval,
                         ACTOR,
                         still=still,
-                        dry_run=self.dry_run,
+                        rehearsed=rehearsed,
                     ),
                     object_id,
                     UNDONE,
@@ -1004,8 +1009,10 @@ def main(argv: list[str] | None = None) -> int:
     from mira.registry.access import operator_context
 
     access = operator_context()
-    registry = get_registry()
-    assert registry is not None
+    dry_run = getattr(args, "dry_run", False)
+    registry = get_registry(create=not dry_run)
+    if registry is None:
+        raise RegistryError("there is no registry here, and a dry run creates none")
     if args.command == "queue-preview":
         out = QueuedPreview(registry, access=access, model=_model()).run(args.run)
         sys.stdout.write(json.dumps(out) + "\n")
@@ -1015,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
         registry,
         access=access,
         classify=answers(given) if given else _no_answer,
-        dry_run=getattr(args, "dry_run", False),
+        dry_run=dry_run,
     )
 
     def emit(value: Any, indent: int | None = None) -> None:
