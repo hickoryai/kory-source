@@ -339,6 +339,85 @@ describe("a proposed ticket", () => {
     }
   })
 
+  /** A root of many groups, the first holding filed tickets with long keys. */
+  const crowded = (count: number, loose = false) => {
+    const graph = library()
+    const others = Array.from({ length: 7 }, (_, i) => `g${i}`)
+    for (const id of others) graph.nodes.set(id, node(id, id, "r", [], []))
+    graph.nodes.set("r", { ...graph.nodes.get("r")!, children: ["lend", "shelve", ...others] })
+    if (loose) graph.nodes.set("shelve", { ...graph.nodes.get("shelve")!, loose: true })
+    return withProposed(graph, Array.from({ length: count }, (_, i) => ({ id: `${i}`, place: "shelve", title: "T", ticket: `HAI-${16960 + i}` })))
+  }
+
+  it.each([
+    [390, 12, false],
+    [390, 60, false],
+    [960, 200, false],
+    [390, 200, true],
+  ])("keeps a long label inside its What band, %d wide with %d tickets (loose: %s)", (width, count, loose) => {
+    const graph = crowded(count, loose)
+    const phone = width < 660
+    const pose = makePose(graph, "r", width, stageHeight(graph, "r", width, 520, phone), phone, (s) => s.length * 6)
+    const panel = pose.by.get("shelve")!
+    const [tag] = pose.tags
+    expect(tag!.y).toBeGreaterThanOrEqual(panel.y + panel.B.hd + panel.B.why)
+    expect(tag!.y + tag!.h).toBeLessThanOrEqual(panel.bands.where.y)
+    for (const box of pose.boxes) expect(Math.min(box.w, box.h)).toBeGreaterThan(0)
+    expect(tag!.lines.join("").replaceAll(" ", "")).toContain(`HAI-${16960 + count - 1}`)
+  })
+
+  it("draws no card label wider than its card once room is made for the shared one", () => {
+    const keys = [...Array.from({ length: 14 }, (_, i) => `LB-${i + 10}`), `AVERYLONGTEAMNAME-${"9".repeat(12)}`]
+    const graph = withProposed(library(), keys.map((ticket, i) => ({ id: `${i}`, place: "shelve", title: "T", ticket })))
+    for (const height of [200, 300, 420, 600]) {
+      const pose = makePose(graph, "shelve", 390, height, true, (s) => s.length * 6)
+      for (const tag of pose.tags.filter((t) => t.key.includes("|"))) {
+        const box = pose.boxes.find((b) => `${b.panel}|${b.item.key}` === tag.key)!
+        expect(tag.x + tag.w).toBeLessThanOrEqual(box.x + box.w)
+        expect(tag.y + tag.h).toBeLessThanOrEqual(box.y + box.h)
+      }
+      const said = pose.tags.flatMap((t) => t.lines).join("").replaceAll(" ", "")
+      for (const key of keys) expect(said).toContain(key)
+    }
+  })
+
+  it("breaks a long key between whole characters", () => {
+    const ticket = "𝔸".repeat(60)
+    const graph = withProposed(library(), [{ ...ask, ticket }])
+    const pose = makePose(graph, "r", 390, 600, true, (s) => s.length * 6)
+    const said = pose.tags.flatMap((t) => t.lines)
+    expect(said.length).toBeGreaterThan(1)
+    for (const line of said) expect(line).not.toMatch(/\p{Surrogate}/u)
+  })
+
+  it("gives each proposal its own box beside a read item of the same id", () => {
+    const graph = library()
+    graph.items.set("new:atlas", item("new:atlas", "A real ticket"))
+    const out = withProposed(graph, [{ ...ask, title: "One" }, { ...ask, id: "atlas'", title: "Two" }])
+    expect([...out.items.values()].filter((t) => t.proposed).map((t) => t.title)).toEqual(["One", "Two"])
+  })
+
+  it("keeps the pick on a proposal whose box had to take another key", () => {
+    let picked: string | undefined
+    const stage = document.createElement("div")
+    const canvas = document.createElement("canvas")
+    stage.append(canvas)
+    const read = library()
+    read.items.set("new:atlas", item("new:atlas", "A real ticket"))
+    const before = withProposed(read, [ask])
+    const zoom = new ZoomController(canvas, stage, before, (v) => { picked = v.selected?.id }, () => {})
+    zoom.resize()
+    const box = makePose(before, "r", 960, 520, false, (s, size) => s.length * size * 0.55).boxes.find((b) => b.item.proposalId === "atlas")!
+    Object.assign(zoom, { selected: { id: `t:${box.item.key}`, at: [box.x, box.y], hit: { id: `t:${box.item.key}`, at: [box.x, box.y], box } } })
+    const after = library()
+    after.items.set("new:atlas", item("new:atlas", "A real ticket"))
+    after.items.set("LB-3", item("LB-3", ask.title))
+    after.nodes.set("shelve", { ...after.nodes.get("shelve")!, items: ["LB-1", "LB-3"] })
+    zoom.setGraph(withProposed(after, [{ ...ask, ticket: "LB-3" }]))
+    expect(picked).toBe("t:LB-3")
+    zoom.destroy()
+  })
+
   it("keeps the pick on a ticket a new read moved to another panel", () => {
     let picked: string | undefined
     const stage = document.createElement("div")

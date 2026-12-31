@@ -40,7 +40,7 @@ export function withProposed(graph: ZoomGraph, proposed: ProposedTicket[]): Zoom
     if (!source) return
     if (p.ticket) keys.add(p.ticket)
     let place = nodes.get(source.id)!
-    const key = unused(`new:${p.id}`, graph.items)
+    const key = unused(`new:${p.id}`, items)
     items.set(key, {
       key,
       name: p.ticket ?? "New",
