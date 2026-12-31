@@ -52,11 +52,11 @@ must change with them.
 | --- | --- |
 | `event` | Always `review_finished`. Filter on it. |
 | `role` | The reviewer role, such as `gate` or `opinion`. |
-| `outcome` | `posted`, or `skipped` when the review ended without posting. |
-| `queued_to_finished_seconds` | Seconds from first queued to posted or skipped, with every retry. |
+| `outcome` | `posted`, `skipped`, or `superseded` when the replacement review stopped an older run. |
+| `queued_to_finished_seconds` | Seconds from first queued to the terminal outcome, with every retry. |
 | `run_seconds` | Seconds the last attempt ran. `0` when the review never started. |
 
-- A review replaced by a newer push writes no line.
+- A queued review replaced before it starts writes no line.
 - A skipped review that is queued again later is a new review with a new queue
   time.
 - Turning a repository off cancels its queued and running reviews without a
