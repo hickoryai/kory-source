@@ -603,14 +603,20 @@ async def execute_request(
             req.pr_number,
             exclude_sha=snapshot.meta.head_sha,
         )
-        if prior and prior != snapshot.meta.head_sha:
+        if prior and resumed is None:
             try:
                 delta = await reader.incremental(snapshot.meta, prior)
                 diff_text = _restrict_diff_to_paths(delta.diff_text, set(snapshot.changed_paths))
                 comparison_base = delta.merge_base_sha
                 reviewing_delta = True
             except SnapshotError as exc:
-                logger.info("auto review full fallback request=%s reason=%s", req.id, exc.code)
+                logger.info(
+                    "auto review full fallback request=%s reason=%s previous=%s head=%s",
+                    req.id,
+                    exc.code,
+                    prior,
+                    snapshot.meta.head_sha,
+                )
         while True:
             posted_reviews = await finish(store.posted_reviews, req)
             history_unavailable = False
@@ -713,6 +719,7 @@ async def execute_request(
                     next_diff_text = latest.diff_text
                     next_comparison_base = latest.merge_base_sha
                     next_reviewing_delta = False
+                    fallback_reason = ""
                     try:
                         delta = await reader.incremental(meta, snapshot.meta.head_sha)
                         carried = carry_findings(
@@ -726,15 +733,21 @@ async def execute_request(
                         next_comparison_base = delta.merge_base_sha
                         next_reviewing_delta = True
                     except SnapshotError as exc:
-                        logger.info(
-                            "auto review full fallback request=%s reason=%s", req.id, exc.code
-                        )
+                        fallback_reason = exc.code
                     next_req = await finish(advance, req.id, meta.head_sha)
                     if next_req is None:
                         # Another push can supersede the captured target while
                         # its diff is being fetched. Keep the finished result
                         # and compare directly to the next live head instead.
                         continue
+                    if fallback_reason:
+                        logger.info(
+                            "auto review full fallback request=%s reason=%s previous=%s head=%s",
+                            next_req.id,
+                            fallback_reason,
+                            snapshot.meta.head_sha,
+                            meta.head_sha,
+                        )
                     logger.info(
                         "auto review advanced request=%s head=%s next_request=%s next_head=%s incremental=%s",
                         req.id,

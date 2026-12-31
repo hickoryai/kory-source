@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from mira.core.engine import ReviewEngine
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.llm.kory import RouterTransportError
 from mira.models import ReviewComment, ReviewResult, Severity
+from mira.review_api.git_delta import GitDeltaError, exact_diff
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, SnapshotError, SnapshotReader
 from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
@@ -295,7 +297,8 @@ def test_renamed_file_keeps_unchanged_line():
 
 @pytest.mark.parametrize("push_count", [1, 2])
 @pytest.mark.parametrize("rewrite", [False, True])
-async def test_push_during_review_posts_once_on_latest(store, push_count, rewrite):
+async def test_push_during_review_posts_once_on_latest(store, push_count, rewrite, caplog):
+    caplog.set_level("INFO", logger="mira.auto_review.runner")
     enqueue(store, HEADS[0])
     job = store.claim_next("worker", lease_seconds=60, deadline_seconds=60)
     current = HEADS[0]
@@ -307,7 +310,7 @@ async def test_push_during_review_posts_once_on_latest(store, push_count, rewrit
     async def delta(meta, previous):
         assert previous == HEADS[0]
         if rewrite:
-            raise SnapshotError("incremental_unavailable", "rewritten history")
+            raise SnapshotError("rewritten_history/git_fetch_failed", "cannot compare commits")
         return replace(frozen(meta.head_sha), diff_text=DELTA + OTHER)
 
     reader.incremental = AsyncMock(side_effect=delta)
@@ -352,7 +355,15 @@ async def test_push_during_review_posts_once_on_latest(store, push_count, rewrit
     assert len(calls) == 2
     assert [p[0] for p in posts] == [HEADS[push_count]]
     assert store.get(job.id).state == "superseded"
-    assert store.get_by_head("example", "project", 1, current).state == "posted"
+    posted = store.get_by_head("example", "project", 1, current)
+    assert posted.state == "posted"
+    if rewrite:
+        assert (
+            f"full fallback request={posted.id} reason=rewritten_history/git_fetch_failed "
+            f"previous={HEADS[0]} head={current}" in caplog.text
+        )
+    else:
+        assert "full fallback" not in caplog.text
     assert store.claim_next("other", lease_seconds=60, deadline_seconds=60) is None
 
 
@@ -398,7 +409,58 @@ async def test_push_during_post_preparation_reuses_finished_result(store):
     assert store.get_by_head("example", "project", 1, HEADS[1]).state == "posted"
 
 
-async def test_compare_rewritten_history_falls_back():
+@pytest.mark.parametrize(
+    ("comparison", "expected_reason"),
+    [
+        ("rewrite", "rewritten_history"),
+        ("missing_patch", "compare_missing_patch"),
+        ("file_limit", "compare_file_limit"),
+        ("unavailable", "diff_unavailable"),
+    ],
+)
+async def test_recovers_exact_delta(tmp_path, monkeypatch, caplog, comparison, expected_reason):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    def commit(text):
+        (tmp_path / "a.py").write_text(text)
+        git("add", "a.py")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", text)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    ancestor = commit("original\n")
+    previous = commit("reviewed\n")
+    git("checkout", "--detach", ancestor)
+    head = commit("new version\n")
+    monkeypatch.setattr("mira.review_api.snapshot.repository_url", lambda *_: tmp_path.as_uri())
+    caplog.set_level("INFO", logger="mira.review_api.snapshot")
+
+    def respond(_request):
+        if comparison == "unavailable":
+            return Response(404)
+        if comparison == "rewrite":
+            return Response(200, json={"merge_base_commit": {"sha": ancestor}, "files": []})
+        files = [{"filename": "a.py"}]
+        if comparison == "file_limit":
+            files *= 300
+        return Response(200, json={"merge_base_commit": {"sha": previous}, "files": files})
+
+    reader = SnapshotReader(
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
+    )
+    delta = await reader.incremental(frozen(head).meta, previous)
+    assert delta.merge_base_sha == previous
+    assert delta.changed_paths == ["a.py"]
+    assert "-reviewed\n+new version\n" in delta.diff_text
+    assert "original" not in delta.diff_text
+    assert f"exact Git comparison recovered reason={expected_reason}" in caplog.text
+
+
+async def test_unreachable_base_keeps_the_full_review_fallback(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setattr("mira.review_api.snapshot.repository_url", lambda *_: tmp_path.as_uri())
+
     async def token():
         return "test-token"
 
@@ -410,8 +472,14 @@ async def test_compare_rewritten_history_falls_back():
             lambda request: Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
         ),
     )
-    with pytest.raises(SnapshotError, match="linear"):
+    with pytest.raises(SnapshotError) as exc:
         await reader.incremental(frozen(HEADS[1]).meta, HEADS[0])
+    assert exc.value.code == "rewritten_history/git_fetch_failed"
+
+
+def test_exact_git_compare_accepts_only_commit_ids(tmp_path):
+    with pytest.raises(GitDeltaError, match="git_invalid_commit"):
+        exact_diff(tmp_path.as_uri(), "", "refs/heads/main", HEADS[1])
 
 
 @pytest.mark.parametrize("delta", [FULL, ""])
