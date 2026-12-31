@@ -7,7 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import type { PlanGraph } from "@/lib/api/plan-graph"
+import type { PlanGraph } from "../data"
 import { cn } from "@/lib/utils"
 
 import { inSlot, ZoomController, type SheetRequest, type ZoomView } from "./controller"
@@ -38,7 +38,10 @@ export interface PlanZoomProps {
   decisions?: PlanGraph["decision_rows"]
   /** The engine's controller, to steer it from outside; null when the engine goes. Read at mount. */
   onController?: (controller: ZoomController | null) => void
-  /** A node id or `t:KEY` to point out, with the usual highlight and a faint pulse. */
+  /**
+   * A node id or `t:KEY` to point out, with the usual highlight and a faint pulse.
+   * A host can leave it out and call `controller.mark()` instead; once passed, a change of it wins.
+   */
   mark?: string
   /** Tickets to draw at a place before, and just after, the host files them. */
   proposed?: ProposedTicket[]
@@ -60,7 +63,7 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const controller = useRef<ZoomController | null>(null)
-  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560, width: 0, marked: [], tags: [], slot: null })
+  const [view, setView] = useState<ZoomView>({ path: [graph.root], settled: true, selected: null, height: 560, width: 0, marking: "", marked: [], tags: [], slot: null })
   const [slotBox, setSlotBox] = useState<HTMLDivElement | null>(null)
   const [slotHeight, setSlotHeight] = useState(0)
   const slotPlace = slot && graph.nodes.has(slot.place) ? slot.place : undefined
@@ -96,10 +99,21 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
     window.addEventListener("resize", resize)
     const sized = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null
     sized?.observe(stage.current!)
-    // The theme is a class on the document; repaint when it changes.
-    const themed = new MutationObserver(() => c.restyle())
-    themed.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+    // The theme is a class on the document, or on a box around the engine in a host; repaint
+    // when it changes.
+    const around = stage.current!
+    let night = around.closest(".dark") !== null
+    const themed = new MutationObserver((changes) => {
+      const now = around.closest(".dark") !== null
+      // Another box's own classes change often; only Day or Night there is a new theme.
+      if (now === night && !changes.some((m) => m.target === document.documentElement)) return
+      night = now
+      c.restyle()
+    })
+    for (let at: Element | null = around; at; at = at.parentElement) themed.observe(at, { attributes: true, attributeFilter: ["class"] })
     void document.fonts?.ready.then(() => c.restyle())
+    // Only the canvas may ask for the map's font in a host, and a canvas does not wait for one.
+    void document.fonts?.load?.('12px "Inter Variable"').then(() => c.restyle(), () => {})
     // The stage, so a pinch still works with an item's page over the canvas.
     const el = stage.current!
     el.addEventListener("wheel", c.wheel, { passive: false })
@@ -115,7 +129,12 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => controller.current?.setGraph(graph), [graph])
-  useEffect(() => controller.current?.mark(mark ?? ""), [mark])
+  // A host that never passed `mark` marks through the controller, and keeps what it marked there.
+  const marksByProp = useRef(false)
+  useEffect(() => {
+    marksByProp.current ||= mark !== undefined
+    if (marksByProp.current) controller.current?.mark(mark ?? "")
+  }, [mark])
   useLayoutEffect(() => {
     if (!slotBox) return
     // A hidden slot has no size: its room stays, so the view keeps its height.
@@ -130,9 +149,17 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
   useEffect(() => {
     controller.current?.makeRoom(slotPlace ? { place: slotPlace, height: slotHeight } : null)
   }, [slotPlace, slotHeight])
+  // A start the node set does not hold yet waits for the read that brings it, and is used once.
+  const waiting = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (start) controller.current?.travel(start)
+    waiting.current = start
   }, [start, startVisit])
+  useEffect(() => {
+    const to = waiting.current
+    if (!to || !controller.current?.holds(to)) return
+    waiting.current = undefined
+    controller.current.travel(to)
+  }, [graph, start, startVisit])
   useEffect(() => {
     if (controller.current) controller.current.beyond = beyond
   }, [beyond])
@@ -281,9 +308,9 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
           role="application"
           aria-label={`${label}. Arrow keys pick, Enter opens, Escape goes out, plus and minus zoom.`}
         />
-        {mark && view.marked.map((r, i) => (
+        {view.marked.map((r, i) => (
           <div key={i} className="pz-marked pointer-events-none absolute" data-zoom-mark style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
-            {i === 0 && <span className="sr-only">Pointed out: {titleOf(heldId(graph, mark))}</span>}
+            {i === 0 && <span className="sr-only">Pointed out: {titleOf(heldId(graph, view.marking))}</span>}
           </div>
         ))}
         {view.tags.map((t) => (
@@ -329,7 +356,7 @@ export function PlanZoom({ graph: read, label, renderItem, beyond, onOlder, star
 
       {listed && <GroupLists node={listed} items={itemsOf(graph, listed)} open={openSheet} older={onOlder} />}
 
-      <Legend graph={graph} loose={loose} unplaced={unplaced} pointing={Boolean(mark)} />
+      <Legend graph={graph} loose={loose} unplaced={unplaced} pointing={Boolean(view.marking)} />
 
       <div ref={setDrawer} className="pointer-events-none absolute inset-y-0 right-0 z-20 !mt-0 w-full max-w-[400px] [clip-path:inset(0_0_0_-3rem)]" />
       <Sheet modal={false} open={sheet !== null} onOpenChange={(o) => !o && setSheet(null)}>

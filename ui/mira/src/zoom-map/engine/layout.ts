@@ -22,6 +22,8 @@ export interface Panel {
   B: Bands
   items: ZoomItem[]
   health: Health
+  /** The items that are tickets, counted here so that a frame does not. */
+  tickets: number
   bands: Record<"why" | "where" | "how", ZoomBand & { y: number; h: number }>
 }
 export interface Box {
@@ -296,6 +298,7 @@ export function makePose(graph: ZoomGraph, focus: string, W: number, H: number, 
     const p: Panel = {
       id, node: child, x, y, w, h, B, items,
       health: healthOf(child, items, graph.asOf),
+      tickets: filed(items).length,
       bands: { why: { ...child.why, y: 0, h: 0 }, where: { ...child.where, y: 0, h: 0 }, how: { ...how, y: 0, h: 0 } },
     }
     P.panels.push(p)

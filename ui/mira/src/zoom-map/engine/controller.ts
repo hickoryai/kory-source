@@ -31,6 +31,8 @@ export interface ZoomView {
   height: number
   /** The stage's own width, which picks the layout. */
   width: number
+  /** The node id or `t:KEY` pointed out; empty when nothing is. */
+  marking: string
   /** Outlines of the marked place, on the stage. */
   marked: Rect[]
   /** Chips of the proposed and just filed tickets drawn. */
@@ -304,7 +306,7 @@ export class ZoomController {
 
   private emit() {
     const settled = !this.anim && this.depth === this.level
-    this.onView({ path: this.place, settled, selected: this.selected, height: this.full || this.H, width: this.W, ...this.overlays(settled) })
+    this.onView({ path: this.place, settled, selected: this.selected, marking: this.marking, height: this.full || this.H, width: this.W, ...this.overlays(settled) })
     this.ask()
   }
 
@@ -544,6 +546,15 @@ export class ZoomController {
   }
 
   /** Travel to a node or an item from outside the canvas. */
+  /** Whether `travel` can reach `to` in the node set as it is now. */
+  holds(to: string): boolean {
+    const id = heldId(this.graph, to)
+    const key = itemKeyOf(id)
+    if (key === null) return this.graph.nodes.has(id)
+    const item = this.graph.items.get(key)
+    return item !== undefined && !item.noPage
+  }
+
   travel(to: string) {
     const id = heldId(this.graph, to)
     const key = itemKeyOf(id)

@@ -6,12 +6,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A dry run of the scope backfill's `apply` and `undo`.** With `--dry-run` they check the
+  owner's approval and each decision as the real commands do, print the same counts, and
+  write nothing. See `docs/personal-scope-backfill.md`.
+
 ### Changed
 
 - **The Roadmap's two levels are renamed.** "Company initiative" now reads "Initiative",
   and "Initiative" now reads "Sub initiative", on the Roadmap pages, the zoom view, the
   side panel and the roadmap tools' text. Keys, stored data and the `kory-roadmap/1` file
   format do not change.
+- **The zoom view is one package another tool can mount.** `npm run pack:map` in `ui/mira`
+  packs `@kory-source/map`: the engine and the Roadmap, Processes and Work views, with their own
+  colors and font. The host passes the reads. Kory Source's pages behave as before.
 - **The zoom view fits inside a narrow panel.** It picks its phone or desktop layout from
   its own width, not the window's. Under 480 px its path and status each keep to one row.
   Its side list opens over the zoom view only, on the part of it that is on screen.
@@ -32,6 +41,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The ship waiter reports a failed review.** It reads the `Kory Source review` check and
   exits with `FEEDBACK review-failed`, once for each failure, where it used to keep
   waiting for a review that would not come.
+- **Three gaps in the zoom engine's host hooks.** The legend explains the dashed border of
+  an empty panel that has its own words on its title row. `controller.mark()` draws for a
+  host that passes no `mark` prop. The loose panel's ticket count is no longer recounted on
+  each frame.
 - **Decision searches finish sooner, most of all just after a server starts.** The startup
   pass that prepares which words a reader may see no longer rests for the time it waited for
   the database, so it finishes sooner. A search that arrives first reads the texts it needs

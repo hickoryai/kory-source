@@ -1,5 +1,5 @@
 /** Paints one level, or the frame between two levels, on a 2D canvas. */
-import { filed, HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
+import { HEALTH, many, STATE_MARK, STATE_ORDER } from "./model"
 import { clamp, type Box, type Chip, type Link, type Pose } from "./layout"
 import { BANDS, type ZoomState } from "./types"
 
@@ -219,9 +219,8 @@ export class Painter {
       const size = clamp(hd * 0.62, 8, 14)
       if (hd >= 9 && w >= 34) {
         const health = p.node.status ?? HEALTH[p.health]
-        const tickets = filed(p.items).length
         let tag = p.node.loose
-          ? w > 200 ? many(tickets, "ticket") : tickets.toLocaleString("en-US")
+          ? w > 200 ? many(p.tickets, "ticket") : p.tickets.toLocaleString("en-US")
           : w > 200 ? `${health.mark} ${health.word}` : health.mark
         const width = (s: string) => (s ? this.measure(s, size - 1, 600) : 0)
         let extra = flag ? `${flag.mark} ${flag.word}` : ""

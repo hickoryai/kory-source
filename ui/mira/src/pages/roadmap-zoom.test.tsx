@@ -2,18 +2,19 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { MemoryRouter } from "react-router"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { Painter, readPalette } from "@/components/plan-zoom/draw"
-import { makePose } from "@/components/plan-zoom/layout"
-import { PlanZoom } from "@/components/plan-zoom/plan-zoom"
+import { Painter, readPalette } from "@/zoom-map/engine/draw"
+import { makePose } from "@/zoom-map/engine/layout"
+import { PlanZoom } from "@/zoom-map/engine/plan-zoom"
 import { planGraphApi, type PlanGraph, type PlanTicket } from "@/lib/api/plan-graph"
 import { roadmapApi } from "@/lib/api/roadmap"
 
-import { processesGraph } from "./processes-model"
+import { processesGraph } from "@/zoom-map/views/processes-model"
 import { countLevels, listName } from "@/lib/roadmap-names"
 
 import { RoadmapZoomView } from "./roadmap-zoom"
-import { roadmapGraph, type RoadmapMilestone } from "./roadmap-zoom-model"
-import { useOlder } from "./zoom-older"
+import { mapRead } from "./zoom-host"
+import { roadmapGraph, type RoadmapMilestone } from "@/zoom-map/views/roadmap-zoom-model"
+import { useOlder } from "@/zoom-map/views/zoom-older"
 
 // A made-up library. The read is on 2031-04-20.
 const NOW = Date.parse("2031-04-20T12:00:00Z") / 1000
@@ -549,7 +550,7 @@ describe("asking for older work", () => {
 
   it("asks again after a failed read, and a new window closes what was opened", async () => {
     const read = vi.spyOn(planGraphApi, "graph").mockRejectedValueOnce(new Error("offline")).mockResolvedValue(FULL)
-    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data), { initialProps: DATA })
+    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data, mapRead.graph), { initialProps: DATA })
     act(() => result.current.open("j:desk/j2"))
     await waitFor(() => expect(result.current.error).toBe("offline"))
     act(() => result.current.open("j:desk/j2"))
@@ -567,7 +568,7 @@ describe("asking for older work", () => {
       .spyOn(planGraphApi, "graph")
       .mockResolvedValueOnce(FULL)
       .mockImplementation(() => new Promise((resolve) => (arrive = resolve)))
-    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data), { initialProps: DATA })
+    const { result, rerender } = renderHook((data: PlanGraph) => useOlder(data, mapRead.graph), { initialProps: DATA })
     act(() => result.current.open("j:desk/j2"))
     await waitFor(() => expect(result.current.older.full).toBe(FULL))
 
