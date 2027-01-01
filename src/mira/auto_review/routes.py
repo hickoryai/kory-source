@@ -18,6 +18,7 @@ import time
 from concurrent.futures import CancelledError as ThreadCancelled
 from contextlib import suppress
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from anyio import CancelScope, from_thread, to_thread
@@ -35,12 +36,16 @@ from mira.registry import busy
 from mira.tracing.review_usage import token_fields
 
 if TYPE_CHECKING:
+    from mira.dashboard.db import AppDatabase
     from mira.registry.import_work import ImportWorkStore
     from mira.registry.worker_pool import ReviewPool
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auto-review", tags=["auto-review"])
+
+_store_lock = Lock()
+_route_store: AutoReviewStore | None = None
 
 # An import request that has waited this long goes ahead of the next review call.
 IMPORT_WAIT_SECONDS = 120
@@ -128,7 +133,14 @@ def _db() -> Any:
 
 
 def _store() -> AutoReviewStore:
-    return AutoReviewStore(_db())
+    global _route_store
+    db: AppDatabase = _db()
+    with _store_lock:
+        if _route_store is None or _route_store._db is not db:
+            # Store construction migrates the schema. Do it once for this
+            # database, not on each worker poll, answer, or hand-back.
+            _route_store = AutoReviewStore(db)
+        return _route_store
 
 
 def _import_store():

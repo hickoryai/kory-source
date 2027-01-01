@@ -1,6 +1,6 @@
 # Review queue metrics
 
-While automatic reviews are on, the server writes three kinds of JSON lines to
+While automatic reviews are on, the server writes JSON lines to
 stdout. A log pipeline can turn them into metrics and alerts without an agent,
 an endpoint or a token. Cloud Logging, for example, reads each line as
 `jsonPayload`. There is no setting for them.
@@ -90,6 +90,15 @@ must change with them.
 - The same numbers go to Datadog as metrics when it is on. See
   [Datadog tracing](datadog-tracing.md#review-metrics).
 
+## `review_call_claimed`: one line per first worker claim
+
+`review_call_claimed` reports `ready_to_claim_seconds` for each model call of a
+review when its first worker claim commits. Retakes and reoffers leave this
+distribution unchanged. Standalone judgments, conversation closes and the
+worker's network travel are outside the measurement. Report its median, 90th
+percentile and maximum over a fixed UTC day alongside the live queue's
+oldest-call samples.
+
 ## Example log filters
 
 In Cloud Logging:
@@ -98,6 +107,7 @@ In Cloud Logging:
 jsonPayload.event="review_queue"
 jsonPayload.event="review_queue" AND jsonPayload.oldest_review_age_seconds>1800
 jsonPayload.event="review_finished" AND jsonPayload.outcome="posted"
+jsonPayload.event="review_call_claimed"
 ```
 
 The second filter matches one line for each minute in which some review has

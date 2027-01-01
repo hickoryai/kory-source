@@ -136,9 +136,21 @@ _WORK_ACTIVE = (
     "(request_id = '' OR EXISTS (SELECT 1 FROM auto_review_requests r "
     "WHERE r.id = auto_review_work.request_id AND r.state = 'running')) "
 )
+# Cleanup survives completion. A queued retry may still need the conversation,
+# so _close_lost_calls expires its closes before the new run starts.
+_WORK_CLAIMABLE = (
+    "(auto_review_work.close = 1 AND NOT EXISTS (SELECT 1 FROM auto_review_requests r "
+    "WHERE r.id = auto_review_work.request_id AND r.state = 'queued') OR "
+    + _WORK_ACTIVE.replace("(request_id", "(auto_review_work.request_id")
+    + ") "
+)
 # A restart puts a review back in the queue while a worker still answers its call.
 # The next run of the same request reads that answer.
-_WORK_ANSWERABLE = _WORK_ACTIVE.replace("r.state = 'running'", "r.state IN ('running', 'queued')")
+_WORK_ANSWERABLE = (
+    "(close = 1 OR "
+    + _WORK_ACTIVE.replace("r.state = 'running'", "r.state IN ('running', 'queued')")
+    + ") "
+)
 
 # One lapsed lease is one interruption, and the third skips the head. An orderly
 # shutdown gives its interruption back; see ``forgive_shutdown``.
@@ -2877,14 +2889,14 @@ class AutoReviewStore:
         return AutoReviewWork(*row) if row else None
 
     def next_pending(self, exclude: tuple[str, ...] = ()) -> AutoReviewWork | None:
-        """Oldest unanswered seat call whose head is still running."""
+        """Oldest claimable seat call."""
         exclusions = ""
         if exclude:
             exclusions = "AND id NOT IN (" + ",".join("?" for _ in exclude) + ") "
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT {_WORK_COLUMNS} FROM auto_review_work WHERE state = 'pending' "
-                f"AND deadline_at >= ? AND {_WORK_ACTIVE}"
+                f"AND deadline_at >= ? AND {_WORK_CLAIMABLE}"
                 + exclusions
                 + "ORDER BY created_at, id LIMIT 1",
                 (time.time(), *exclude),
@@ -2962,18 +2974,12 @@ class AutoReviewStore:
                 open_at = current if only_conversations is None else 0
                 workstation = pool.workstation_id if pool else ""
                 cur.execute(
-                    "UPDATE auto_review_workers SET seen_at = ?, workstation = ?, open_at = ? "
-                    "WHERE id = ?",
-                    (current, workstation, open_at, worker),
+                    "INSERT INTO auto_review_workers (id, seen_at, workstation, open_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                    "seen_at = excluded.seen_at, workstation = excluded.workstation, "
+                    "open_at = excluded.open_at",
+                    (worker, current, workstation, open_at),
                 )
-                if cur.rowcount != 1:
-                    cur.execute(
-                        "INSERT INTO auto_review_workers (id, seen_at, workstation, open_at) "
-                        "VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
-                        "seen_at = excluded.seen_at, workstation = excluded.workstation, "
-                        "open_at = excluded.open_at",
-                        (worker, current, workstation, open_at),
-                    )
             else:
                 # It takes nothing new, so the pool must not wait for it.
                 cur.execute("UPDATE auto_review_workers SET open_at = 0 WHERE id = ?", (worker,))
@@ -3026,7 +3032,7 @@ class AutoReviewStore:
                     skip = "AND id NOT IN (" + ",".join("?" for _ in skipped) + ") "
                 cur.execute(
                     f"SELECT {_WORK_COLUMNS} FROM auto_review_work WHERE state = 'pending' "  # noqa: S608
-                    f"AND deadline_at >= ? AND {_WORK_ACTIVE}"
+                    f"AND deadline_at >= ? AND {_WORK_CLAIMABLE}"
                     "AND (claim_owner = '' OR claim_owner = ? OR claim_expires_at < ?) "
                     "AND NOT EXISTS (SELECT 1 FROM auto_review_seat_owners o "
                     "JOIN auto_review_workers w ON w.id = o.worker "
@@ -3115,8 +3121,9 @@ class AutoReviewStore:
                 if cur.rowcount != 1:
                     skipped.append(work.id)
                     continue
+                first_claim = not work.claim_id
                 work.claim_id = claim_id
-                if work.request_id:
+                if work.request_id and not work.is_close:
                     cur.execute(
                         "INSERT INTO auto_review_seat_owners (request_id, worker) VALUES (?, ?) "
                         "ON CONFLICT (request_id) DO UPDATE SET worker = excluded.worker",
@@ -3125,6 +3132,8 @@ class AutoReviewStore:
                 break
             else:
                 return None
+        if first_claim and work.request_id and not work.is_close:
+            queue_metrics.review_call_claimed(time.time() - work.created_at)
         if pool is not None and placed[work.id]:
             pool.started(work.request_id)
         return work
@@ -3180,19 +3189,29 @@ class AutoReviewStore:
                 "AND (auto_review_work.claim_owner = '' OR auto_review_work.claim_owner = ? "
                 "OR auto_review_work.claim_expires_at < ?) "
                 "AND (w.id IS NULL OR w.id = ?) "
-                f"AND {_WORK_ACTIVE.replace('(request_id', '(auto_review_work.request_id')}"
-                + _WORK_QUEUE_ORDER,
+                f"AND {_WORK_CLAIMABLE}" + _WORK_QUEUE_ORDER,
                 (alive, current, worker, current, worker),
             )
             calls = [row for row in cur.fetchall() if row[0] not in exclude]
             if not calls:
                 return {}
-            cur.execute(
-                "SELECT DISTINCT workstation FROM auto_review_workers WHERE open_at >= ?", (alive,)
-            )
-            open_workstations = {str(row[0]) for row in cur.fetchall()}
-            cur.execute("SELECT request_id, workstation, handed_back_at FROM auto_review_handbacks")
-            handbacks = cur.fetchall()
+            # Only an unaffiliated review needs the pool-wide ranking. A
+            # continuation still loads its own box to check eligibility and room.
+            if any(
+                request_id and not close and mine is None
+                for _, request_id, close, *_, mine in calls
+            ):
+                cur.execute(
+                    "SELECT DISTINCT workstation FROM auto_review_workers WHERE open_at >= ?",
+                    (alive,),
+                )
+                open_workstations = {str(row[0]) for row in cur.fetchall()}
+                cur.execute(
+                    "SELECT request_id, workstation, handed_back_at FROM auto_review_handbacks"
+                )
+                handbacks = cur.fetchall()
+            else:
+                open_workstations, handbacks = set(), []
         pool.load(open_workstations, handbacks)
         here: dict[str, bool] = {}
         barred: set[str] = set()
@@ -3387,7 +3406,7 @@ class AutoReviewStore:
         """Record one answer if the item is still pending and in time.
 
         A review that a restart put back in the queue still takes the answer,
-        for its next run. A superseded or finished review does not.
+        for its next run. An ended review only takes cleanup acknowledgments.
 
         "In time" is the deadline the claim set: for a standalone call, the
         claim time plus ``timeout_seconds``. A claimed call takes an answer only
@@ -3435,7 +3454,7 @@ class AutoReviewStore:
             if accepted and error_code:
                 cur.execute(
                     "DELETE FROM auto_review_seat_owners WHERE worker = ? AND request_id = "
-                    "(SELECT request_id FROM auto_review_work WHERE id = ?)",
+                    "(SELECT request_id FROM auto_review_work WHERE id = ? AND close = 0)",
                     (worker, work_id),
                 )
             return accepted
