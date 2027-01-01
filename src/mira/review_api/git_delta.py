@@ -1,17 +1,29 @@
-"""Read an exact tree-to-tree patch when GitHub's compare is insufficient."""
+"""Read the exact Git objects needed for a scoped re-review."""
 
 from __future__ import annotations
 
-import base64
-import os
+import asyncio
+import difflib
+import json
+import logging
 import re
-import subprocess
-import tempfile
-import time
-from urllib.parse import urlsplit
+from collections.abc import Collection
+from threading import BoundedSemaphore
 
-_GIT_TIMEOUT_SECONDS = 30
-_MAX_PATCH_BYTES = 8 * 1024 * 1024
+import httpx
+
+logger = logging.getLogger(__name__)
+_RECOVERY_SLOTS = BoundedSemaphore(2)
+_TIMEOUT_SECONDS = 15
+_MAX_REQUESTS = 64
+_MAX_PATHS = 300
+_MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+_MAX_TREE_BYTES = 1024 * 1024
+_MAX_BLOB_BYTES = 128 * 1024
+_MAX_BLOB_LINES = 2048
+_MAX_PATCH_BYTES = 1024 * 1024
+_SHA = re.compile(r"[0-9a-f]{40}")
+_FILE_MODES = {"100644", "100755"}
 
 
 class GitDeltaError(Exception):
@@ -20,106 +32,153 @@ class GitDeltaError(Exception):
         self.reason = reason
 
 
-def repository_url(api_url: str, owner: str, repo: str) -> str:
-    """Derive the Git origin from the trusted REST configuration, never PR metadata."""
-    api = urlsplit(api_url)
-    if api.scheme != "https" or not api.hostname or api.username is not None:
-        raise GitDeltaError("git_origin_unsupported")
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", f"{owner}/{repo}"):
-        raise GitDeltaError("git_origin_unsupported")
-    if api.netloc == "api.github.com" and not api.path:
-        host = "github.com"
-    elif api.path == "/api/v3":
-        host = api.netloc
-    else:
-        raise GitDeltaError("git_origin_unsupported")
-    return f"https://{host}/{owner}/{repo}.git"
+class _GitObjects:
+    def __init__(
+        self, client: httpx.AsyncClient, repo_url: str, token: str, paths: Collection[str]
+    ) -> None:
+        self.client = client
+        self.repo_url = repo_url
+        self.token = token
+        self.downloaded = 0
+        self.requests = 0
+        self.names = {part for path in paths for part in path.split("/")}
+        self.trees: dict[str, dict[str, tuple[str, str]]] = {}
 
+    async def read(self, endpoint: str, accept: str, limit: int) -> bytearray:
+        if self.requests >= _MAX_REQUESTS:
+            raise GitDeltaError("git_object_request_limit")
+        self.requests += 1
+        headers = {
+            "Authorization": f"token {self.token}",
+            "Accept": accept,
+            "Accept-Encoding": "identity",
+        }
+        data = bytearray()
+        async with self.client.stream(
+            "GET", f"{self.repo_url}/git/{endpoint}", headers=headers, follow_redirects=False
+        ) as response:
+            if response.status_code != 200:
+                raise GitDeltaError(f"git_object_http_{response.status_code}")
+            if response.headers.get("content-encoding", "identity") != "identity":
+                raise GitDeltaError("git_object_encoding")
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                self.downloaded += len(chunk)
+                if len(data) + len(chunk) > limit or self.downloaded > _MAX_DOWNLOAD_BYTES:
+                    raise GitDeltaError("git_object_size_limit")
+                data.extend(chunk)
+        return data
 
-def exact_diff(remote: str, token: str, before: str, after: str) -> str:
-    """Fetch just the two frozen snapshots into a temporary bare repository."""
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (before, after)):
-        raise GitDeltaError("git_invalid_commit")
-    deadline = time.monotonic() + _GIT_TIMEOUT_SECONDS
-    # Isolate Git from the service checkout and machine-level Git configuration.
-    # The credential is scoped to this origin and passed only in the child's environment.
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_COUNT="1",
-        GIT_CONFIG_KEY_0=f"http.{remote}.extraHeader",
-        GIT_CONFIG_VALUE_0=f"Authorization: Basic {credentials}",
-        GIT_TERMINAL_PROMPT="0",
-    )
-    with tempfile.TemporaryDirectory() as checkout, tempfile.TemporaryFile() as patch:
-        commands = (
-            ("git_init_failed", ("init", "--bare", "--quiet")),
-            (
-                "git_fetch_failed",
-                (
-                    "-c",
-                    "http.followRedirects=false",
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--depth=1",
-                    "--no-write-fetch-head",
-                    remote,
-                    before,
-                    after,
-                ),
-            ),
-            (
-                "git_diff_failed",
-                (
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "--no-color",
-                    "--find-renames",
-                    before,
-                    after,
-                    "--",
-                ),
-            ),
+    async def tree(self, sha: str) -> dict[str, tuple[str, str]]:
+        if sha in self.trees:
+            return self.trees[sha]
+        if not _SHA.fullmatch(sha):
+            raise GitDeltaError("git_invalid_commit")
+        data = json.loads(
+            await self.read(f"trees/{sha}", "application/vnd.github+json", _MAX_TREE_BYTES)
         )
-        for reason, command in commands:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise GitDeltaError("git_compare_timeout")
-            try:
-                result = subprocess.run(
-                    ["git", *command],
-                    cwd=checkout,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=patch if reason == "git_diff_failed" else subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=remaining,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise GitDeltaError("git_compare_timeout") from None
-            except OSError:
-                raise GitDeltaError(reason) from None
-            if result.returncode:
-                raise GitDeltaError(reason)
-        patch.seek(0)
-        data = patch.read(_MAX_PATCH_BYTES + 1)
-    if len(data) > _MAX_PATCH_BYTES:
-        raise GitDeltaError("git_patch_too_large")
+        if data.get("truncated"):
+            raise GitDeltaError("git_tree_truncated")
+        tree = data["tree"]
+        if not isinstance(tree, list):
+            raise GitDeltaError("git_object_unreadable")
+        entries = {
+            entry["path"]: (entry["mode"], entry["sha"])
+            for entry in tree
+            if entry["path"] in self.names
+        }
+        self.trees[sha] = entries
+        return entries
+
+    async def find(self, root: str, path: str) -> tuple[str, str] | None:
+        parts = path.split("/")
+        for part in parts[:-1]:
+            entry = (await self.tree(root)).get(part)
+            if entry is None or entry[0] != "040000":
+                return None
+            root = entry[1]
+        return (await self.tree(root)).get(parts[-1])
+
+    async def blob(self, entry: tuple[str, str] | None) -> list[str]:
+        if entry is None:
+            return []
+        mode, sha = entry
+        if mode not in _FILE_MODES or not _SHA.fullmatch(sha):
+            raise GitDeltaError("git_blob_unsupported")
+        data = await self.read(f"blobs/{sha}", "application/vnd.github.raw+json", _MAX_BLOB_BYTES)
+        if b"\0" in data or data.count(b"\n") > _MAX_BLOB_LINES:
+            raise GitDeltaError("git_blob_unsupported")
+        lines = data.decode("utf-8").split("\n")
+        return [line + "\n" for line in lines[:-1]] + ([lines[-1]] if lines[-1] else [])
+
+
+async def exact_diff(
+    client: httpx.AsyncClient,
+    repo_url: str,
+    token: str,
+    before: str,
+    after: str,
+    paths: Collection[str],
+) -> tuple[str, list[str]]:
+    """Compare in-scope paths by object ID and read content only when it changed."""
+    if len(paths) > _MAX_PATHS:
+        raise GitDeltaError("git_path_limit")
+    if not _RECOVERY_SLOTS.acquire(blocking=False):
+        raise GitDeltaError("git_recovery_busy")
+    objects = _GitObjects(client, repo_url, token, paths)
     try:
-        diff = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise GitDeltaError("git_patch_unreadable") from None
-    # The review's path filter expects unquoted Git paths. Preserve full
-    # coverage if Git had to escape a special character in a path.
-    if re.search(r'(?m)^diff --git (?:".*|.* "b/)', diff):
-        raise GitDeltaError("git_patch_unreadable")
-    return diff
+        async with asyncio.timeout(_TIMEOUT_SECONDS):
+            return await _scoped_diff(objects, before, after, paths)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise GitDeltaError(
+            "git_compare_timeout"
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+            else "git_object_unavailable"
+        ) from exc
+    except (ValueError, AttributeError, KeyError, TypeError) as exc:
+        raise GitDeltaError("git_object_unreadable") from exc
+    finally:
+        logger.info(
+            "review Git delta requests=%d downloaded_bytes=%d", objects.requests, objects.downloaded
+        )
+        _RECOVERY_SLOTS.release()
+
+
+async def _scoped_diff(
+    objects: _GitObjects, before: str, after: str, paths: Collection[str]
+) -> tuple[str, list[str]]:
+    patches: list[str] = []
+    changed: list[str] = []
+    patch_bytes = 0
+    for path in sorted(set(paths)):
+        if re.search(r'["\\\x00-\x1f]', path) or " b/" in path:
+            raise GitDeltaError("git_patch_unreadable")
+        old = await objects.find(before, path)
+        new = await objects.find(after, path)
+        if old == new:
+            continue
+        if any(entry and entry[0] not in _FILE_MODES for entry in (old, new)):
+            raise GitDeltaError("git_blob_unsupported")
+        patch = f"diff --git a/{path} b/{path}\n"
+        if old is None:
+            assert new is not None
+            patch += f"new file mode {new[0]}\n"
+        elif new is None:
+            patch += f"deleted file mode {old[0]}\n"
+        elif old[0] != new[0]:
+            patch += f"old mode {old[0]}\nnew mode {new[0]}\n"
+        if old is None or new is None or old[1] != new[1]:
+            old_lines = await objects.blob(old)
+            new_lines = await objects.blob(new)
+            for line in difflib.unified_diff(
+                old_lines,
+                new_lines,
+                f"a/{path}" if old else "/dev/null",
+                f"b/{path}" if new else "/dev/null",
+            ):
+                patch += line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        patch_bytes += len(patch.encode("utf-8"))
+        if patch_bytes > _MAX_PATCH_BYTES:
+            raise GitDeltaError("git_patch_too_large")
+        patches.append(patch)
+        changed.append(path)
+    return "".join(patches), changed

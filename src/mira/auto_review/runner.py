@@ -612,7 +612,7 @@ async def execute_request(
         )
         if prior and resumed is None:
             try:
-                delta = await reader.incremental(snapshot.meta, prior)
+                delta = await reader.incremental(snapshot.meta, prior, paths=snapshot.changed_paths)
                 diff_text = _restrict_diff_to_paths(delta.diff_text, set(snapshot.changed_paths))
                 comparison_base = delta.merge_base_sha
                 reviewing_delta = True
@@ -728,7 +728,9 @@ async def execute_request(
                     next_reviewing_delta = False
                     fallback_reason = ""
                     try:
-                        delta = await reader.incremental(meta, snapshot.meta.head_sha)
+                        delta = await reader.incremental(
+                            meta, snapshot.meta.head_sha, paths=latest.changed_paths
+                        )
                         carried = carry_findings(
                             without_decision_pass(result),
                             delta.diff_text,

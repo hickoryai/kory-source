@@ -572,7 +572,7 @@ async def test_later_head_reviews_the_delta_and_uses_stored_reviewer_company(
     delta = replace(delta, diff_text=delta_text)
     seen: list[str] = []
 
-    async def _incremental(_meta, previous: str) -> FrozenSnapshot:
+    async def _incremental(_meta, previous: str, *, paths) -> FrozenSnapshot:
         seen.append(previous)
         return delta
 
@@ -639,7 +639,7 @@ async def test_gate_reviews_prior_delta_after_opinion_posts_same_head(
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
     seen: list[str] = []
 
-    async def _incremental(meta, previous: str) -> FrozenSnapshot:
+    async def _incremental(meta, previous: str, *, paths) -> FrozenSnapshot:
         seen.append(previous)
         return replace(_frozen(meta.head_sha), diff_text=delta_text)
 
@@ -737,7 +737,7 @@ async def test_later_head_drops_delta_paths_outside_the_pull_request(
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
 
-    async def _incremental(meta, _previous: str) -> FrozenSnapshot:
+    async def _incremental(meta, _previous: str, *, paths) -> FrozenSnapshot:
         return replace(_frozen(meta.head_sha), diff_text=mixed)
 
     reader = SimpleNamespace(
