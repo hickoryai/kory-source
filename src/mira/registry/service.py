@@ -4139,15 +4139,32 @@ class Registry:
         pred, pparams = _access.visible_sql(access)
         return f"{pred} AND {where}", [*pparams, *params]
 
-    def text_check_candidates(self, owner: str, access: AccessContext | None) -> list[dict]:
+    def text_check_candidates(
+        self, owner: str, access: AccessContext | None, *, amendments: bool = False
+    ) -> list[dict]:
         """Every live record ``owner`` made or said that ``access`` may read, oldest first.
 
         No session scope: a rule set in one session binds a plan written in
         another. A statement imported from a session transcript is such a
-        record too, stored under its speaker with no session of its own.
+        record too, stored under its speaker with no session of its own. The
+        optional amendment flag uses the existing relationship source index.
+        It orders readable owner records without expanding access.
         """
         where, params = self._text_check_owner(owner, access)
-        return self._select(f"{where} ORDER BY created_at, id", params)
+        if not amendments:
+            return self._select(f"{where} ORDER BY created_at, id", params)
+        rows = self.db.execute(
+            f"SELECT {_tables.select_list('decision')}, "  # noqa: S608
+            "EXISTS (SELECT 1 FROM registry_relationships r "
+            "WHERE r.source_id = registry_decisions.id AND r.corpus_id = registry_decisions.corpus_id "
+            "AND ((r.type IN ('supersedes', 'corrects') AND r.status = 'active') "
+            "OR (r.type = 'conflicts_with' AND r.status = 'kept_both'))) "
+            f"FROM registry_decisions WHERE {where} ORDER BY created_at, id",
+            params,
+        )
+        return [
+            self._row("decision", row[:-1]) | {"active_amendment": bool(row[-1])} for row in rows
+        ]
 
     def _text_check_owner(self, owner: str, access: AccessContext | None) -> tuple[str, tuple]:
         where, params = self._live_human_where(access)

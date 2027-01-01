@@ -857,9 +857,9 @@ def _prose_candidates(
 ) -> tuple[list[dict], list[dict]]:
     """Use owner provenance and recency without relying on the submission's words.
 
-    The verified chain supplies context for an older rule. A bounded selection of the
-    newest remaining owner rules also reaches the judge across unrelated sessions.
-    Both tiers are part of the existing prompt budget and carry no extra authority.
+    The verified chain supplies context for an older rule. Active corrections and
+    confirmed exceptions in that chain precede routine updates. A bounded selection
+    of recent rules adds cross-session context. Neither tier changes authority.
     """
     sessions = {evidence.session, *(event.session for event in evidence.events)}
     contextual: list[dict] = []
@@ -873,7 +873,11 @@ def _prose_candidates(
         )
         (contextual if from_session else remaining).append(row)
     return (
-        sorted(contextual, key=_decision_date, reverse=True),
+        sorted(
+            contextual,
+            key=lambda row: (row["active_amendment"], _decision_date(row)),
+            reverse=True,
+        ),
         nlargest(MAX_CANDIDATES, remaining, key=_decision_date),
     )
 
@@ -1211,9 +1215,9 @@ def submit(
 
     _prune_expired_jobs(reg)
     job_id = "txt_" + uuid.uuid4().hex
-    owned = reg.text_check_candidates(person, access)
-    people = wording.viewer_for_actor(actor).identities | {person}
     strict = decision_checks.on()
+    owned = reg.text_check_candidates(person, access, amendments=strict)
+    people = wording.viewer_for_actor(actor).identities | {person}
     sentences = agent_requirements.sentences(reg, text, access)
     covered = _approval_scope(
         person, ticket, kind, sha256(text.replace("\r\n", "\n").strip().encode()).hexdigest()
@@ -1291,18 +1295,33 @@ def submit(
     contextual, recent = (
         _prose_candidates(live, evidence, priority | anchored_ids) if strict else ([], [])
     )
-    prose = {
-        **{row["id"]: "owner_session" for row in contextual},
-        **{row["id"]: "recent_owner" for row in recent},
-    }
-    ordered_first = priority | anchored_ids | prose.keys()
+    prose: dict[str, str] = {}
 
     def candidates_in_order() -> list[dict]:
         ranked = _selected_decisions(live, text, linked, findings, most)
         first = [row for row in ranked if row["id"] in priority]
         others = sorted(area, key=lambda row: row["id"] not in priority)
-        rest = (row for row in ranked if row["id"] not in ordered_first)
-        return [*first, *others, *anchored, *contextual, *recent, *rest][:most]
+        chosen = {row["id"]: row for row in [*first, *others, *anchored]}
+
+        # The first lexical match gets a place in the order before either prose
+        # tier. Then take one from each, within the same prompt and byte limit.
+        first_ids = set(chosen)
+        rest = ((row, "") for row in ranked if row["id"] not in first_ids)
+        for group in zip_longest(
+            rest,
+            ((row, "owner_session") for row in contextual),
+            ((row, "recent_owner") for row in recent),
+        ):
+            for item in group:
+                if item is None:
+                    continue
+                row, source = item
+                key = row["id"]
+                if key not in chosen:
+                    chosen[key] = row
+                    if source:
+                        prose[key] = source
+        return list(chosen.values())[:most]
 
     payload = {
         "single": True,

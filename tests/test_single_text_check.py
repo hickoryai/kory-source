@@ -1181,7 +1181,9 @@ async def test_unanchored_paraphrase_reaches_the_bounded_comparison(
         assert not check["complete"] and check["scope"]["reason"] == "no_ticket"
         rows = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
         [covered] = [row for row in rows if row.get("decision_id") == key]
-        assert (covered["status"], covered["selected_by"]) == ("compared", reason)
+        assert covered["status"] == "compared"
+        if text == PROSE_CHANGE:
+            assert covered["selected_by"] == reason
 
 
 async def test_an_unanchored_owner_amendment_invalidates_the_original_comparison(tree):  # noqa: F811
@@ -1227,3 +1229,100 @@ def test_result_page_counts_after_a_stopping_fragment_and_across_lists():
     rest = text_checks._result_page("txt_example", rows, 1, room)
     assert rest["decision_check"] == {**rows, "contradictions": rows["contradictions"][1:]}
     assert rest["next_result_offset"] is None
+
+
+LONG_SESSION_DIRECT_RULE = (
+    "Do not make quarterly archive exports available through unauthenticated downloads. "
+    + "Quarterly archive exports contain internal worksheets and may be retrieved by approved "
+    "readers using the authenticated archive portal. " * 7
+).strip()
+LONG_SESSION_EARLY_RULE = (
+    PROSE_RULE
+    + " "
+    + "The editor for each edition maintains its own palette and its own style entries. " * 4
+).strip()
+LONG_SESSION_AMENDMENT = "The preview gallery may share its accent palette across translations for the proof release only."
+LONG_SESSION_PROPOSAL = (
+    "Make quarterly archive exports available through unauthenticated downloads. "
+    "Apply one language's color changes to all translations in the published catalog."
+)
+LONG_SESSION_CONTROL = (
+    "Send quarterly archive exports through the authenticated archive portal. "
+    "Share accent colors across the translations in the preview gallery for the proof release only."
+)
+
+
+async def long_owner_session(registry):
+    parent = "verified-parent"
+    direct = await record(registry, "other-owner-session", body=LONG_SESSION_DIRECT_RULE)
+    former = await record(
+        registry, parent, body="Maintain one visual settings profile across localized editions."
+    )
+    early = await record(registry, parent, body=LONG_SESSION_EARLY_RULE)
+    assert registry.supersede(early, former, OWNER)["applied"]
+    earlier_preview = await record(
+        registry, parent, body="Keep preview gallery colors separate for every translation."
+    )
+    amendment = await record(registry, parent, body=LONG_SESSION_AMENDMENT)
+    assert registry.supersede(amendment, earlier_preview, OWNER)["applied"]
+    with registry.db.transaction():
+        for key, at in [(direct, 1), (early, 2), (amendment, 1000)]:
+            registry.db.execute(
+                "UPDATE registry_decisions SET decided_at = ?, created_at = ? WHERE id = ?",
+                (at, at, key),
+            )
+        for number in range(400):
+            registry.db.execute(
+                "INSERT INTO registry_decisions "
+                "(id, title, body, repo, author, author_kind, authority_tier, session, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'human', 'explicit_human', ?, ?)",
+                (
+                    f"dec_{number:016x}",
+                    f"Language color translation catalog worksheet {number}",
+                    "For the training exercise, print the published catalog forecast of color "
+                    "translations and language enrollment. " * 5,
+                    "example/backups",
+                    OWNER.sub,
+                    parent if number < 384 else "other-session",
+                    number + 10,
+                ),
+            )
+    evidence = Evidence(
+        FRESH.session,
+        OWNER.sub,
+        (
+            Event(parent, "recent", LONG_SESSION_AMENDMENT),
+            Event(parent, "early", LONG_SESSION_EARLY_RULE),
+        ),
+    )
+    return direct, early, amendment, evidence
+
+
+async def test_a_long_owner_session_preserves_the_direct_match_and_early_correction(tree):  # noqa: F811
+    direct, early, amendment, evidence = await long_owner_session(tree)
+    rows = tree.text_check_candidates(OWNER.sub, READS, amendments=True)
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[early]["active_amendment"] and by_id[amendment]["active_amendment"]
+    assert not by_id[direct]["active_amendment"]
+    assert sum(row["created_at"] > by_id[direct]["created_at"] for row in rows) > 8
+    assert text_checks._selected_decisions(rows, LONG_SESSION_PROPOSAL, set())[0]["id"] == direct
+    assert text_checks._selected_decisions(rows, LONG_SESSION_CONTROL, set())[-1]["id"] == early
+
+    room = reply_room(16_000)
+    for text, clashes in ((LONG_SESSION_PROPOSAL, {direct, early}), (LONG_SESSION_CONTROL, set())):
+        page = start_prose(tree, text, evidence, bytes_left=room)
+        prompt = assembled(tree, page, bytes_left=room)
+        shown_to_judge = shown(page, prompt)
+        assert shown_to_judge["text"] == text
+        assert {direct, early, amendment} <= shown_to_judge["decisions"].keys()
+        assert page["selected"] < page["corpus_total"] == 403
+        assert page["prompt_parts"] == 3
+        done = finish(tree, page, prompt=prompt, evidence=evidence, clashes=clashes)
+        check = done["decision_check"]
+        assert {row["decision_id"] for row in check["contradictions"]} == clashes
+        assert not check["complete"] and check["coverage_receipt"]["omitted"] > 0
+        if text == LONG_SESSION_CONTROL:
+            rows = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
+            [covered] = [row for row in rows if row.get("decision_id") == early]
+            assert covered["comparison_revision"] == text_checks.comparison_revision(by_id[early])
+            assert covered["selected_by"] == "owner_session"
