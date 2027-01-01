@@ -15,7 +15,12 @@ import pytest
 
 from mira.auto_review import queue_metrics
 from mira.auto_review.runner import AutoReviewExecutor
-from mira.auto_review.store import MAX_INTERRUPTIONS, AutoReviewRequest, AutoReviewStore
+from mira.auto_review.store import (
+    MAX_INTERRUPTIONS,
+    PROVIDER_ERROR_CODE,
+    AutoReviewRequest,
+    AutoReviewStore,
+)
 from mira.dashboard.db import AppDatabase
 from tests.server_db import BACKENDS, app_database
 
@@ -150,7 +155,8 @@ def test_restarted_review_keeps_its_first_queue_time(
     assert store.queue_snapshot(clock[0]).oldest_review_age_seconds == 600
 
     clock[0] += 100
-    _claim(store)
+    restarted = _claim(store)
+    assert store.attempt_wait(restarted.run_id) == 100
     clock[0] += 50
     assert store.begin_post(job.id)
     assert store.mark_posted(job.id, 1)
@@ -177,6 +183,26 @@ def test_new_push_starts_its_own_clock_and_the_old_head_logs_nothing(
     assert snapshot.queued_reviews == 1
     assert snapshot.oldest_review_age_seconds == 10
     assert _lines(capsys, "review_finished") == []
+
+
+def test_canceling_an_active_review_closes_its_attempt(
+    store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _enqueue(store)
+    old = _claim(store)
+    clock[0] += 30
+    _enqueue(store, head="b")
+    current = _claim(store)
+    store.supersede_predecessors(current)
+
+    with store._cursor() as cur:
+        cur.execute(
+            "SELECT ended_at, end_reason FROM auto_review_attempts WHERE run_id = ?",
+            (old.run_id,),
+        )
+        assert tuple(cur.fetchone()) == (clock[0], "superseded")
+    [event] = _lines(capsys, "review_finished")
+    assert (event["outcome"], event["run_seconds"]) == ("superseded", 30.0)
 
 
 def test_interruption_cap_logs_each_skipped_review_once(
@@ -324,3 +350,78 @@ def test_failed_finished_line_does_not_change_the_result(
     assert store.mark_skipped(job.id, "review_failed", "x")
     row = store.get(job.id)
     assert row is not None and row.state == "skipped"
+
+
+def test_three_attempts_report_only_the_95_seconds_waiting(
+    store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    request = _enqueue(store)
+    clock[0] = START + 0.389
+    first = _claim(store)
+    clock[0] = START + 1823.373
+    store.retry_seat_failure(first, "first provider failure")
+    clock[0] = START + 1856.288
+    second = _claim(store)
+    clock[0] = START + 5081.254
+    store.retry_seat_failure(second, "second provider failure")
+    clock[0] = START + 5142.446
+    third = _claim(store)
+    clock[0] = START + 7251.491
+    assert store.begin_post(request.id)
+    assert store.mark_posted(request.id, 1)
+
+    assert third.started_at - request.created_at == pytest.approx(5142.446)
+    assert [store.attempt_wait(run.run_id) for run in (first, second, third)] == pytest.approx(
+        [0.389, 32.915, 61.192]
+    )
+    key = (request.platform, request.owner, request.repo, request.pr_number)
+    activity = store.queue_activity([key])[key]
+    assert activity.wait_rounds == 1
+    assert activity.avg_wait_ms == pytest.approx(94_496)
+    (sample,) = store.wait_samples(START, clock[0])
+    assert sample == pytest.approx((third.started_at, 94.496))
+    with store._cursor() as cur:
+        cur.execute(
+            "SELECT run_id, requested_at, started_at, ended_at, end_reason "
+            "FROM auto_review_attempts WHERE request_id = ? ORDER BY started_at",
+            (request.id,),
+        )
+        assert cur.fetchall() == [
+            (first.run_id, START, first.started_at, START + 1823.373, PROVIDER_ERROR_CODE),
+            (
+                second.run_id,
+                START + 1823.373,
+                second.started_at,
+                START + 5081.254,
+                PROVIDER_ERROR_CODE,
+            ),
+            (third.run_id, START + 5081.254, third.started_at, clock[0], "posted"),
+        ]
+    (finished,) = _lines(capsys, "review_finished")
+    assert finished["queued_to_finished_seconds"] == 7251.5
+
+
+@pytest.mark.parametrize("previous_run", ["run_before_upgrade", ""])
+@pytest.mark.parametrize("advance", [True, False], ids=["advance", "claim"])
+def test_legacy_retry_uses_the_last_queue_update(
+    store: AutoReviewStore, clock: list[float], previous_run: str, advance: bool
+) -> None:
+    _enqueue(store, head="a")
+    old = _claim(store)
+    clock[0] += 100
+    target = _enqueue(store, head="b")
+    with store._cursor() as cur:
+        cur.execute(
+            "UPDATE auto_review_requests SET run_id = ?, output_retry_count = 1, "
+            "output_retry_since = ?, updated_at = ? WHERE id = ?",
+            (previous_run, START + 900, START + 900, target.id),
+        )
+    clock[0] = START + 925
+    if advance:
+        next_attempt = store.advance(old.id, target.head_sha)
+    else:
+        store.supersede_running(old)
+        next_attempt = _claim(store)
+
+    assert next_attempt is not None and next_attempt.id == target.id
+    assert store.attempt_wait(next_attempt.run_id) == 25
