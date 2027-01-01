@@ -265,9 +265,15 @@ def _poll_work(body: PollBody, worker: SeatWorker) -> Response:
         # A personal workstation keeps only the calls it may still run.
         pool = worker.pool() if worker.personal else None
         _store().claim_work(worker.id, exclude, claim=False, pool=pool)
-        return Response(status_code=204)
-    held = None if body.new_reviews else tuple(body.conversations)
-    return _next_work(exclude, body.import_capacity, worker, held)
+    superseded = _store().superseded_work(worker.id, exclude)
+    if body.claim:
+        held = None if body.new_reviews else tuple(body.conversations)
+        response = _next_work(exclude, body.import_capacity, worker, held)
+    else:
+        response = Response(status_code=204)
+    if superseded:
+        response.headers["X-Kory-Superseded-Work"] = ",".join(superseded)
+    return response
 
 
 @router.get("/work")

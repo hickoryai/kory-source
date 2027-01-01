@@ -221,9 +221,10 @@ async def test_two_fast_pushes(store, github, auth, publisher) -> None:
     await publisher.run(auth)
     assert (github.shown(OLD), github.shown(NEW)) == (("in_progress", None), ("queued", None))
     titles = {run["head_sha"]: run["output"]["title"] for run in github.checks.values()}
-    assert titles[NEW] == "Waiting for the previous commit's review to finish."
-    store.supersede_running(running)
-    claim(store)
+    assert titles[NEW] == "The review is queued."
+    current = claim(store)
+    assert store.get(running.id).state == "running"
+    store.supersede_predecessors(current)
     await publisher.run(auth)
     assert github.shown(OLD) == ("completed", "neutral")
     assert github.shown(NEW) == ("in_progress", None)

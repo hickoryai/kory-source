@@ -5,6 +5,7 @@ The registry and the review store are real. The reviewer seat is scripted. All d
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from functools import partial
@@ -15,7 +16,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from mira.auto_review.runner import _recorded_findings
+from mira.auto_review.runner import _recorded_findings, execute_request
 from mira.auto_review.store import AutoReviewStore
 from mira.core.review_finish import finish_review
 from mira.dashboard.db import AppDatabase
@@ -612,6 +613,112 @@ async def test_an_edit_next_to_the_lines_keeps_a_settled_and_an_open_finding(
 async def _open(pull: Pull) -> str:
     first = await pull.review(HEADS[0], _diff(QUEUE), [_addition(_place(QUEUE, INSERT))])
     return first.comments[0].decision_key
+
+
+@pytest.mark.parametrize("settled", [False, True])
+async def test_push_during_review_preserves_earlier_decision_findings(
+    pull: Pull, registry: Registry, settled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if settled:
+        yes = await _settled(pull, registry, _addition(_place(QUEUE, INSERT)))
+        key = pull.first
+    else:
+        key = await _open(pull)
+    store = pull.store
+    diff = _diff(MOVED)
+    base = _snapshot(diff)
+    live = replace(base.meta, number=pull.number, url=URL)
+    reader = SimpleNamespace(
+        get_pull=AsyncMock(side_effect=lambda _number: live),
+        freeze=AsyncMock(side_effect=lambda meta: replace(base, meta=meta)),
+        incremental=AsyncMock(return_value=base),
+        pull_commits=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr("mira.auto_review.runner.load_author_self_review", AsyncMock())
+    monkeypatch.setattr("mira.auto_review.runner.WORK_POLL_SECONDS", 0.01)
+
+    def claim(head):
+        nonlocal live
+        live = replace(live, head_sha=head)
+        row, _ = store.enqueue(
+            platform="github",
+            owner="acme",
+            repo="demo",
+            pr_number=pull.number,
+            head_sha=head,
+            base_sha=live.base_sha,
+            installation_id=1,
+            role="gate",
+        )
+        job = store.claim_next(head, lease_seconds=60, deadline_seconds=60)
+        assert job.id == row.id
+        return job
+
+    old = claim(HEADS[1])
+    entered = asyncio.Event()
+
+    def old_engine(_provider, transport):
+        async def review(*_args, **_kwargs):
+            entered.set()
+            await transport({"body": {"prompt": "waiting for the old review"}})
+            pytest.fail("the old call should be canceled")
+
+        return SimpleNamespace(review_snapshot=review, llm=None)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        old_run = group.create_task(
+            execute_request(store, old, AsyncMock(return_value=reader), engine_factory=old_engine)
+        )
+        await entered.wait()
+        while (work := store.claim_work("seat")) is None:
+            await asyncio.sleep(0.01)
+
+        new = claim(HEADS[2])
+        assert store.get(old.id).state == "running"
+        seat = _Seat(
+            [
+                _lookups(),
+                _submit(
+                    {
+                        "mode": "review",
+                        "repo": "acme/demo",
+                        "base": live.base_sha,
+                        "head": new.head_sha,
+                        "registry": "ok",
+                        "decision_changes": False,
+                        "summary": "Reviewed.",
+                        "rows": [],
+                        "earlier_findings": [],
+                    }
+                ),
+            ]
+        )
+        engine = _Engine(seat)
+        engine.review_snapshot = AsyncMock(return_value=ReviewResult())
+        poster = AsyncMock(return_value=True)
+        await execute_request(
+            store,
+            new,
+            AsyncMock(return_value=reader),
+            engine_factory=lambda *_: engine,
+            poster=poster,
+        )
+
+    assert old_run.cancelled()
+    assert (store.get(old.id).state, store.get(old.id).error_message) == (
+        "superseded",
+        new.head_sha,
+    )
+    assert store.superseded_work("seat", (work.id,)) == [work.id]
+    assert not store.answer_work(work.id, worker="seat", text="obsolete")
+    [earlier] = json.loads(seat.prompts[0])["earlier_findings"]
+    assert earlier["state"] == ("settled" if settled else "open")
+    result = poster.await_args.args[3]
+    if settled:
+        assert earlier["settled_by"] == yes
+        assert result.comments == []
+    else:
+        assert [comment.decision_key for comment in result.comments] == [key]
 
 
 async def test_changed_behavior_description_cannot_take_an_open_findings_id(pull: Pull) -> None:
