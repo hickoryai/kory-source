@@ -593,7 +593,8 @@ TOOLS = [
         "source input is behind its threshold or freshness could not be read. For a "
         "ticket, records are short rows and only the newest comments come back, each "
         'cut; pass detail="full" for whole records and every comment. Repository '
-        "context returns short rows or whole records with full detail. When next_offset "
+        "context returns short rows or whole records with full detail. A full record "
+        "that exceeds the reply limit by itself can be marked shortened. When next_offset "
         "is present, pass it as offset with the same filters and detail to continue.",
         {
             "detail": _DETAIL,
@@ -1833,7 +1834,15 @@ async def _context_reply(
                 high = count - 1
         if fitted is None:
             first = {**payload, "items": items[:1]}
-            return _oversize_reply(msg_id, "get_context", _reply_size(msg_id, first), limit)
+            if items and compact_results.wants_full(args):
+                short = compact_results.repository_context(first)
+                short["items"][0]["shortened"] = True
+                if len(items) > 1 or "next_offset" in payload:
+                    short["next_offset"] = offset + 1
+                if _reply_size(msg_id, short) <= limit:
+                    fitted = short
+            if fitted is None:
+                return _oversize_reply(msg_id, "get_context", _reply_size(msg_id, first), limit)
         payload = fitted
     reply = _tool_success(msg_id, payload)
     try:

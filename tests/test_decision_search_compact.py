@@ -545,11 +545,14 @@ def test_repository_context_walks_every_visible_match_within_the_wire_budget(
         )
         reg._write(row, insert=True)
         reg.link_anchor(row["id"], {"path": path}, HUMAN)
-        reg.db.execute(
-            "UPDATE registry_decisions SET confidence = ? WHERE id = ?",
-            (((number * 7) % 11) / 10, row["id"]),
-        )
         ids.append(row["id"])
+    reg.db.execute("UPDATE registry_decisions SET confidence = 0.9, created_at = 1000")
+    ids.sort()
+    # Tied records arrive from different context groups and must interleave by ID.
+    reg.db.execute("DELETE FROM registry_anchors WHERE object_id = ?", (ids[1],))
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (ids[1],))
+    oversized = ids[57]
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (body * 15, oversized))
     reg._add_rel(ids[0], ids[1], "conflicts_with", HUMAN)
     expected = reg.context_for_paths(repo, [path])
     assert len(expected) == len(ids)
@@ -573,11 +576,16 @@ def test_repository_context_walks_every_visible_match_within_the_wire_budget(
             break
         assert page["next_offset"] == len(seen)
         args["offset"] = page["next_offset"]
-    assert [row["id"] for row in seen] == [row["id"] for row in expected]
+    assert [row["id"] for row in seen] == ids
     for row, original in zip(seen, expected, strict=True):
         assert row["anchors"] == original["anchors"]
         assert row["unresolved"] == original["unresolved"]
-        assert (row.get("body") == body) is (detail == "full")
+        if detail == "full" and row["id"] != oversized:
+            assert row["body"] == body
+            assert "shortened" not in row
+        else:
+            assert "body" not in row
+            assert row.get("shortened", False) is (detail == "full")
 
 
 def test_a_free_text_question_gets_short_matches(reg, client):

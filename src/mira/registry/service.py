@@ -7499,7 +7499,7 @@ class Registry:
                 for obj in rows
                 if include_agent_records or is_person_record(obj)
             ),
-            key=lambda o: (-o["confidence"], o["created_at"]),
+            key=lambda o: (-o["confidence"], o["created_at"], o["id"]),
         )[page]
         anchors = self._anchors_by_id([obj["id"] for obj in out])
         unresolved = self._unresolved_by_id(out, access)
