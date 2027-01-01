@@ -4186,8 +4186,14 @@ class Registry:
         bindings = [*params, owner, f"registry-actor:{owner}"]
         names = sorted(sessions)
         session_slots = ", ".join("?" for _ in names)
-        source_matches = " OR ".join("d.source_url LIKE ? ESCAPE '!'" for _ in names)
-        sources = [_like_escape(f"session:{session}#") + "%" for session in names]
+        # Match the session column or the source before its optional fragment.
+        # Compare encoded bytes so database collations cannot fold session IDs.
+        session_keys = [session.encode().hex().upper() for session in names]
+        sources = [f"session:{session}".encode().hex().upper() for session in names]
+        source_session = (
+            "CASE WHEN INSTR(d.source_url, '#') > 0 "
+            "THEN SUBSTR(d.source_url, 1, INSTR(d.source_url, '#') - 1) ELSE d.source_url END"
+        )
         found: set[str] = set()
         for start in range(0, len(candidates), _IN_BATCH):
             self.db.check_search_deadline()
@@ -4206,9 +4212,10 @@ class Registry:
                 f" AND d.status = 'superseded' AND {owned}"
                 ") SELECT DISTINCT a.replacement FROM ancestry a "
                 "CROSS JOIN registry_decisions d "
-                f"WHERE d.id = a.ancestor AND a.ancestor <> a.replacement AND (d.session IN ({session_slots}) "
-                f"OR {source_matches})",
-                [*batch, *bindings, *bindings, *names, *sources],
+                f"WHERE d.id = a.ancestor AND a.ancestor <> a.replacement "
+                f"AND (HEX(d.session) IN ({session_slots}) "
+                f"OR HEX({source_session}) IN ({session_slots}))",
+                [*batch, *bindings, *bindings, *session_keys, *sources],
             )
             found.update(key for (key,) in rows)
         return found

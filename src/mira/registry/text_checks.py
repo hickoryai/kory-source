@@ -1123,9 +1123,9 @@ def _area_decisions(
                 standing.append(area_authors.standing(reader, earlier))
             if missed is None:
                 complete.set()
-            if replacement_lookup:
-                reader.db.check_search_deadline()
-                replacements.append(replacement_lookup(reader))
+                if replacement_lookup:
+                    reader.db.check_search_deadline()
+                    replacements.append(replacement_lookup(reader))
         if missed is not None:
             raise missed
 

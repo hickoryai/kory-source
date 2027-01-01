@@ -1499,6 +1499,57 @@ async def test_verified_replacements_exclude_scoped_exceptions_and_unreadable_hi
     assert reg.text_check_replacements(OWNER.sub, READS, sessions, [replacement]) == set()
 
 
+@pytest.mark.parametrize(
+    ("source", "matches"),
+    [
+        ("session:Owner-Verified", True),
+        ("session:Owner-Verified#message", True),
+        ("session:owner-verified#message", False),
+        ("Session:Owner-Verified#message", False),
+        ("session:Owner-Verified-Other#message", False),
+    ],
+)
+async def test_replacement_provenance_matches_verified_session_sources(tree, source, matches):  # noqa: F811
+    original = await record(tree, "original", body=PROSE_RULE)
+    amendment = await record(tree, "replacement", body=AMENDMENT_RULE)
+    assert tree.supersede(amendment, original, OWNER)["applied"]
+    tree.db.execute(
+        "UPDATE registry_decisions SET session = '', source_url = ? WHERE id = ?",
+        (source, original),
+    )
+    found = tree.text_check_replacements(
+        OWNER.sub, READS, frozenset({"Owner-Verified"}), [amendment]
+    )
+    assert found == ({amendment} if matches else set())
+
+
+async def test_failed_area_search_preserves_its_error_and_skips_replacement_lookup(
+    tree,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
+    original = await record(tree, FRESH.session, body=PROSE_RULE)
+    amendment = await record(tree, "replacement", body=AMENDMENT_RULE)
+    assert tree.supersede(amendment, original, OWNER)["applied"]
+
+    def area_failure(*_, **__):
+        raise ValueError
+
+    replacements_called = []
+
+    def replacement_failure(*_):
+        replacements_called.append(True)
+        raise TimeoutError
+
+    monkeypatch.setattr(text_checks.area_authors, "of_text", area_failure)
+    monkeypatch.setattr(type(tree), "text_check_replacements", replacement_failure)
+    page = start_prose(tree, PROSE_CHANGE, FRESH)
+    check = finish(tree, page)["decision_check"]
+    assert not check["complete"]
+    assert not replacements_called
+    assert "A text check missed part of its area: ValueError" in caplog.text
+
+
 async def test_failed_replacement_lookup_leaves_the_comparison_incomplete(tree, monkeypatch):  # noqa: F811
     original = await record(tree, FRESH.session, body=PROSE_RULE)
     replacement = await record(tree, "replacement", body=AMENDMENT_RULE)
