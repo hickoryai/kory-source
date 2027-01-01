@@ -127,6 +127,7 @@ def repository_context(payload: dict) -> dict:
                         "kind",
                         "repo",
                         "repo_platform",
+                        "author_kind",
                         "realization",
                         "confidence",
                         "anchors",
