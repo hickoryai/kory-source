@@ -232,6 +232,7 @@ def of_text(
     home: str = "",
     platform: str = "",
     file_decisions: set[str] | None = None,
+    indexed_words: Callable[[dict[str, list[str]], int], None] | None = None,
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
@@ -241,10 +242,13 @@ def of_text(
     topics, so its writer can be an author of one area only. A search past its reader's
     deadline ends with an error, after the areas that were complete by then. If supplied,
     ``file_decisions`` collects matching file anchors, including the caller's own records.
+    ``indexed_words`` can consume the same postings and their scope size.
     """
     with _history_until(reg.db.search_deadline) as history:
         about = _About(text, home.strip().lower(), platform.strip().lower())
-        yield from _areas(reg, about, people, access, earlier, lambda: history, file_decisions)
+        yield from _areas(
+            reg, about, people, access, earlier, lambda: history, file_decisions, indexed_words
+        )
 
 
 def _areas(
@@ -255,6 +259,7 @@ def _areas(
     earlier: Iterable[str],
     history: Callable[[], Any],
     file_decisions: set[str] | None,
+    indexed_words: Callable[[dict[str, list[str]], int], None] | None,
 ) -> Iterator[Area]:
     """What ``of_text`` finds, with the past changes read from ``history``."""
     text = about.text
@@ -297,7 +302,7 @@ def _areas(
                 area := _others(reg, rows, [], [path], people, owners_of, history)
             ):
                 yield area
-    for place, near in _matches(reg, passages, tied, people, access, about):
+    for place, near in _matches(reg, passages, tied, people, access, about, indexed_words):
         for rows, paths in _word_groups(near, paths_of, about):
             reg.db.check_search_deadline()
             if area := _others(reg, [], rows, paths, people, owners_of, history):
@@ -347,6 +352,7 @@ def _matches(
     people: frozenset[str],
     access: AccessContext,
     about: _About,
+    indexed_words: Callable[[dict[str, list[str]], int], None] | None = None,
 ) -> Iterator[tuple[int, list[dict]]]:
     """For each passage, its place and people's live shared decisions that share most words.
 
@@ -358,7 +364,7 @@ def _matches(
     take many times as long. A decision that is not indexed yet is not found.
     """
     words = [set(_index_words(_words(passage))) for passage in passages]
-    uses = _uses(reg, set().union(*words), people, access, about)
+    uses = _uses(reg, set().union(*words), people, access, about, indexed_words)
     ranks = []
     for each, known in zip(words, tied, strict=True):
         shared = Counter(i for word in each & uses.keys() for i in uses[word])
@@ -422,6 +428,7 @@ def _uses(
     people: frozenset[str],
     access: AccessContext,
     about: _About,
+    indexed_words: Callable[[dict[str, list[str]], int], None] | None = None,
 ) -> dict[str, list[str]]:
     """The decisions that use each of ``words``.
 
@@ -454,6 +461,8 @@ def _uses(
             own_words = live.get(object_id)
             if own_words is not None and (plain or (own_words and original)):
                 found.setdefault(word, []).append(object_id)
+    if indexed_words is not None:
+        indexed_words(found, len(live))
     return found
 
 

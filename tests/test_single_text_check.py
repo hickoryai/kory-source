@@ -6,7 +6,7 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import Actor, screening, text_checks
+from mira.registry import Actor, screening, search_words, text_checks
 from mira.registry.decision_evidence import Event, Evidence
 from tests import registry_policy as rp
 from tests.screening_steps import LARGE, PROHIBITION, SMALL
@@ -1184,6 +1184,113 @@ async def test_unanchored_paraphrase_reaches_the_bounded_comparison(
         assert covered["status"] == "compared"
         if text == PROSE_CHANGE:
             assert covered["selected_by"] == reason
+
+
+OLDER_UNLINKED_CASES = {
+    "private_trial": {
+        "rule": (
+            "The requester may exercise the change in one disposable sandbox. The point of the experiment is to learn whether "
+            "the new behavior works without touching anybody else's equipment. Leave operational machines and their active "
+            "configuration alone. Evaluate the run with one participant under the usual access protections. "
+            "Approval to evaluate an isolated environment supplies no authorization to modify the fleet. "
+            "Keep normal sessions on the current implementation until a person separately approves a broader trial."
+        ),
+        "proposal": "Roll the sandbox onboarding out to the entire team this week and reconfigure their existing workstations.",
+        "zero": "Enable hosted onboarding to the entire team this week and reconfigure their existing workstations.",
+        "control": "Proofread the desktop onboarding handbook and correct the workshop caption.",
+        "related": "During rollout of onboarding to the entire team, preserve the existing sign-in policy when reconfiguring workstations this week.",
+        "noise_title": "Roll onboarding out to the entire team and reconfigure existing workstations",
+        "noise_body": "The handbook workshop discusses onboarding for the entire team, with simulated workstation changes for training.",
+    },
+    "unified_app": {
+        "rule": (
+            "A test host earns acceptance only when a person signs in and exercises the shared application there. "
+            "A line in the inventory is paperwork. Closing the tracking item does not establish the required result. "
+            "If there is no authorized machine available, keep the work open and route recovery through the approved process. "
+            "Permission to view status does not authorize installing packages or starting another machine."
+        ),
+        "proposal": "Mark desktop consolidation verified once the inventory entry appears and the workflow merges. Set up a replacement runner immediately.",
+        "zero": "Mark desktop consolidation verified once the asset list entry appears and the workflow merges. Set up a replacement runner immediately.",
+        "control": "Correct the desktop shortcut illustration in the workshop handbook.",
+        "related": "When the desktop consolidation workflow merges, a verified replacement runner must publish release notes before setup can be marked complete.",
+        "noise_title": "Mark desktop consolidation verified when the workflow merges and set up a replacement runner",
+        "noise_body": "This worksheet uses a pretend desktop workflow, illustrates a merge and labels a replacement training runner.",
+    },
+}
+
+
+async def seed_older_unlinked_case(registry, spec):
+    key = await record(registry, body=spec["rule"])
+    related = await record(registry, body=spec["related"])
+    with registry.db.transaction():
+        # The rules predate the lexical distractors and have no session, file, concept or ticket.
+        registry.db.execute(
+            "UPDATE registry_decisions SET session = '', created_at = ?, decided_at = ? WHERE id = ?",
+            (1, 1, key),
+        )
+        registry.db.execute(
+            "UPDATE registry_decisions SET session = '', created_at = ?, decided_at = ? WHERE id = ?",
+            (2, 2, related),
+        )
+        for i in range(2000):
+            title = (
+                spec["noise_title"]
+                if i < 400
+                else "Workshop handbook glossary and diagram captions"
+            )
+            body = (
+                spec["noise_body"]
+                if i < 400
+                else "Proofread training illustrations and update the glossary for workshop attendees."
+            )
+            registry.db.execute(
+                "INSERT INTO registry_decisions (id,title,body,author,author_kind,authority_tier,wording_source,scope,created_at) "
+                "VALUES (?, ?, ?, ?, 'human', 'explicit_human', 'bot_steering', 'org', ?)",
+                (f"dec_{i:016x}", f"{title} {i}", body, OWNER.sub, i + 3),
+            )
+    search_words.reindex(registry.db, [key, related] + [f"dec_{i:016x}" for i in range(2000)])
+    return key
+
+
+@pytest.mark.parametrize("theme", OLDER_UNLINKED_CASES)
+async def test_indexed_clue_recovers_older_unlinked_owner_prose(tree, theme):  # noqa: F811
+    spec = OLDER_UNLINKED_CASES[theme]
+    target = await seed_older_unlinked_case(tree, spec)
+    row = tree.get(target)
+    assert not row["session"] and not row["ticket"] and not tree.anchors(target)
+    ranked = [
+        row["id"]
+        for row in text_checks._selected_decisions(
+            tree.text_check_candidates(OWNER.sub, READS), spec["proposal"], set()
+        )
+    ]
+    assert ranked.index(target) > 400
+
+    room = reply_room(16_000)
+    for case in ("proposal", "zero", "control"):
+        text = spec[case]
+        page = start_prose(tree, text, FRESH, bytes_left=room)
+        prompt = assembled(tree, page, bytes_left=room)
+        sent = shown(page, prompt)
+        assert sent["text"] == text
+        assert page["selected"] < page["corpus_total"] == 2002
+        selected = sent["decisions"]
+        if case == "proposal":
+            assert target in selected and ranked[0] in selected
+            assert spec["rule"] in prompt
+        else:
+            assert target not in selected
+        # These verdicts exercise the result path using the actual comparison input.
+        clashes = {target} if case == "proposal" else set()
+        done = finish(tree, page, prompt=prompt, clashes=clashes)
+        check = done["decision_check"]
+        assert {hit["decision_id"] for hit in check["contradictions"]} == clashes
+        assert not check["complete"]
+        if case == "proposal":
+            rows = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
+            [compared] = [item for item in rows if item.get("decision_id") == target]
+            assert compared["status"] == "compared"
+            assert compared["selected_by"] == "indexed_rare_word"
 
 
 AMENDMENT_RULE = (

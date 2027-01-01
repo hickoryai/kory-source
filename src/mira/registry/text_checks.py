@@ -29,7 +29,7 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from functools import cache, partial
 from hashlib import sha256
-from heapq import nlargest
+from heapq import nlargest, nsmallest
 from itertools import accumulate, islice, product, zip_longest
 from time import monotonic
 from typing import Annotated, Literal
@@ -891,6 +891,25 @@ def _prose_candidates(
     )
 
 
+def _indexed_owner_candidates(
+    live: list[dict], clues: dict[str, list[tuple[int, str]]]
+) -> list[dict]:
+    """Prefer sparse indexed evidence confirmed by the current record's wording."""
+    scored: list[tuple[int, int, str]] = []
+    by_id = {row["id"]: row for row in live if row["id"] in clues}
+    for key, row in by_id.items():
+        current = search_rank.words(
+            " ".join(
+                row[field] or ""
+                for field in ("title", "summary", "body", "plain_title", "plain_summary")
+            )
+        )
+        frequencies = [frequency for frequency, word in clues[key] if word in current]
+        if frequencies:
+            scored.append((min(frequencies), -len(frequencies), key))
+    return [by_id[key] for _, _, key in nsmallest(MAX_CANDIDATES, scored)]
+
+
 def _note_coverage(reg: Registry, payload: dict) -> None:
     """Note exactly what this check compares, as hashes, so that a later one can name it."""
     held = sorted({*payload["revisions"].values(), *payload["inputs"].values()})
@@ -1050,6 +1069,7 @@ def _area_decisions(
     earlier: Iterable[str] = (),
     session: str = "",
     replacement_lookup: Callable[[Registry], set[str]] | None = None,
+    indexed_words: Callable[[dict[str, list[str]], int], None] | None = None,
 ) -> tuple[list[dict], bool, set[str], str | None, set[str], set[str] | None]:
     """Other authors' shared decisions in the areas ``text`` would change, whether the
     search finished, and which of ``earlier`` may still be live.
@@ -1079,7 +1099,15 @@ def _area_decisions(
                 home, platform = _session_repository(reader, session)
                 written_in = _repository(home, platform)
                 for area in area_authors.of_text(
-                    reader, text, people, access, earlier, home, platform, file_decisions
+                    reader,
+                    text,
+                    people,
+                    access,
+                    earlier,
+                    home,
+                    platform,
+                    file_decisions,
+                    indexed_words,
                 ):
                     areas.append(area)
                     reader.db.check_search_deadline()
@@ -1260,6 +1288,26 @@ def submit(
     def replacement_lookup(reader: Registry) -> set[str]:
         return reader.text_check_replacements(person, access, sessions, amendments)
 
+    own = {row["id"] for row in owned}
+    word_clues: dict[str, list[tuple[int, str]]] = {}
+
+    def indexed_words(uses: dict[str, list[str]], total: int) -> None:
+        # Investigation accepts a lone rare word. Reuse the area search's
+        # readable postings to keep those clues beside the aggregate ranking.
+        limit = search_rank.rare_document_limit(total)
+        hits: dict[str, list[tuple[int, str]]] = {}
+        for word, ids in uses.items():
+            if (
+                len(ids) <= limit
+                and word not in search_rank.STOPWORDS
+                and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
+                and word not in ("no", "not", "never")
+            ):
+                for key in ids:
+                    if key in own:
+                        hits.setdefault(key, []).append((len(ids), word))
+        word_clues.update(hits)
+
     area, area_finished, standing, repo, file_decisions, replacements = _area_decisions(
         reg,
         text,
@@ -1268,13 +1316,13 @@ def submit(
         found_on.values(),
         evidence.session,
         replacement_lookup if amendments else None,
+        indexed_words if strict and own else None,
     )
     replacement_lookup_failed = replacements is None
     replacements = replacements or set()
     owner_stamp = _digest(
         [(row["id"], row["updated_at"], row["decision_revision"], row["status"]) for row in owned]
     )
-    own = {row["id"] for row in owned}
     area = [row for row in area if row["id"] not in own]
     searched = {
         "status": "ran" if area_finished else "not_run",
@@ -1332,6 +1380,7 @@ def submit(
         if strict
         else ([], [])
     )
+    indexed = _indexed_owner_candidates(live, word_clues.copy())
     prose: dict[str, str] = {}
 
     def candidates_in_order() -> list[dict]:
@@ -1349,6 +1398,7 @@ def submit(
                 for row in contextual
             ),
             ((row, "recent_owner") for row in recent),
+            ((row, "indexed_rare_word") for row in indexed),
         ]
         while streams:
             remaining = []
