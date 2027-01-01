@@ -373,6 +373,10 @@ saved_answers: ContextVar[SavedAnswers | None] = ContextVar("mira_saved_answers"
 # Its calls use and keep no finished answer, and stay out of the review's token total.
 # They can still take over an open call.
 beside_review: ContextVar[bool] = ContextVar("mira_beside_review", default=False)
+# Decision turns give their caller a separate allowance to close a cancelled transcript.
+caller_closes_cancelled_turn: ContextVar[bool] = ContextVar(
+    "mira_caller_closes_cancelled_turn", default=False
+)
 
 
 def answer_key(model: str, text: str) -> str:
@@ -1533,6 +1537,10 @@ class KoryProvider:
             raw, usage, actual = await self._in_conversation(
                 conv, "retry" if retry else "new", prompt
             )
+        except asyncio.CancelledError:
+            if not caller_closes_cancelled_turn.get():
+                await self._close(conv)
+            raise
         except BaseException:
             await self._close(conv)
             raise
@@ -1573,6 +1581,10 @@ class KoryProvider:
             note_resend()
         try:
             raw, usage, actual = await self._in_conversation(conv, "unkept", prompt)
+        except asyncio.CancelledError:
+            if not caller_closes_cancelled_turn.get():
+                await self._close(conv)
+            raise
         except BaseException:
             await self._close(conv)
             raise

@@ -220,15 +220,89 @@ async def test_a_repeated_turn_timeout_leaves_an_unchecked_reason(
     class UnresponsiveRelay(_Relay):
         async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
             if not request["body"].get("close"):
+                self.prompts.append(request["body"])
                 await asyncio.Event().wait()
             return await super().__call__(request)
 
+    relay = UnresponsiveRelay([])
     with caplog.at_level(logging.INFO, logger=review_decisions.__name__):
-        result = await _review(UnresponsiveRelay([]), required=required)
+        result = await _review(relay, required=required)
     assert result.decision_review == DecisionReviewReceipt(
         "v1", HEAD, "unchecked", "model_turn_timed_out"
     )
-    assert any("model_turns=2 model_turn_timeouts=2" in m for m in caplog.messages)
+    turns = 2 * (review_decisions.MAX_ATTEMPTS if required else 1)
+    assert len(relay.prompts) == turns
+    assert relay.closes == [prompt["conversation_id"] for prompt in relay.prompts]
+    assert any(f"model_turns={turns} model_turn_timeouts={turns}" in m for m in caplog.messages)
+
+
+async def test_a_required_pass_can_recover_after_two_turn_timeouts(monkeypatch) -> None:
+    monkeypatch.setattr(review_decisions, "MODEL_TURN_SECONDS", 0.05)
+    monkeypatch.setattr(review_decisions, "RETRY_DELAY_SECONDS", 0)
+
+    class Relay(_Relay):
+        async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+            if not request["body"].get("close") and len(self.prompts) < 2:
+                self.prompts.append(request["body"])
+                await asyncio.Event().wait()
+            return await super().__call__(request)
+
+    relay = Relay([LOOKUPS, SUBMISSION])
+    result = await _review(relay, required=True)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
+    first, second, restarted, submitted = [prompt["conversation_id"] for prompt in relay.prompts]
+    assert len({first, second, restarted}) == 3
+    assert restarted == submitted
+    assert relay.closes == [first, second, restarted]
+
+
+@pytest.mark.parametrize("stall_at", [0, 1], ids=["new session", "kept session"])
+async def test_slow_close_does_not_hold_the_retry(monkeypatch, stall_at: int) -> None:
+    monkeypatch.setattr(review_decisions, "MODEL_TURN_SECONDS", 0.05)
+    monkeypatch.setattr(review_decisions, "_CLOSE_SECONDS", 0.02)
+    unwinding = asyncio.Event()
+    release_close = asyncio.Event()
+    close_done = asyncio.Event()
+    retry_started = asyncio.Event()
+
+    class Relay(_Relay):
+        async def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+            body = request["body"]
+            if body.get("close"):
+                if body["conversation_id"] == self.prompts[stall_at]["conversation_id"]:
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        unwinding.set()
+                        await release_close.wait()
+                    finally:
+                        close_done.set()
+                return await super().__call__(request)
+            if len(self.prompts) == stall_at:
+                self.prompts.append(body)
+                await asyncio.Event().wait()
+            if len(self.prompts) == stall_at + 1:
+                retry_started.set()
+            return await super().__call__(request)
+
+    relay = Relay([LOOKUPS, SUBMISSION])
+    task = asyncio.create_task(_review(relay))
+    try:
+        async with asyncio.timeout(2):
+            await unwinding.wait()
+            await retry_started.wait()
+            result = await task
+            assert not close_done.is_set()
+    finally:
+        release_close.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    await asyncio.wait_for(close_done.wait(), 2)
+    assert result.decision_review == DecisionReviewReceipt("v1", HEAD, "checked")
+    expired = relay.prompts[stall_at]["conversation_id"]
+    retried = relay.prompts[stall_at + 1]["conversation_id"]
+    assert expired != retried
+    assert relay.closes == [retried, expired]
 
 
 async def test_many_lookup_turns_fit_the_default_text_budget() -> None:

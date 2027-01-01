@@ -533,7 +533,11 @@ async def execute_request(
         )
         return
     started = time.monotonic()
-    waited = await finish(store.attempt_wait, req.run_id)
+    try:
+        waited = await finish(store.attempt_wait, req.run_id)
+    except Exception:
+        logger.warning("auto review queue timing unavailable request=%s", req.id, exc_info=True)
+        waited = None
     if waited is not None:
         logger.info("auto review started request=%s queue_wait_seconds=%.3f", req.id, waited)
         datadog.record_wait(

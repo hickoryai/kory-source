@@ -50,7 +50,7 @@ from typing import Any, Literal
 
 from mira import decision_checks
 from mira.exceptions import SendBudgetExceeded
-from mira.llm.kory import SendBudget, send_budget
+from mira.llm.kory import SendBudget, caller_closes_cancelled_turn, send_budget
 from mira.models import (
     DecisionReviewReceipt,
     DecisionSettlement,
@@ -108,7 +108,6 @@ _FINAL_REASONS = frozenset(
         "invalid_package",
         "no_registry",
         "no_seat",
-        "model_turn_timed_out",
         "over_budget",
         "step_cap",
         "timed_out",
@@ -220,6 +219,10 @@ _READ_TOOLS: tuple[dict[str, Any], ...] = (
 
 class _Unchecked(Exception):
     """A decision pass that could not complete."""
+
+
+class _ModelTurnTimedOut(_Unchecked):
+    """A model turn used its own time allowance."""
 
 
 def _load_package() -> tuple[str, dict[str, Any], str]:
@@ -1235,7 +1238,17 @@ async def _ask(
     reasks = 0
     try:
         for _step in range(MAX_STEPS):
-            message = await _model_turn(llm, messages, tools, run, close_seconds)
+            try:
+                message = await _model_turn(llm, messages, tools, run)
+            except _ModelTurnTimedOut:
+                logger.info(
+                    "decision model turn timed out after %d earlier messages", len(messages) - 2
+                )
+                # The list identifies its model session. Give the retry its own
+                # identity while retaining all of the completed lookups.
+                expired, messages = messages, messages.copy()
+                await _end_transcript(llm, expired, close_seconds)
+                message = await _model_turn(llm, messages, tools, run)
             calls = message.get("tool_calls") or []
             if not calls:
                 rejected = message.get("rejected")
@@ -1298,36 +1311,51 @@ async def _model_turn(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     run: _Run | None,
-    close_seconds: float,
 ) -> dict[str, Any]:
     if run is None:
         return await llm.complete_agentic(messages, tools=tools)
-    for retry in (False, True):
-        run.model_turns += 1
-        timer = asyncio.timeout(MODEL_TURN_SECONDS)
-        try:
-            async with timer:
-                return await llm.complete_agentic(messages, tools=tools)
-        except TimeoutError as exc:
-            if not timer.expired():
-                raise
-            run.model_turn_timeouts += 1
-            if retry:
-                raise _Unchecked("model_turn_timed_out") from exc
-        # A cancelled turn may have reached the model. Close its session before
-        # asking again with the transcript, including all completed lookups.
-        logger.info("decision model turn timed out after %d earlier messages", len(messages) - 2)
-        await _end_transcript(llm, messages, close_seconds)
-    raise AssertionError("unreachable decision turn")
+    run.model_turns += 1
+    timer = asyncio.timeout(MODEL_TURN_SECONDS)
+    cleanup = caller_closes_cancelled_turn.set(True)
+    try:
+        async with timer:
+            return await llm.complete_agentic(messages, tools=tools)
+    except TimeoutError as exc:
+        if not timer.expired():
+            raise
+        run.model_turn_timeouts += 1
+        raise _ModelTurnTimedOut("model_turn_timed_out") from exc
+    finally:
+        caller_closes_cancelled_turn.reset(cleanup)
+
+
+_closing_transcripts: set[asyncio.Task[None]] = set()
 
 
 async def _end_transcript(llm: Any, messages: list[dict[str, Any]], seconds: float) -> None:
     end = getattr(llm, "end_agentic", None)
-    if end is not None:
+    if end is None:
+        return
+
+    async def close() -> None:
         try:
-            await asyncio.wait_for(end(messages), seconds)
+            await end(messages)
         except Exception:
             logger.warning("decision pass session close failed", exc_info=True)
+
+    task = asyncio.create_task(close())
+    _closing_transcripts.add(task)
+    task.add_done_callback(_closing_transcripts.discard)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if done:
+            await task
+        else:
+            logger.warning("decision pass session close timed out")
+    finally:
+        # Unlike wait_for, this does not wait for the cancelled hook to unwind.
+        if not task.done():
+            task.cancel()
 
 
 def _turn(message: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
