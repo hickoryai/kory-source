@@ -1,15 +1,19 @@
 """The current single-prompt text check through its normal registry entry points."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 
 import pytest
 
 from mira.registry import Actor, screening, search_words, text_checks
+from mira.registry.db import RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
+from mira.registry.service import Registry
 from tests import registry_policy as rp
 from tests.screening_steps import LARGE, PROHIBITION, SMALL
+from tests.server_db import BACKENDS, fresh_database
 from tests.test_registry_text_check import (  # noqa: F401
     AGENT,
     CHILD,
@@ -1499,28 +1503,37 @@ async def test_verified_replacements_exclude_scoped_exceptions_and_unreadable_hi
     assert reg.text_check_replacements(OWNER.sub, READS, sessions, [replacement]) == set()
 
 
-@pytest.mark.parametrize(
-    ("source", "matches"),
-    [
-        ("session:Owner-Verified", True),
-        ("session:Owner-Verified#message", True),
-        ("session:owner-verified#message", False),
-        ("Session:Owner-Verified#message", False),
-        ("session:Owner-Verified-Other#message", False),
-    ],
-)
-async def test_replacement_provenance_matches_verified_session_sources(tree, source, matches):  # noqa: F811
-    original = await record(tree, "original", body=PROSE_RULE)
-    amendment = await record(tree, "replacement", body=AMENDMENT_RULE)
-    assert tree.supersede(amendment, original, OWNER)["applied"]
-    tree.db.execute(
-        "UPDATE registry_decisions SET session = '', source_url = ? WHERE id = ?",
-        (source, original),
-    )
-    found = tree.text_check_replacements(
-        OWNER.sub, READS, frozenset({"Owner-Verified"}), [amendment]
-    )
-    assert found == ({amendment} if matches else set())
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_replacement_provenance_matches_verified_sessions(backend, tmp_path):
+    verified = "Owner-Verified"
+    cases = [
+        (verified, "", True),
+        (verified.lower(), "", False),
+        ("", f"session:{verified}", True),
+        ("", f"session:{verified}#message", True),
+        ("", f"session:{verified.lower()}#message", False),
+        ("", f"Session:{verified}#message", False),
+        ("", f"session:{verified}-Other#message", False),
+    ]
+    with nullcontext("") if backend == "sqlite" else fresh_database(backend) as url:
+        registry = Registry(
+            RegistryDB(url=url) if url else RegistryDB(path=str(tmp_path / "case.db"))
+        )
+        try:
+            original = await record(registry, "original", body=PROSE_RULE)
+            amendment = await record(registry, "replacement", body=AMENDMENT_RULE)
+            assert registry.supersede(amendment, original, OWNER)["applied"]
+            for session, source, expected in cases:
+                registry.db.execute(
+                    "UPDATE registry_decisions SET session = ?, source_url = ? WHERE id = ?",
+                    (session, source, original),
+                )
+                found = registry.text_check_replacements(
+                    OWNER.sub, READS, frozenset({verified}), [amendment]
+                )
+                assert found == ({amendment} if expected else set()), (session, source)
+        finally:
+            registry.db.close()
 
 
 async def test_failed_area_search_preserves_its_error_and_skips_replacement_lookup(

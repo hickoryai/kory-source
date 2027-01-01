@@ -4194,6 +4194,12 @@ class Registry:
             "CASE WHEN INSTR(d.source_url, '#') > 0 "
             "THEN SUBSTR(d.source_url, 1, INSTR(d.source_url, '#') - 1) ELSE d.source_url END"
         )
+        exact = "HEX({})"
+        if self.db.postgres:
+            source_session = "SPLIT_PART(d.source_url, '#', 1)"
+            exact = "UPPER(ENCODE(CONVERT_TO({}, 'UTF8'), 'hex'))"
+        session_key = exact.format("d.session")
+        source_key = exact.format(source_session)
         found: set[str] = set()
         for start in range(0, len(candidates), _IN_BATCH):
             self.db.check_search_deadline()
@@ -4213,8 +4219,8 @@ class Registry:
                 ") SELECT DISTINCT a.replacement FROM ancestry a "
                 "CROSS JOIN registry_decisions d "
                 f"WHERE d.id = a.ancestor AND a.ancestor <> a.replacement "
-                f"AND (HEX(d.session) IN ({session_slots}) "
-                f"OR HEX({source_session}) IN ({session_slots}))",
+                f"AND ({session_key} IN ({session_slots}) "
+                f"OR {source_key} IN ({session_slots}))",
                 [*batch, *bindings, *bindings, *session_keys, *sources],
             )
             found.update(key for (key,) in rows)
