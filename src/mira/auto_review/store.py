@@ -2367,8 +2367,10 @@ class AutoReviewStore:
             )
             if restoration := cur.fetchone():
                 restored = json.loads(restoration[0])
+                # Any overlapping head from before the force-push may have
+                # read GitHub while it was current.
                 if (
-                    restored["former"] == current.head_sha
+                    restored["head"] != current.head_sha
                     and restored["event_at"] > current.created_at
                 ):
                     return
