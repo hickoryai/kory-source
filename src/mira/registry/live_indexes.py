@@ -38,6 +38,14 @@ INDEXES = {
     "registry_attributions_author": (
         f"registry_attributions (evidence_id) WHERE role IN ({AUTHOR_ROLES})"
     ),
+    # Wording reads check both endpoints for approving messages. Most evidence
+    # rows have none, so scanning the table for every stamp batch is wasteful.
+    "registry_rel_evidence_approving_source": (
+        "registry_relationship_evidence (source_object_id) WHERE approving_evidence_id <> ''"
+    ),
+    "registry_rel_evidence_approving_target": (
+        "registry_relationship_evidence (target_object_id) WHERE approving_evidence_id <> ''"
+    ),
 }
 
 # How many decisions each repository has. Without it PostgreSQL guesses the same

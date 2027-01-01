@@ -528,6 +528,58 @@ def test_get_context_full_detail_returns_every_comment(reg, client):
     assert len(full["comments"]) == 30 and "body" in full["children"][0]
 
 
+@pytest.mark.parametrize("detail", ["short", "full"])
+def test_repository_context_walks_every_visible_match_within_the_wire_budget(
+    reg, client, monkeypatch, detail
+):
+    from mira.registry import mcp_limits
+
+    repo = "example/widgets"
+    path = "src/widgets.py"
+    body = "Detailed widget policy with accented text é. " * 160
+    ids = []
+    for number in range(103):
+        row = reg._blank("decision", HUMAN)
+        row.update(
+            title=f"Widget policy {number}", body=body, repo=repo, wording_source="bot_steering"
+        )
+        reg._write(row, insert=True)
+        reg.link_anchor(row["id"], {"path": path}, HUMAN)
+        reg.db.execute(
+            "UPDATE registry_decisions SET confidence = ? WHERE id = ?",
+            (((number * 7) % 11) / 10, row["id"]),
+        )
+        ids.append(row["id"])
+    reg._add_rel(ids[0], ids[1], "conflicts_with", HUMAN)
+    expected = reg.context_for_paths(repo, [path])
+    assert len(expected) == len(ids)
+    first = next(row for row in expected if row["id"] == ids[0])
+    assert first["unresolved"] == [f"conflicts_with {ids[1]}"]
+
+    # A full page is too large at this budget, so its continuation must use
+    # the number of rows actually sent, including after the first page.
+    budget = 100_000
+    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, str(budget))
+    args = {"repo": repo, "paths": [path], "detail": detail}
+    seen = []
+    for _ in range(len(expected)):
+        result = tool(client, "get_context", args)
+        assert result["isError"] is False, result
+        assert mcp._reply_size(1, result["structuredContent"]) <= budget
+        page = result["structuredContent"]
+        assert page["items"]
+        seen.extend(page["items"])
+        if "next_offset" not in page:
+            break
+        assert page["next_offset"] == len(seen)
+        args["offset"] = page["next_offset"]
+    assert [row["id"] for row in seen] == [row["id"] for row in expected]
+    for row, original in zip(seen, expected, strict=True):
+        assert row["anchors"] == original["anchors"]
+        assert row["unresolved"] == original["unresolved"]
+        assert (row.get("body") == body) is (detail == "full")
+
+
 def test_a_free_text_question_gets_short_matches(reg, client):
     ids = corpus.seed(reg, fillers=20)
     answer = ok(client, "ask_source_question", {"question": "history imports never expire"})

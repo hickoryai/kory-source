@@ -115,6 +115,31 @@ def _member(row: dict) -> dict:
     return out
 
 
+def repository_context(payload: dict) -> dict:
+    return {
+        **payload,
+        "items": [
+            {
+                **decision_row(row),
+                **{
+                    field: row[field]
+                    for field in (
+                        "kind",
+                        "repo",
+                        "repo_platform",
+                        "realization",
+                        "confidence",
+                        "anchors",
+                        "unresolved",
+                    )
+                    if field in row
+                },
+            }
+            for row in payload["items"]
+        ],
+    }
+
+
 def _replaced(row: dict) -> list[str]:
     return [link["id"] for link in row.get("superseded_by") or [] if link.get("id")]
 

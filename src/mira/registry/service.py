@@ -1513,15 +1513,25 @@ class Registry:
         }
 
     def anchors(self, object_id: str) -> list[dict]:
+        return self._anchors_by_id([object_id]).get(object_id, [])
+
+    def _anchors_by_id(self, ids: list[str]) -> dict[str, list[dict]]:
         from mira.registry.repository_scope import endpoint_visible_sql
 
         visible, params = endpoint_visible_sql()
-        rows = self.db.execute(
-            "SELECT repo, path, qualified_name, symbol_kind, anchor_id, repo_platform FROM registry_anchors "
-            f"WHERE object_id = ? AND {visible} ORDER BY repo, path, qualified_name",
-            [object_id, *params],
-        )
-        return [self._current_anchor(r) for r in rows]
+        found: dict[str, list[dict]] = {}
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            rows = self.db.execute(
+                "SELECT object_id, repo, path, qualified_name, symbol_kind, anchor_id, "
+                f"repo_platform FROM registry_anchors WHERE object_id IN ({marks}) AND {visible} "
+                "ORDER BY repo, path, qualified_name",
+                [*batch, *params],
+            )
+            for object_id, *anchor in rows:
+                found.setdefault(object_id, []).append(self._current_anchor(tuple(anchor)))
+        return found
 
     def _current_anchor(self, row: tuple) -> dict:
         """Snapshot row, with the path the index resolves today after a rename."""
@@ -3769,23 +3779,35 @@ class Registry:
         whose realization everybody reads. With ``access`` (a caller's view), blockers on objects
         the caller cannot see are left out, so no hidden id is ever named.
         """
-        reasons: list[str] = []
-        if obj["status"] not in LIVE_STATUSES:
-            return reasons
-        if obj["conflict_check"] in _OPEN_CHECKS:
-            reasons.append(f"conflict check {obj['conflict_check']}")
-        for rel in self.relationships(obj["id"], direction="out", type="conflicts_with"):
-            if rel["status"] != "active":
-                continue
-            try:
-                target = self.get(rel["target_id"])
-            except NotFound:
-                continue
-            if not self._live_human(target) or not _access.comparable(target, obj):
-                continue
-            if access is not _UNFILTERED and not _access.visible(target, access):
-                continue
-            reasons.append(f"{rel['type']} {target['id']}")
+        return self._unresolved_by_id([obj], access).get(obj["id"], [])
+
+    def _unresolved_by_id(self, objects: list[dict], access: Any) -> dict[str, list[str]]:
+        live = {obj["id"]: obj for obj in objects if obj["status"] in LIVE_STATUSES}
+        ids = list(live)
+        reasons = {
+            oid: [f"conflict check {obj['conflict_check']}"]
+            for oid, obj in live.items()
+            if obj["conflict_check"] in _OPEN_CHECKS
+        }
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            edges = self.db.execute(
+                "SELECT source_id, target_id FROM registry_relationships "
+                f"WHERE source_id IN ({marks}) AND type = 'conflicts_with' AND status = 'active' "
+                "ORDER BY created_at, id",
+                batch,
+            )
+            targets = self._get_many(target for _, target in edges)
+            for source, target_id in edges:
+                target = targets.get(target_id)
+                if target is None or not self._live_human(target):
+                    continue
+                if not _access.comparable(target, live[source]):
+                    continue
+                if access is not _UNFILTERED and not _access.visible(target, access):
+                    continue
+                reasons.setdefault(source, []).append(f"conflicts_with {target['id']}")
         return reasons
 
     def _require_affected_visible(
@@ -7456,6 +7478,7 @@ class Registry:
         concepts: Iterable[str] = (),
         include_agent_records: bool = True,
         access: AccessContext | None = None,
+        page: slice = slice(None),
     ) -> list[dict]:
         """Live claims on these files, symbols, or concepts, plus org-wide decisions, by confidence.
 
@@ -7477,10 +7500,12 @@ class Registry:
                 if include_agent_records or is_person_record(obj)
             ),
             key=lambda o: (-o["confidence"], o["created_at"]),
-        )
+        )[page]
+        anchors = self._anchors_by_id([obj["id"] for obj in out])
+        unresolved = self._unresolved_by_id(out, access)
         for obj in out:
-            obj["anchors"] = self.anchors(obj["id"])
-            obj["unresolved"] = self.unresolved(obj, access)
+            obj["anchors"] = anchors.get(obj["id"], [])
+            obj["unresolved"] = unresolved.get(obj["id"], [])
         return out
 
     def context_groups(

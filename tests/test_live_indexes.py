@@ -18,7 +18,12 @@ from mira.registry.wording import Viewer
 from tests.server_db import BACKENDS, SERVERS, fresh_database
 
 NAME = "registry_decisions_newest"
-NAMES = [NAME, "registry_attributions_author"]
+NAMES = [
+    NAME,
+    "registry_attributions_author",
+    "registry_rel_evidence_approving_source",
+    "registry_rel_evidence_approving_target",
+]
 BUILT = [live_indexes.STATISTICS, *NAMES]
 POSTGRES = SERVERS[0]
 
@@ -119,7 +124,7 @@ def test_an_interrupted_build_is_replaced(registry, name):
     )
     assert [_valid(url, n) for n in NAMES] == [[n != name] for n in NAMES]
     assert live_indexes.build(registry.db) == [name]
-    assert [_valid(url, n) for n in NAMES] == [[True], [True]]
+    assert [_valid(url, n) for n in NAMES] == [[True] for _ in NAMES]
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -137,7 +142,7 @@ def test_no_index_is_built_when_the_statistics_fail(registry, monkeypatch):
     monkeypatch.setattr(live_indexes, "STATISTICS_ON", "(lower(no_such_column))")
     with pytest.raises(psycopg.errors.UndefinedColumn):
         live_indexes.build(registry.db)
-    assert [_valid(registry.db._url, name) for name in NAMES] == [[], []]
+    assert [_valid(registry.db._url, name) for name in NAMES] == [[] for _ in NAMES]
 
 
 def _seed_small_and_large(reg: Registry) -> None:
