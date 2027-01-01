@@ -198,8 +198,7 @@ def commit_statuses(
     results = _results(store, platform, owner, repo, posted)
     return {
         number: [
-            _head_status(number, sha, by_head[number, sha], by_pr[number], newest[number], results)
-            for sha in shas
+            _head_status(number, sha, by_head[number, sha], newest[number], results) for sha in shas
         ]
         for number, shas in heads.items()
     }
@@ -221,7 +220,6 @@ def _head_status(
     number: int,
     head_sha: str,
     rows: list[StatusRow],
-    all_rows: list[StatusRow],
     newest: str,
     results: Mapping[str, _Result],
 ) -> ReviewStatus:
@@ -248,13 +246,7 @@ def _head_status(
             latest_posted[role] = posted
             if current.state in ("skipped", "superseded"):
                 current = posted
-        blocked_by_running = any(
-            row.state == "running" and row.role == role and row.head_sha != head_sha
-            for row in all_rows
-        )
-        roles[role] = _role_status(
-            current, results.get(current.id), blocked_by_running, head_sha == newest
-        )
+        roles[role] = _role_status(current, results.get(current.id), head_sha == newest)
 
     settled = roles.get(GATE) or next(iter(roles.values()))
     gate_post = latest_posted.get(GATE)
@@ -291,9 +283,7 @@ def _head_status(
     )
 
 
-def _role_status(
-    row: StatusRow, result: _Result | None, blocked_by_running: bool, is_newest: bool
-) -> RoleStatus:
+def _role_status(row: StatusRow, result: _Result | None, is_newest: bool) -> RoleStatus:
     if row.state == "posted":
         assert result is not None
         return _posted_status(row, result)
@@ -330,10 +320,6 @@ def _role_status(
             else _RETRY_OR_REQUEST
             if row.error_code in RETRYABLE_SKIP_CODES
             else _PUSH_OR_REQUEST,
-        )
-    if blocked_by_running:
-        return replace(
-            status, state="waiting", reason="Waiting for the previous commit's review to finish."
         )
     if attempt > 1 or row.post_attempts:
         status = replace(status, state="retrying", reason=_retry_reason(row))

@@ -7,10 +7,9 @@ Explicit reruns move finished rows into ``auto_review_history`` by request ID.
 ``close``, so the public ``review_api_work`` schema stays unchanged.
 
 States: ``queued``, ``running``, ``superseded``, ``posted``, ``skipped``.
-A newer head does not cancel a review that is already running. That review
-finishes and posts on its own head. At most one newer head of the same pull
-request and role stays queued behind it, and a later push replaces that
-queued head. The other role is left alone, so both roles of one head can run.
+A newer head can start while an older head of the same pull request and role
+is running. After GitHub confirms the replacement, it supersedes obsolete
+runs. Explicit requests and reviews with a pending GitHub write are protected.
 A posted head is left on the commit it reviewed. A running head whose lease
 lapses goes back to ``queued``. A post interrupted during shutdown waits for
 lease expiry before checking GitHub for the outcome. After three interruptions
@@ -184,6 +183,12 @@ PULL_CLOSED_CODE = "pull_closed"
 # The head earned a 5/5 while this review waited. Not retryable: the head is final.
 FINAL_REVIEW_POSTED_CODE = "final_review_posted"
 FINAL_REVIEW_POSTED_MESSAGE = "every posted review of this head is 5/5"
+NEWER_HEAD_CODE = "newer_head"
+
+
+def _restored_head_key(platform: str, owner: str, repo: str, number: int, role: str) -> str:
+    return f"auto_review:restored_head:{platform}:{owner}/{repo}#{number}:{role}"
+
 
 # Skip codes a later pull request event may retry. Each one is an outage, a
 # timeout or a race that can clear by itself, so a fresh request can succeed.
@@ -1286,15 +1291,15 @@ class AutoReviewStore:
         """Insert one row per head and role. A duplicate delivery returns that row.
 
         When the insert is new, other queued heads of this pull request and
-        role are marked superseded. A running head of that role is left
-        running. The other role is not superseded. Posted heads stay.
+        role are marked superseded. A running head stays until its replacement
+        checks GitHub. Posted heads stay.
 
         ``revive_unposted`` is for pull request events. A head of this role
         that ended ``skipped`` without a posted review, with a code in
         ``RETRYABLE_SKIP_CODES``, is queued again as a fresh request with a
         new id, and counts as inserted. A head skipped for any other code
-        stays skipped. A queued, running, posted, or superseded head is still
-        deduplicated.
+        stays skipped. A superseded head is revived only on a confirmed push
+        back to that head.
 
         A late delivery for an older head is not revived when a newer head of
         this pull request and role exists. ``previous_head_sha`` is the head
@@ -1409,7 +1414,15 @@ class AutoReviewStore:
 
         if not legacy_gate_request_id:
             inserted = insert_current()
+        restoration_key = _restored_head_key(platform, owner, repo, pr_number, role)
+        if previous_head_sha and event_at:
+            cur.execute("SELECT value FROM settings WHERE key = ?", (restoration_key,))
+            if restoration := cur.fetchone():
+                restored = json.loads(restoration[0])
+                if previous_head_sha == restored["head"] and event_at > restored["event_at"]:
+                    cur.execute("DELETE FROM settings WHERE key = ?", (restoration_key,))
         superseded_by_newer = False
+        returned_to_head = False
         if not inserted and revive_unposted:
             # A late delivery for an older head must not take over from a
             # newer head of this pull request and role, whatever its state,
@@ -1429,11 +1442,13 @@ class AutoReviewStore:
             newest = cur.fetchone()
             # ``created_at`` is set only when a row is inserted or revived,
             # so it marks when that head became the newest one.
-            superseded_by_newer = newest is not None and not (
-                previous_head_sha
+            returned_to_head = bool(
+                newest is not None
+                and previous_head_sha
                 and str(newest[0]) == previous_head_sha
                 and event_at > float(newest[1])
             )
+            superseded_by_newer = newest is not None and not returned_to_head
         if not inserted and revive_unposted and not superseded_by_newer:
             retryable = (
                 ("review_failed",) if legacy_gate_request_id else sorted(RETRYABLE_SKIP_CODES)
@@ -1445,14 +1460,22 @@ class AutoReviewStore:
             cur.execute(
                 "SELECT id, verify_pending_post, seat_retry_count FROM auto_review_requests "  # noqa: S608
                 "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
-                "AND head_sha = ? AND role = ? AND state = 'skipped' "
+                "AND head_sha = ? AND role = ? "
                 "AND posted_review_id = '' AND (? = '' OR (role = 'gate' AND id = ?)) "
-                f"AND error_code IN ({', '.join('?' for _ in retryable)}) "
+                f"AND ((state = 'skipped' AND error_code IN ({', '.join('?' for _ in retryable)})) "
+                "OR (? = 1 AND state = 'superseded')) "
                 f"AND NOT EXISTS (SELECT 1 FROM {_REQUEST_HISTORY} AS prior "
                 "WHERE prior.platform = ? AND prior.owner = ? AND prior.repo = ? "
                 "AND prior.pr_number = ? AND prior.head_sha = ? AND prior.role = ? "
                 "AND prior.state = 'posted')" + lock,
-                (*key, legacy_gate_request_id, legacy_gate_request_id, *retryable, *key),
+                (
+                    *key,
+                    legacy_gate_request_id,
+                    legacy_gate_request_id,
+                    *retryable,
+                    int(returned_to_head and not legacy_gate_request_id),
+                    *key,
+                ),
             )
             if skipped := cur.fetchone():
                 # Keep every ID already returned to an explicit caller.
@@ -1460,7 +1483,7 @@ class AutoReviewStore:
                 cur.execute(
                     "SELECT 1 FROM review_deliveries WHERE request_id = ? LIMIT 1", (prior_id,)
                 )
-                if cur.fetchone():
+                if returned_to_head or cur.fetchone():
                     self._archive_request(cur, prior_id)
                 else:
                     cur.execute("DELETE FROM auto_review_requests WHERE id = ?", (prior_id,))
@@ -1474,20 +1497,37 @@ class AutoReviewStore:
                         (f"legacy-gate:{legacy_gate_request_id}", request_id),
                     )
                 logger.info(
-                    "auto review: queued %s/%s#%s %s %s again after an unposted skip",
+                    "auto review: queued %s/%s#%s %s %s again after an unposted run",
                     owner,
                     repo,
                     pr_number,
                     head_sha,
                     role,
                 )
+        if returned_to_head and not inserted:
+            # Enqueue can deduplicate an already-running head that became current again.
+            # Keep that accepted transition even though no request row was replaced.
+            cur.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (
+                    restoration_key,
+                    json.dumps(
+                        {"head": head_sha, "former": previous_head_sha, "event_at": event_at}
+                    ),
+                ),
+            )
         if inserted:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
-                "lease_expires_at = 0, updated_at = ? WHERE platform = ? AND owner = ? "
+                "lease_expires_at = 0, error_code = ?, error_message = ?, "
+                "finished_at = ?, updated_at = ? WHERE platform = ? AND owner = ? "
                 "AND repo = ? AND pr_number = ? AND role = ? AND head_sha != ? "
                 "AND state = 'queued' AND (? = '' OR created_at <= ?)",
                 (
+                    NEWER_HEAD_CODE,
+                    head_sha,
+                    now,
                     now,
                     platform,
                     owner,
@@ -1586,10 +1626,11 @@ class AutoReviewStore:
         cur.execute(
             "INSERT INTO auto_review_attempts (run_id, request_id, requested_at, started_at) "
             "SELECT r.run_id, r.id, "
+            "CASE WHEN ? = 'superseded' THEN r.started_at ELSE "
             "COALESCE((SELECT MAX(a.ended_at) FROM auto_review_attempts a "
-            "WHERE a.request_id = r.id AND a.ended_at > 0), ?), r.started_at "
+            "WHERE a.request_id = r.id AND a.ended_at > 0), ?) END, r.started_at "
             "FROM auto_review_requests r WHERE r.id = ?",
-            (min(now, requested), prior.id),
+            (prior.state, min(now, requested), prior.id),
         )
 
     @staticmethod
@@ -1625,9 +1666,7 @@ class AutoReviewStore:
         """Move the newest queued head to running. Reviews have no global cap.
 
         Older heads stay queued. A head waiting out a posting backoff is not
-        claimed before its ``retry_at``. A queued head whose pull request already has
-        a running review of the same role stays queued until that review
-        leaves ``running``. The other role can run at the same time.
+        claimed before its ``retry_at``.
         ``deadline_seconds`` is the caller's budget. A negative budget claims
         nothing. The executor enforces the real deadline with ``wait_for``.
 
@@ -1640,12 +1679,7 @@ class AutoReviewStore:
         while True:
             candidate = self._one(
                 f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests AS queued "  # noqa: S608
-                "WHERE queued.state = 'queued' AND queued.retry_at <= ? AND NOT EXISTS ("
-                "SELECT 1 FROM auto_review_requests AS running "  # noqa: S608
-                "WHERE running.state = 'running' "
-                "AND running.platform = queued.platform AND running.owner = queued.owner "
-                "AND running.repo = queued.repo AND running.pr_number = queued.pr_number "
-                "AND running.role = queued.role) "
+                "WHERE queued.state = 'queued' AND queued.retry_at <= ? "
                 "ORDER BY queued.created_at DESC, queued.id DESC LIMIT 1",
                 (time.time(),),
             )
@@ -2123,8 +2157,8 @@ class AutoReviewStore:
             )
         return tuple(ids)
 
-    def _log_finished(self, request_ids: tuple[str, ...]) -> None:
-        """Write one ``review_finished`` line per row that just became posted or skipped.
+    def _log_finished(self, request_ids: tuple[str, ...], *, publish_usage: bool = True) -> None:
+        """Write one ``review_finished`` line per row that just ended.
 
         Call it after the change is committed. A failure here never reaches the caller.
         """
@@ -2146,7 +2180,8 @@ class AutoReviewStore:
                         started_at=float(started),
                         finished_at=float(finished),
                     )
-                    self.publish_usage(request_id, role=str(role), outcome=str(state))
+                    if publish_usage:
+                        self.publish_usage(request_id, role=str(role), outcome=str(state))
         except Exception:
             logger.debug("review_finished line skipped", exc_info=True)
 
@@ -2305,16 +2340,80 @@ class AutoReviewStore:
         self._log_finished(skipped)
         return requeued
 
+    def supersede_predecessors(self, current: AutoReviewRequest) -> None:
+        """Stop older runs of this role after GitHub confirms the replacement head.
+
+        This leaves durable decision findings available to the replacement review.
+        A specific-head request or a GitHub write that might have landed still
+        has a reader. Keep its lease and let its existing recovery path settle it.
+        """
+        now = time.time()
+        stopped = []
+        with self._queue_transaction(current.owner, current.repo, current.pr_number) as cur:
+            state, run = self._lock_run(cur, current.id)
+            if state != "running" or run != current.run_id:
+                return
+            cur.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (
+                    _restored_head_key(
+                        current.platform,
+                        current.owner,
+                        current.repo,
+                        current.pr_number,
+                        current.role,
+                    ),
+                ),
+            )
+            if restoration := cur.fetchone():
+                restored = json.loads(restoration[0])
+                if (
+                    restored["former"] == current.head_sha
+                    and restored["event_at"] > current.created_at
+                ):
+                    return
+            where = (
+                "platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND role = ? "
+                "AND created_at < ? AND state = 'running' AND posted_review_id = '' "
+                "AND verify_pending_post = 0 AND retry_result_json = '' "
+                "AND NOT EXISTS (SELECT 1 FROM review_deliveries d "
+                "WHERE d.request_id = auto_review_requests.id)"
+            )
+            key = (
+                current.platform,
+                current.owner,
+                current.repo,
+                current.pr_number,
+                current.role,
+                current.created_at,
+            )
+            cur.execute(f"SELECT id FROM auto_review_requests WHERE {where}", key)
+            for (request_id,) in cur.fetchall():
+                cur.execute(
+                    "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "
+                    "lease_expires_at = 0, error_code = ?, error_message = ?, "
+                    f"finished_at = ?, updated_at = ? WHERE id = ? AND {where}",
+                    (NEWER_HEAD_CODE, current.head_sha, now, now, request_id, *key),
+                )
+                if cur.rowcount == 1:
+                    stopped.append(str(request_id))
+                    self._end_attempts(cur, now, "superseded", request_id)
+        # The canceled runner flushes its usage in its own cleanup.
+        self._log_finished(tuple(stopped), publish_usage=False)
+
     def advance(self, request_id: str, head_sha: str) -> AutoReviewRequest | None:
         """Atomically transfer the active lease to an already-enqueued newer head.
 
         That head can be an older commit that is current again. Its earlier retries
         after an unreadable answer do not count.
         """
+        request = self.get(request_id)
+        if request is None:
+            return None
         now = time.time()
         run_id = _new_run_id()
         lock = "" if self._db._backend == "sqlite" else " FOR UPDATE"
-        with self._attempt_transaction() as cur:
+        with self._queue_transaction(request.owner, request.repo, request.pr_number) as cur:
             cur.execute(
                 f"SELECT {_REQUEST_COLUMNS} FROM auto_review_requests WHERE id = ?{lock}",
                 (request_id,),
@@ -2347,6 +2446,7 @@ class AutoReviewStore:
                     "AND waiting.state = 'queued' "
                     "SET target.state = 'running', target.lease_owner = ?, target.run_id = ?, "
                     "target.lease_expires_at = ?, target.started_at = ?, target.updated_at = ?, "
+                    "target.finished_at = 0, target.error_code = '', target.error_message = '', "
                     "target.output_retry_count = 0, target.output_retry_since = 0, "
                     "target.output_failed_at = 0 "
                     "WHERE target.platform = ? AND target.owner = ? AND target.repo = ? "
@@ -2370,6 +2470,7 @@ class AutoReviewStore:
                 cur.execute(
                     "UPDATE auto_review_requests SET state = 'running', lease_owner = ?, "  # noqa: S608
                     "run_id = ?, lease_expires_at = ?, started_at = ?, updated_at = ?, "
+                    "finished_at = 0, error_code = '', error_message = '', "
                     "output_retry_count = 0, output_retry_since = 0, output_failed_at = 0 "
                     "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
                     "AND head_sha = ? AND role = ? AND state IN ('queued', 'superseded') "
@@ -2399,25 +2500,32 @@ class AutoReviewStore:
                 return None
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "
-                "lease_expires_at = 0, finished_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, request_id),
+                "lease_expires_at = 0, error_code = ?, error_message = ?, "
+                "finished_at = ?, updated_at = ? WHERE id = ?",
+                (NEWER_HEAD_CODE, head_sha, now, now, request_id),
             )
             self._start_attempt(cur, target, now=now)
             self._end_attempts(cur, now, "superseded", request_id)
+        self._log_finished((request_id,), publish_usage=False)
         return self.get_by_head(
             old.owner, old.repo, old.pr_number, head_sha, old.platform, role=old.role
         )
 
-    def supersede_queued_except(self, req: AutoReviewRequest, live_head_sha: str) -> None:
+    def supersede_queued_except(
+        self, req: AutoReviewRequest, live_head_sha: str, *, checked_at: float
+    ) -> None:
         """Discard delayed webhook heads after a live GitHub head check."""
         now = time.time()
         with self._cursor() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
-                "lease_expires_at = 0, finished_at = ?, updated_at = ? "
+                "lease_expires_at = 0, error_code = ?, error_message = ?, "
+                "finished_at = ?, updated_at = ? "
                 "WHERE platform = ? AND owner = ? AND repo = ? AND pr_number = ? "
-                "AND role = ? AND state = 'queued' AND head_sha != ?",
+                "AND role = ? AND state = 'queued' AND head_sha != ? AND created_at <= ?",
                 (
+                    NEWER_HEAD_CODE,
+                    live_head_sha,
                     now,
                     now,
                     req.platform,
@@ -2426,21 +2534,33 @@ class AutoReviewStore:
                     req.pr_number,
                     req.role,
                     live_head_sha,
+                    checked_at,
                 ),
             )
 
-    def supersede_running(self, req: AutoReviewRequest) -> None:
+    def supersede_running(self, req: AutoReviewRequest, replacement: str = "") -> None:
         """Release a retry's lease when GitHub already reports a newer head."""
         now = time.time()
         with self._attempt_transaction() as cur:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "
-                "lease_expires_at = 0, finished_at = ?, updated_at = ? "
+                "lease_expires_at = 0, error_code = ?, error_message = ?, "
+                "finished_at = ?, updated_at = ? "
                 "WHERE id = ? AND state = 'running' AND lease_owner = ? AND posted_review_id = ''",
-                (now, now, req.id, req.lease_owner),
+                (
+                    NEWER_HEAD_CODE if replacement else "",
+                    replacement,
+                    now,
+                    now,
+                    req.id,
+                    req.lease_owner,
+                ),
             )
-            if cur.rowcount == 1:
+            stopped = cur.rowcount == 1
+            if stopped:
                 self._end_attempts(cur, now, "superseded", req.id)
+        if stopped:
+            self._log_finished((req.id,), publish_usage=False)
 
     def retry_seat_failure(self, req: AutoReviewRequest, reason: str) -> None:
         """Defer a failed seat attempt under its current lease, or record exhaustion."""
@@ -2805,8 +2925,12 @@ class AutoReviewStore:
                     "(state <> 'answered' AND deadline_at < ?) OR deadline_at < ?)",
                     (now - WORK_LEASE_SECONDS, now - LATE_ANSWER_KEEP_SECONDS),
                 )
-            if run_id and self._lock_run(cur, request_id) != ("running", run_id):
-                return ""
+            if run_id:
+                state, active_run = self._lock_run(cur, request_id)
+                if active_run != run_id or (
+                    state != "running" and not (close and state == "superseded")
+                ):
+                    return ""
             cur.execute(
                 f"INSERT INTO auto_review_work ({_WORK_COLUMNS}, open_key) VALUES "
                 "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3006,6 +3130,21 @@ class AutoReviewStore:
             )
             row = cur.fetchone()
         return AutoReviewWork(*row) if row else None
+
+    def superseded_work(self, worker: str, active: tuple[str, ...]) -> list[str]:
+        """Return held calls the worker can cancel, in a header-sized batch."""
+        if not active:
+            return []
+        with self._cursor() as cur:
+            cur.execute(
+                "SELECT w.id FROM auto_review_work w "
+                f"JOIN {_REQUEST_HISTORY} r ON r.id = w.request_id "
+                "WHERE w.claim_owner = ? AND w.close = 0 "
+                "AND r.state = 'superseded' AND r.error_code = ? "
+                f"AND w.id IN ({','.join('?' for _ in active)}) LIMIT 32",
+                (worker or LEGACY_WORKER, NEWER_HEAD_CODE, *active),
+            )
+            return [str(work_id) for (work_id,) in cur.fetchall()]
 
     def next_pending(self, exclude: tuple[str, ...] = ()) -> AutoReviewWork | None:
         """Oldest claimable seat call."""

@@ -136,7 +136,7 @@ class _Provider:
 
 
 async def _execute(store: AutoReviewStore, job, provider: object, *, write: bool = False) -> None:
-    async def _capture(_reader: object, _req) -> FrozenSnapshot:
+    async def _capture(_reader: object, _req, **_kwargs) -> FrozenSnapshot:
         return _snapshot()
 
     async def _reader(_owner: str, _repo: str, _installation: int) -> object:

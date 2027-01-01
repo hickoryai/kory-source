@@ -314,6 +314,8 @@ async def run_worker(
                             places.finish(work_id)
                         try:
                             task.result()
+                        except asyncio.CancelledError:
+                            pass
                         except Exception:
                             logger.exception("seat work %s failed", work_id)
                 # A paused worker claims nothing new. It still polls while it
@@ -363,6 +365,9 @@ async def run_worker(
                     response.raise_for_status()
                 unanswered = 0
                 seen.note()
+                for work_id in response.headers.get("X-Kory-Superseded-Work", "").split(","):
+                    if (obsolete := active.get(work_id)) is not None and not obsolete.cancelling():
+                        obsolete.cancel()
                 if response.status_code != 204:
                     item = response.json()
                     work_id = item["work_id"]

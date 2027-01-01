@@ -292,7 +292,7 @@ async def _run(
     write: str | None = None,
     actual_model: str = "",
 ) -> tuple[_Engine, _Poster]:
-    async def _capture(_reader: object, req) -> FrozenSnapshot:
+    async def _capture(_reader: object, req, **_kwargs) -> FrozenSnapshot:
         return _frozen(req.head_sha)
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
@@ -522,7 +522,7 @@ async def test_later_head_reviews_the_delta_and_uses_stored_reviewer_company(
     first = _running(store)
     full = _frozen(HEAD)
 
-    async def _capture(_reader: object, req) -> FrozenSnapshot:
+    async def _capture(_reader: object, req, **_kwargs) -> FrozenSnapshot:
         return _frozen(req.head_sha)
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
@@ -633,7 +633,7 @@ async def test_gate_reviews_prior_delta_after_opinion_posts_same_head(
     full_text = "diff --git a/a.py b/a.py\n+full pull request\n"
     delta_text = "diff --git a/a.py b/a.py\n+from a to b\n"
 
-    async def _capture(_reader: object, req) -> FrozenSnapshot:
+    async def _capture(_reader: object, req, **_kwargs) -> FrozenSnapshot:
         return replace(_frozen(req.head_sha), diff_text=full_text)
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
@@ -732,7 +732,7 @@ async def test_later_head_drops_delta_paths_outside_the_pull_request(
         "+main line\n"
     )
 
-    async def _capture(_reader: object, req) -> FrozenSnapshot:
+    async def _capture(_reader: object, req, **_kwargs) -> FrozenSnapshot:
         return _frozen(req.head_sha)
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
@@ -1119,7 +1119,7 @@ def test_claim_takes_the_newest_head_and_keeps_the_backlog(db: AppDatabase) -> N
     assert store.get(oldest.id).state == "queued"
 
 
-def test_running_head_is_not_cancelled_and_one_newer_head_waits(db: AppDatabase) -> None:
+def test_newer_head_can_be_claimed_while_older_head_runs(db: AppDatabase) -> None:
     store = _store(db)
     running = _running(store, sha="a" * 40, number=7)
     first_wait, _ = store.enqueue(
@@ -1154,18 +1154,64 @@ def test_running_head_is_not_cancelled_and_one_newer_head_waits(db: AppDatabase)
     assert store.get(first_wait.id).state == "superseded"
     assert second_wait.state == "queued"
 
-    # The running review holds this pull request. Another pull request can start.
     claimed = store.claim_next("worker-b", lease_seconds=30, deadline_seconds=30)
     assert claimed is not None
     assert claimed.id == other.id
-    assert store.get(second_wait.id).state == "queued"
-
-    store.mark_skipped(running.id, "test_done", "the running head posted")
-    store.mark_skipped(other.id, "test_done", "the other pull request posted")
     nxt = store.claim_next("worker-c", lease_seconds=30, deadline_seconds=30)
     assert nxt is not None
     assert nxt.id == second_wait.id
+    assert store.get(running.id).state == "running"
+
+    store.supersede_predecessors(nxt)
+    old = store.get(running.id)
+    assert (old.state, old.error_code, old.error_message) == (
+        "superseded",
+        "newer_head",
+        nxt.head_sha,
+    )
+    assert store.get(other.id).state == "running"
     assert store.get(first_wait.id).state == "superseded"
+
+
+@pytest.mark.parametrize("reader", ["explicit request", "posting reservation", "post recovery"])
+def test_newer_head_leaves_older_result_available(db: AppDatabase, reader: str) -> None:
+    store = _store(db)
+    old = _running(store)
+    if reader == "explicit request":
+        joined, _ = store.request_review(
+            owner=old.owner,
+            repo=old.repo,
+            pr_number=old.pr_number,
+            head_sha=old.head_sha,
+            base_sha=old.base_sha,
+            installation_id=old.installation_id,
+            title="change",
+            delivery_key="test-reader",
+            role=old.role,
+            skill=old.skill,
+        )
+        assert joined.id == old.id
+    elif reader == "posting reservation":
+        assert store.begin_post(old.id)
+    else:
+        with store._cursor() as cur:
+            cur.execute(
+                "UPDATE auto_review_requests SET verify_pending_post = 1 WHERE id = ?", (old.id,)
+            )
+    store.enqueue(
+        platform=old.platform,
+        owner=old.owner,
+        repo=old.repo,
+        pr_number=old.pr_number,
+        head_sha=HEAD_NEXT,
+        base_sha=old.base_sha,
+        installation_id=old.installation_id,
+        role=old.role,
+    )
+    new = _claim(store)
+    assert new.head_sha == HEAD_NEXT
+    store.supersede_predecessors(new)
+    assert store.get(old.id).state == "running"
 
 
 def test_trial_config_stays_unpinned_without_an_account(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1415,7 +1461,7 @@ async def test_invalid_gate_review_recovers_on_the_same_head(
     monkeypatch.setenv("MIRA_KORY_ALLOW_UNTRACED", "1")
     monkeypatch.setattr(
         "mira.auto_review.runner.capture",
-        AsyncMock(side_effect=lambda _reader, request: _frozen(request.head_sha)),
+        AsyncMock(side_effect=lambda _reader, request, **_kwargs: _frozen(request.head_sha)),
     )
     reader = SimpleNamespace(
         get_pull=AsyncMock(return_value=snapshot.meta),
@@ -2383,6 +2429,50 @@ async def _stop(worker: asyncio.Task) -> None:
         await worker
 
 
+async def test_worker_cancels_a_superseded_call_and_can_take_the_replacement(db, monkeypatch):
+    store = _store(db)
+    old = _running(store, role="opinion")
+    old_work = store.create_work(old.id, prompt="old call", model="", timeout_seconds=30)
+    _worker_env(monkeypatch, 1.0)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    new_finished = asyncio.Event()
+
+    async def complete(body, _timeout):
+        if body["prompt"] == "old call":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        new_finished.set()
+        return 200, {"text": "review", "actual_model": ROUTEABLE_MODEL}
+
+    async with AsyncClient(transport=ASGITransport(app=_api(db))) as client:
+        worker = asyncio.create_task(run_worker(client=client, complete=complete, worker="seat-a"))
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                store.enqueue(
+                    platform=old.platform,
+                    owner=old.owner,
+                    repo=old.repo,
+                    pr_number=old.pr_number,
+                    head_sha=HEAD_NEXT,
+                    base_sha=old.base_sha,
+                    installation_id=old.installation_id,
+                    role=old.role,
+                )
+                new = _claim(store)
+                store.supersede_predecessors(new)
+                store.create_work(new.id, prompt="new call", model="", timeout_seconds=30)
+                await new_finished.wait()
+                await cancelled.wait()
+                assert not store.answer_work(old_work, worker="seat-a", text="obsolete")
+        finally:
+            await _stop(worker)
+
+
 async def test_worker_gets_a_call_back_after_its_answer_is_lost(db, monkeypatch):
     store = _store(db)
     job = _running(store, role="gate")
@@ -2621,7 +2711,7 @@ class _FlakyProvider:
 async def _execute(
     store: AutoReviewStore, job, monkeypatch: pytest.MonkeyPatch, provider: object
 ) -> _Engine:
-    async def _capture(_reader: object, req) -> FrozenSnapshot:
+    async def _capture(_reader: object, req, **_kwargs) -> FrozenSnapshot:
         return _frozen(req.head_sha)
 
     monkeypatch.setattr("mira.auto_review.runner.capture", _capture)
@@ -3270,6 +3360,26 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def test_return_to_a_running_head_fences_older_supersession(db: AppDatabase) -> None:
+    store = _store(db)
+    old = _running(store)
+    _revive(store, sha=HEAD_NEXT)
+    new = _claim(store)
+    returned_at = time.time() + 1
+
+    # The replacement read GitHub just before the force push returned to the old SHA.
+    restored, inserted = _revive(store, previous=HEAD_NEXT, event_at=returned_at)
+    assert not inserted
+    assert restored.id == old.id
+    store.supersede_predecessors(new)
+    assert store.get(old.id).state == "running"
+
+    # A later push off the restored SHA clears the fence.
+    _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=returned_at + 1)
+    store.supersede_predecessors(new)
+    assert store.get(old.id).state == "superseded"
+
+
 @pytest.mark.parametrize("code", sorted(RETRYABLE_SKIP_CODES))
 def test_retryable_skip_is_revived(db: AppDatabase, code: str) -> None:
     store = _store(db)
@@ -3309,10 +3419,14 @@ def test_deterministic_skip_is_not_revived(db: AppDatabase, code: str) -> None:
     assert (row.id, row.state, row.error_code) == (job.id, "skipped", code)
 
 
-def test_force_push_back_to_skipped_older_head_revives_it(db: AppDatabase) -> None:
+@pytest.mark.parametrize("state", ["skipped", "superseded"])
+def test_force_push_back_to_unposted_older_head_revives_it(db: AppDatabase, state: str) -> None:
     store = _store(db)
     old = _running(store)
-    assert store.mark_skipped(old.id, "provider_error", "seat exhausted")
+    if state == "skipped":
+        assert store.mark_skipped(old.id, "provider_error", "seat exhausted")
+    else:
+        store.supersede_running(old, HEAD_NEXT)
     newer, inserted = store.enqueue(
         platform="github",
         owner="hickoryai",
@@ -3334,7 +3448,7 @@ def test_force_push_back_to_skipped_older_head_revives_it(db: AppDatabase) -> No
     for event_at in (0.0, newer.created_at - 60):
         row, revived = _revive(store, previous=HEAD_NEXT, event_at=event_at)
         assert not revived
-        assert row.state == "skipped"
+        assert row.state == state
 
     # Moved from the newest head after it was recorded: a force-push back.
     row, revived = _revive(store, previous=HEAD_NEXT, event_at=later)

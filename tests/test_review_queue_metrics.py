@@ -185,6 +185,41 @@ def test_new_push_starts_its_own_clock_and_the_old_head_logs_nothing(
     assert _lines(capsys, "review_finished") == []
 
 
+def test_canceling_an_active_review_closes_its_attempt(
+    store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _enqueue(store)
+    old = _claim(store)
+    clock[0] += 30
+    _enqueue(store, head="b")
+    current = _claim(store)
+    store.supersede_predecessors(current)
+
+    with store._cursor() as cur:
+        cur.execute(
+            "SELECT ended_at, end_reason FROM auto_review_attempts WHERE run_id = ?",
+            (old.run_id,),
+        )
+        assert tuple(cur.fetchone()) == (clock[0], "superseded")
+    [event] = _lines(capsys, "review_finished")
+    assert (event["outcome"], event["run_seconds"]) == ("superseded", 30.0)
+
+
+def test_reactivated_head_excludes_the_time_it_spent_superseded(
+    store: AutoReviewStore, clock: list[float]
+) -> None:
+    old = _enqueue(store)
+    clock[0] += 10
+    _enqueue(store, head="b")
+    current = _claim(store)
+    assert store.get(old.id).state == "superseded"
+
+    clock[0] += 300
+    reactivated = store.advance(current.id, old.head_sha)
+    assert reactivated is not None
+    assert store.attempt_wait(reactivated.run_id) == 0
+
+
 def test_interruption_cap_logs_each_skipped_review_once(
     store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
 ) -> None:

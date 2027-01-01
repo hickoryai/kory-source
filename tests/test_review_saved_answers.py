@@ -140,7 +140,7 @@ async def _run(
 ) -> _FlakyProvider:
     github = github or _FlakyProvider([])
 
-    async def capture(_reader: object, req: Any) -> Any:
+    async def capture(_reader: object, req: Any, **_kwargs: object) -> Any:
         return _frozen(req.head_sha)
 
     monkeypatch.setattr(runner, "capture", capture)

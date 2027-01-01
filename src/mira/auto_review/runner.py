@@ -312,6 +312,9 @@ def seat_transport(
             while True:
                 if request_id:
                     parent = await poll_threads.seat_poll(store.get, request_id)
+                    if parent is not None and parent.state == "superseded":
+                        await asyncio.to_thread(store.expire_work, work_id)
+                        raise asyncio.CancelledError
                     if (
                         parent is None
                         or parent.state != "running"
@@ -445,11 +448,15 @@ def build_trial_engine(provider: ReadOnlySnapshotProvider, transport: Callable[.
     )
 
 
-async def capture(reader: SnapshotReader, req: AutoReviewRequest) -> FrozenSnapshot:
+async def capture(
+    reader: SnapshotReader, req: AutoReviewRequest, *, store: AutoReviewStore | None = None
+) -> FrozenSnapshot:
     """Freeze the sha from the webhook, even if the PR has moved since."""
     meta = await reader.get_pull(req.pr_number)
     if req.id.startswith("ar_manual_") and (meta.state != "open" or meta.head_sha != req.head_sha):
         raise SnapshotError("stale_request", "Pull request closed or head changed.")
+    if store is not None and meta.state == "open" and meta.head_sha == req.head_sha:
+        await finish(store.supersede_predecessors, req)
     if meta.head_sha != req.head_sha or (req.base_sha and meta.base_sha != req.base_sha):
         meta = replace(
             meta,
@@ -561,7 +568,7 @@ async def execute_request(
                 return
             if live is None or live.head_sha == req.head_sha:
                 fetch_started = time.monotonic()
-                snapshot = await capture(reader, req)
+                snapshot = await capture(reader, req, store=store)
                 await finish(store.set_author, req.id, snapshot.meta.author)
         except Exception as exc:
             if not (
@@ -695,11 +702,14 @@ async def execute_request(
                         "auto review was paused before posting",
                     )
                     return
+                checked_at = time.time()
                 meta = await reader.get_pull(req.pr_number)
                 if req.id.startswith("ar_manual_") and (
                     meta.state != "open" or meta.head_sha != req.head_sha
                 ):
-                    await finish(store.supersede_running, req)
+                    await finish(
+                        store.supersede_running, req, meta.head_sha if meta.state == "open" else ""
+                    )
                     return
                 if meta.head_sha != snapshot.meta.head_sha:
                     latest = await reader.freeze(meta)
@@ -758,7 +768,9 @@ async def execute_request(
                     reviewing_delta = next_reviewing_delta
                     advanced = True
                     break
-                await finish(store.supersede_queued_except, fresh, meta.head_sha)
+                await finish(
+                    store.supersede_queued_except, fresh, meta.head_sha, checked_at=checked_at
+                )
                 try:
                     if poster is None:
                         posted = await post_if_current(
@@ -877,7 +889,7 @@ def _make_way(store: AutoReviewStore, req: AutoReviewRequest, live: Any, role: s
         role=role,
         skill=req.skill,
     )
-    store.supersede_running(req)
+    store.supersede_running(req, live.head_sha)
 
 
 def _final_state(store: AutoReviewStore, request_id: str, role: str) -> AutoReviewRequest | None:

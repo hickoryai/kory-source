@@ -72,7 +72,7 @@ Everyone else gets `not found`.
 | --- | --- |
 | `none` | No review is on record |
 | `queued` | The review has not started |
-| `waiting` | An older commit of the pull request is still in review |
+| `waiting` | The review is waiting for room on a review account |
 | `reviewing` | The review is running |
 | `retrying` | A model failure, restart or GitHub failure stopped it, and it will run again |
 | `skipped` | It ended without a usable result. `reason` and `next_step` say more |
@@ -93,6 +93,13 @@ the stored records cannot confirm the number.
 display of a review state. It also accepts a named older commit. For several commits
 of one pull request use `commit_statuses`, which reads the stored rounds and findings
 once and applies the same rule.
+
+A push can start review while the preceding commit is still running. After
+GitHub confirms the new head, an obsolete automatic review of the same role
+ends as superseded. Requests for a specific review result and in-flight GitHub
+posting recovery keep their existing path. A worker receives cancellation for
+obsolete model calls on its next poll. The new review reads open and settled
+decision findings from the recorded history.
 
 ### Retries after an unreadable answer
 
