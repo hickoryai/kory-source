@@ -399,7 +399,16 @@ _NOOP = _Noop()
 
 
 class _Scope:
-    __slots__ = ("_detached", "_link", "_name", "_previous", "_resource", "_span", "_tags")
+    __slots__ = (
+        "_detached",
+        "_ended_at",
+        "_link",
+        "_name",
+        "_previous",
+        "_resource",
+        "_span",
+        "_tags",
+    )
 
     def __init__(
         self,
@@ -408,12 +417,14 @@ class _Scope:
         tags: Mapping[str, Any] | None,
         link: Any,
         detached: bool,
+        ended_at: float | None = None,
     ) -> None:
         self._name = name if name in SPAN_NAMES else OTHER
         self._resource = resource
         self._tags = tags
         self._link = link
         self._detached = detached
+        self._ended_at = ended_at
         self._previous: Any = None
         self._span: Any = None
 
@@ -443,7 +454,10 @@ class _Scope:
                 if exc_type is not None and isinstance(exc, Exception):
                     span.error = 1
                     span.set_tag("error.type", exc_type.__name__)
-                span.finish()
+                if self._ended_at is None:
+                    span.finish()
+                else:
+                    span.finish(finish_time=self._ended_at)
             if self._detached and tracer is not None:
                 tracer.context_provider.activate(self._previous)
         except Exception:
@@ -539,9 +553,13 @@ def take_origin(key: str) -> Any:
 
 
 def record_wait(
-    name: str, started_at: float, *, tags: Mapping[str, Any] | None = None
+    name: str,
+    started_at: float,
+    *,
+    tags: Mapping[str, Any] | None = None,
+    ended_at: float | None = None,
 ) -> float | None:
-    """Record a wait that began at epoch ``started_at`` and ends now.
+    """Record a wait that began at epoch ``started_at`` and ends at ``ended_at`` or now.
 
     Returns the wait in milliseconds, or None when it is not recorded (tracing
     off, a start in the future, or more than a day ago).
@@ -549,11 +567,12 @@ def record_wait(
     tracer = _tracer
     if tracer is None:
         return None
-    waited = time.time() - started_at
+    ended_at = time.time() if ended_at is None else ended_at
+    waited = ended_at - started_at
     if not 0 <= waited <= 86400:
         return None
     try:
-        with _Scope(name, None, tags, None, False) as wait_span:
+        with _Scope(name, None, tags, None, False, ended_at) as wait_span:
             if wait_span is not None:
                 wait_span.start = started_at
     except Exception:

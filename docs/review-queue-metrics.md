@@ -112,3 +112,57 @@ jsonPayload.event="review_call_claimed"
 
 The second filter matches one line for each minute in which some review has
 been unfinished for more than 30 minutes. Choose the limit in the log pipeline.
+
+## Attempt and publication timing
+
+`auto_review_attempts` has one row per run. `requested_at` is the original
+queue time for the first run or the preceding attempt's end for a retry.
+`started_at`, `ended_at`, and `end_reason` describe that run. An open run has
+`ended_at = 0`. After an unexpected loss, the executor records the end when
+it acts on the expired lease. For an in-progress retry brought forward from
+before this instrumentation, the previous queue update is the available
+starting point. Historical work cannot be recovered from the queue table.
+
+The Activity wait column averages each included review's accumulated queue
+gaps. The Activity review-time column averages logged review events. For
+automatic reviews, a review event measures the publishing attempt from
+start to recorded publication. The dashboard review-time chart shows the
+95th percentile of those review events and of accumulated wait, grouped
+by day. Reviews missing historical attempt records have no wait sample.
+
+The worker's `auto review AI turn` log records elapsed time calling the
+seat, with the review request, work ID, claim ID, and stage (`review` or
+`decisions`). The elapsed time covers the seat call and excludes waiting
+for worker pickup and submitting the response. Kept answers used without
+a seat call do not produce a turn. A worker from before the stage field
+was populated may report `unknown`.
+
+For the share published within five minutes on a chosen day, use the
+following query on the application database. Replace the two Unix timestamps
+with the start of the chosen day and the start of the next day in the
+reporting timezone. This counts publications confirmed on that day, even
+if a request started the previous day. `gate` is the required review.
+The recorded confirmation time may be later than the actual post when a
+retry finds an existing result.
+
+```sql
+WITH published AS (
+    SELECT role, finished_at - created_at AS seconds
+    FROM auto_review_requests
+    WHERE state = 'posted' AND finished_at >= 1798675200 AND finished_at < 1798761600
+    UNION ALL
+    SELECT role, finished_at - created_at AS seconds
+    FROM auto_review_history
+    WHERE state = 'posted' AND finished_at >= 1798675200 AND finished_at < 1798761600
+)
+SELECT role, COUNT(*) AS published,
+       SUM(CASE WHEN seconds <= 300 THEN 1 ELSE 0 END) AS within_five_minutes,
+       100.0 * AVG(CASE WHEN seconds <= 300 THEN 1.0 ELSE 0.0 END) AS percent
+FROM published
+WHERE role IN ('gate', 'opinion')
+GROUP BY role;
+```
+
+For an individual review, `finished_at - created_at` on its posted request
+row gives the full duration. The same measurement is emitted as
+`queued_to_finished_seconds` on `review_finished` with `outcome = 'posted'`.

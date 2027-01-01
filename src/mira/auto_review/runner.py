@@ -142,6 +142,7 @@ class ReviewBudget:
         return self._running and not self._timeout.expired()
 
 
+_review_stage: ContextVar[str] = ContextVar("mira_review_stage", default="review")
 _review_budget: ContextVar[ReviewBudget | None] = ContextVar("mira_review_budget", default=None)
 
 # True once the process running this review is stopping. The review's next run then
@@ -273,6 +274,7 @@ def seat_transport(
                 priority=str(body.get("priority") or "review"),
                 open_key=str(request.get("open_key") or ""),
                 run_id=run_id,
+                stage=_review_stage.get() if request_id and not close else "",
             )
             # A thread can finish inserting after cancellation. Standalone answers
             # remain reusable, but a cancelled review must not leave a new seat open.
@@ -519,11 +521,13 @@ async def execute_request(
         )
         return
     started = time.monotonic()
-    logger.info(
-        "auto review started request=%s queue_wait_seconds=%.3f",
-        req.id,
-        max(0, time.time() - req.created_at),
-    )
+    waited = await finish(store.attempt_wait, req.run_id)
+    if waited is not None:
+        logger.info("auto review started request=%s queue_wait_seconds=%.3f", req.id, waited)
+        datadog.record_wait(
+            "mira.review.queue_wait", req.started_at - waited, ended_at=req.started_at
+        )
+        datadog.tag_current({"mira.queue_wait_ms": round(waited * 1000, 1)})
     from mira.llm.kory import review_recovery_route, review_skill_line
 
     role = req.role if req.role in ROLE_SKILL else DEFAULT_ROLE
@@ -1064,15 +1068,19 @@ async def _review(
             # The decision check uses no finished answer. It only takes over its
             # own call that a worker was still answering, with the same text.
             saved.forget_finished()
-            await attach_review_decisions(
-                engine,
-                reader,
-                snapshot,
-                snapshot.diff_text,
-                result,
-                required=req.role == "gate",
-                recorded=partial(_recorded_findings, store, req, snapshot.meta.head_sha),
-            )
+            stage_token = _review_stage.set("decisions")
+            try:
+                await attach_review_decisions(
+                    engine,
+                    reader,
+                    snapshot,
+                    snapshot.diff_text,
+                    result,
+                    required=req.role == "gate",
+                    recorded=partial(_recorded_findings, store, req, snapshot.meta.head_sha),
+                )
+            finally:
+                _review_stage.reset(stage_token)
         finally:
             saved_answers.reset(reusing)
         if result.decision_review is not None:
@@ -1397,9 +1405,7 @@ class AutoReviewExecutor:
                 tags={"mira.role": job.role},
                 link=datadog.take_origin(f"auto_review:{job.id}"),
                 detached=True,
-            ) as run_span:
-                waited = datadog.record_wait("mira.review.queue_wait", job.created_at)
-                datadog.set_tags(run_span, {"mira.queue_wait_ms": waited})
+            ):
                 async with ReviewBudget(DEADLINE_SECONDS):
                     await execute_request(
                         self.store, job, self.reader_factory, on_request_changed=request_changed
