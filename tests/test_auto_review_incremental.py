@@ -703,7 +703,9 @@ async def test_push_during_each_round_keeps_latest_request_lease(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=AsyncMock(side_effect=lambda meta: frozen(meta.head_sha)),
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
 
@@ -769,7 +771,9 @@ async def test_push_while_loading_next_snapshot_skips_intermediate_head(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=freeze,
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
 
@@ -811,7 +815,9 @@ async def test_cancellation_requeues_the_latest_active_head(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=AsyncMock(side_effect=lambda meta: frozen(meta.head_sha)),
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
     with pytest.raises(asyncio.CancelledError):
