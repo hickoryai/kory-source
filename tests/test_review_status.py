@@ -171,18 +171,21 @@ def test_queued_then_reviewing(store):
     assert running.started_at.endswith("+00:00")
 
 
-def test_waiting_only_for_the_same_role_of_an_older_commit(store):
-    start(store, OLD, "gate")
+def test_new_head_is_ready_while_an_older_commit_is_reviewing(store):
+    old = start(store, OLD, "gate")
     push(store, NEW, "gate")
     push(store, NEW, "opinion")
     found = status(store)
-    assert (found.head_sha, found.state) == (NEW, "waiting")
+    assert (found.head_sha, found.state) == (NEW, "queued")
     assert {role.role: role.state for role in found.roles} == {
-        "gate": "waiting",
+        "gate": "queued",
         "opinion": "queued",
     }
-    # The older commit keeps its own answer.
     assert status(store, OLD).state == "reviewing"
+    claim(store)  # opinion
+    store.supersede_predecessors(claim(store))
+    assert store.get(old.id).state == "superseded"
+    assert status(store, OLD).state == "superseded"
 
 
 def test_replaced_commit_is_superseded_and_a_finished_one_keeps_its_result(store):
