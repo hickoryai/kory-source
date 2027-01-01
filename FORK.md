@@ -1720,6 +1720,8 @@ The decision check waited for every other check of a review to end.
 - `src/mira/registry/review_decisions.py`: `add_decision_pass` adds the check's own result.
 - `src/mira/llm/kory.py`: `beside_review` keeps the check's calls apart from the review's
   saved answers and token total.
-- `src/mira/llm/agentic_tools.py`, `src/mira/core/passes.py`: a search reads its files, and a
-  step reads the files it asks for, eight at a time. The answers do not change.
-- `src/mira/review_api/snapshot.py`: file history is read eight files at a time.
+- `src/mira/llm/agentic_tools.py`, `src/mira/core/passes.py`: a search reads its files
+  eight at a time. A step reads together the files that fit in the output it has left.
+  The answers do not change.
+- `src/mira/review_api/snapshot.py`: file history is read eight files at a time. A failed
+  read ends the others.

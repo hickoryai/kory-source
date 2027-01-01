@@ -165,18 +165,18 @@ async def _agentic_steps(
                 args = {}
             requests.append((fn.get("name") or "", args))
         prefetch = getattr(executor, "prefetch", None)
-        if prefetch is not None:
-            # Best effort: the lookup itself reports a file that cannot be read.
-            with contextlib.suppress(Exception):
-                await prefetch(requests[: max_lookups - lookups])
 
-        for call, (name, args) in zip(tool_calls, requests, strict=True):
+        for at, (call, (name, args)) in enumerate(zip(tool_calls, requests, strict=True)):
             if lookups >= max_lookups:
                 tool_result = (
                     f"[not run: this review's {max_lookups}-lookup cap is used up; "
                     "submit your review now]"
                 )
             else:
+                if prefetch is not None:
+                    # Best effort: the lookup itself reports a file that cannot be read.
+                    with contextlib.suppress(Exception):
+                        await prefetch(requests[at : at + max_lookups - lookups])
                 lookups += 1
                 tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
                 if not msg.get("reused"):

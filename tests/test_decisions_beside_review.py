@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from mira.auto_review import runner
+from mira.core.passes import _agentic_steps
 from mira.exceptions import LLMError
 from mira.llm import kory
 from mira.llm.agentic_tools import _MAX_TOTAL_OUTPUT_BYTES, AgenticToolExecutor
@@ -286,6 +287,116 @@ async def test_one_steps_files_are_read_together_and_once() -> None:
     executor.repo_tree.append("c.py")
     await executor.prefetch([("read_file", {"path": "c.py"})])
     assert source.read == ["a.py", "b.py"]
+
+
+class _Failing(_Source):
+    """``bad`` raises at once, while the files read beside it are still open."""
+
+    def __init__(self, files: dict[str, str], bad: str) -> None:
+        super().__init__(files)
+        self.bad = bad
+
+    async def fetch(self, path: str) -> str | None:
+        if path == self.bad:
+            self.read.append(path)
+            raise OSError("no answer")
+        return await super().fetch(path)
+
+
+@pytest.mark.parametrize(("hits", "reached"), [(30, False), (29, True)])
+async def test_a_failed_read_matters_only_when_the_search_gets_there(hits, reached) -> None:
+    source = _Failing({"a.py": "needle\n" * hits, "c.py": "x"}, "b.py")
+    executor = AgenticToolExecutor(source, ["a.py", "b.py", "c.py"])
+    answer = await executor.execute("grep_repo", {"pattern": "needle"})
+    assert source.now == 0
+    if reached:
+        assert answer == "[error executing `grep_repo`: no answer]"
+    else:
+        assert answer.count("a.py:") == 30
+
+
+async def _step(executor: AgenticToolExecutor, paths: list[str]) -> list[str]:
+    """Run one agentic step that reads ``paths``, and return what the model is told."""
+
+    class _Model:
+        async def complete_agentic(self, convo: list[dict], tools: Any) -> dict:
+            if any(m["role"] == "tool" for m in convo):
+                return {"tool_calls": [{"function": {"name": "submit_review", "arguments": "{}"}}]}
+            return {
+                "tool_calls": [
+                    {
+                        "id": p,
+                        "function": {"name": "read_file", "arguments": json.dumps({"path": p})},
+                    }
+                    for p in paths
+                ]
+            }
+
+    convo: list[dict] = []
+    await _agentic_steps(_Model(), convo, executor, [], max_steps=2, max_lookups=20)
+    return [m["content"] for m in convo if m["role"] == "tool"]
+
+
+async def test_a_step_reads_only_files_whose_lookup_still_fits() -> None:
+    paths = [f"f{n}.py" for n in range(6)]
+    source = _Source(dict.fromkeys(paths, "x" * 40))
+    executor = AgenticToolExecutor(source, paths, bytes_used=_MAX_TOTAL_OUTPUT_BYTES - 1)
+    told = await _step(executor, paths)
+    assert source.read == ["f0.py"]
+    assert "x" * 40 in told[0]
+    assert all("tool budget exhausted" in answer for answer in told[1:])
+
+
+async def test_small_files_make_room_for_more_early_reads() -> None:
+    paths = [f"f{n}.py" for n in range(8)]
+    source = _Source(dict.fromkeys(paths, "x"))
+    told = await _step(AgenticToolExecutor(source, paths), paths)
+    assert (source.read, source.most) == (paths, 4)
+    assert all("    1  x" in answer for answer in told)
+
+
+async def test_a_file_that_failed_early_is_read_again_by_its_lookup() -> None:
+    source = _Failing({"a.py": "a", "c.py": "c"}, "b.py")
+    told = await _step(
+        AgenticToolExecutor(source, ["a.py", "b.py", "c.py"]), ["a.py", "b.py", "c.py"]
+    )
+    assert told[1] == "[error executing `read_file`: no answer]"
+    assert "    1  c" in told[2]
+    assert sorted(source.read) == ["a.py", "b.py", "b.py", "c.py"]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_no_history_read_outlives_a_failure_or_a_stop(stopped) -> None:
+    started: list[str] = []
+    opened: set[str] = set()
+
+    class _Reader:
+        async def history(self, path: str, ref: str, limit: int) -> list[FileHistoryEntry]:
+            started.append(path)
+            if path == "0" and not stopped:
+                await asyncio.sleep(0.01)
+                raise OSError("no answer")
+            opened.add(path)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                opened.discard(path)
+            return []
+
+    provider = ReadOnlySnapshotProvider(_Reader(), local_snapshot("o", "r", "b", "h", ""))
+    run = asyncio.create_task(provider.get_file_history(None, [str(n) for n in range(20)]))
+    if stopped:
+        await asyncio.sleep(0.01)
+        run.cancel()
+    async with asyncio.timeout(5):
+        with pytest.raises(asyncio.CancelledError if stopped else OSError):
+            await run
+    assert not opened
+    # Nothing waiting for a slot starts once the caller has the error.
+    before = len(started)
+    await asyncio.sleep(0.03)
+    assert len(started) == before < 20
 
 
 async def test_file_history_is_read_together_and_keeps_its_order() -> None:

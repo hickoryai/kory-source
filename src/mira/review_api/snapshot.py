@@ -496,7 +496,13 @@ class ReadOnlySnapshotProvider(BaseProvider):
             async with room:
                 return await reader.history(path, head, max_per_file)
 
-        found = await asyncio.gather(*(read(path) for path in paths))
+        # A failure or a stop ends every read before it reaches the caller.
+        try:
+            async with asyncio.TaskGroup() as group:
+                reads = [group.create_task(read(path)) for path in paths]
+        except ExceptionGroup as failed:
+            raise failed.exceptions[0] from None
+        found = [task.result() for task in reads]
         return {path: history for path, history in zip(paths, found, strict=True) if history}
 
     # ── writes ──
