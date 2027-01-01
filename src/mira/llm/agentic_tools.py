@@ -237,29 +237,16 @@ class AgenticToolExecutor:
             if p and p not in self._prefetched and (not self.repo_tree or p in self.repo_tree)
         ]
         self._prefetched.update(wanted)
-        await self._load(wanted)
+        found = await asyncio.gather(
+            *(self._cache_file(p) for p in dict.fromkeys(wanted) if p not in self._content_cache),
+            return_exceptions=True,
+        )
+        for result in found:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
 
-    async def _load(self, paths: list[str]) -> dict[str, Exception]:
-        """Put the content of ``paths`` in the cache, a few files at a time.
-
-        Every read ends before this returns. A failed read is not cached; its
-        error is returned under its path.
-        """
-        failed: dict[str, Exception] = {}
-        missing = [p for p in dict.fromkeys(paths) if p not in self._content_cache]
-        for start in range(0, len(missing), _READS_AT_ONCE):
-            batch = missing[start : start + _READS_AT_ONCE]
-            found = await asyncio.gather(
-                *(self.source_fetcher.fetch(p) for p in batch), return_exceptions=True
-            )
-            for path, content in zip(batch, found, strict=True):
-                if isinstance(content, Exception):
-                    failed[path] = content
-                elif isinstance(content, BaseException):
-                    raise content
-                else:
-                    self._content_cache[path] = content
-        return failed
+    async def _cache_file(self, path: str) -> None:
+        self._content_cache[path] = await self.source_fetcher.fetch(path)
 
     async def _read_file(self, path: str) -> str:
         # Don't waste tokens hunting for files we know don't exist.
@@ -268,11 +255,9 @@ class AgenticToolExecutor:
             hint = f" Did you mean: {', '.join(close)}?" if close else ""
             return f"[file not found at PR head: `{path}`.{hint}]"
 
-        if path in self._content_cache:
-            content = self._content_cache[path]
-        else:
-            content = await self.source_fetcher.fetch(path)
-            self._content_cache[path] = content
+        if path not in self._content_cache:
+            await self._cache_file(path)
+        content = self._content_cache[path]
 
         if content is None:
             return f"[failed to read `{path}`]"
@@ -351,30 +336,41 @@ class AgenticToolExecutor:
         ]
         hits: list[str] = []
         files_scanned = 0
-        failed: dict[str, Exception] = {}
-
-        for cand in eligible:
-            if len(hits) >= _MAX_GREP_HITS or files_scanned >= _MAX_GREP_FILES:
-                break
-            if files_scanned % _READS_AT_ONCE == 0:
-                end = min(files_scanned + _READS_AT_ONCE, _MAX_GREP_FILES)
-                failed = await self._load(eligible[files_scanned:end])
-            # A failure counts only when the search gets to that file.
-            if cand in failed:
-                raise failed[cand]
-            files_scanned += 1
-            content = self._content_cache.get(cand)
-            if not content:
-                continue
-
-            for lineno, line in enumerate(content.split("\n"), start=1):
-                if rx.search(line):
-                    snippet = line.strip()
-                    if len(snippet) > _MAX_GREP_BYTES_PER_HIT:
-                        snippet = snippet[:_MAX_GREP_BYTES_PER_HIT] + "…"
-                    hits.append(f"{cand}:{lineno}: {snippet}")
+        scan_limit = min(len(eligible), _MAX_GREP_FILES)
+        for start in range(0, scan_limit, _READS_AT_ONCE):
+            batch = eligible[start : min(start + _READS_AT_ONCE, scan_limit)]
+            reads = {
+                path: asyncio.create_task(self._cache_file(path))
+                for path in dict.fromkeys(batch)
+                if path not in self._content_cache
+            }
+            try:
+                for path in batch:
+                    # A failure counts only when the search reaches that file in order.
+                    if path in reads:
+                        await asyncio.shield(reads[path])
+                    files_scanned += 1
+                    content = self._content_cache[path]
+                    if not content:
+                        continue
+                    for lineno, line in enumerate(content.split("\n"), 1):
+                        if not rx.search(line):
+                            continue
+                        snippet = line.strip()
+                        if len(snippet) > _MAX_GREP_BYTES_PER_HIT:
+                            snippet = snippet[:_MAX_GREP_BYTES_PER_HIT] + "…"
+                        hits.append(f"{path}:{lineno}: {snippet}")
+                        if len(hits) == _MAX_GREP_HITS:
+                            break
                     if len(hits) >= _MAX_GREP_HITS:
                         break
+            finally:
+                for read in reads.values():
+                    if not read.done():
+                        read.cancel()
+                await asyncio.gather(*reads.values(), return_exceptions=True)
+            if len(hits) == _MAX_GREP_HITS:
+                break
 
         # Stopped by the file cap, not by running out of files: say so, so the
         # model never reads an unscanned remainder as evidence of absence.

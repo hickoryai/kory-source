@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from typing import Any
 
 import pytest
@@ -71,6 +72,19 @@ def _capture_results(monkeypatch) -> list[ReviewResult]:
 
     monkeypatch.setattr(runner, "_review", review)
     return results
+
+
+async def test_queue_timing_read_failure_still_posts_the_review(store, monkeypatch) -> None:
+    def unavailable(_run_id: str) -> float:
+        raise sqlite3.OperationalError("attempt timing unavailable")
+
+    async def review(_llm: KoryProvider, _pr: Any) -> ReviewResult:
+        return ReviewResult(summary="reviewed")
+
+    monkeypatch.setattr(store, "attempt_wait", unavailable)
+    job = _running(store)
+    await _run(store, job, monkeypatch, review)
+    assert store.get(job.id).state == "posted"
 
 
 @pytest.mark.parametrize("outcome", ["checked", "unchecked"])
@@ -249,8 +263,10 @@ class _Source:
         self.read.append(path)
         self.now += 1
         self.most = max(self.most, self.now)
-        await asyncio.sleep(0.01)
-        self.now -= 1
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            self.now -= 1
         return self.files.get(path)
 
 
@@ -316,6 +332,54 @@ async def test_a_failed_read_matters_only_when_the_search_gets_there(hits, reach
         assert answer == "[error executing `grep_repo`: no answer]"
     else:
         assert answer.count("a.py:") == 30
+
+
+@pytest.mark.parametrize("outcome", ["failure", "hit limit", "cancel"])
+async def test_ordered_search_cancels_and_joins_unneeded_reads(outcome: str) -> None:
+    later_started = asyncio.Event()
+    later_closed = asyncio.Event()
+
+    class Source:
+        async def fetch(self, path: str) -> str:
+            if path == "a.py":
+                await later_started.wait()
+                if outcome == "cancel":
+                    await asyncio.Event().wait()
+                if outcome == "failure":
+                    raise OSError("first failure")
+                return "needle\n" * 30
+            if path == "b.py":
+                raise OSError("later failure")
+            later_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                later_closed.set()
+            return ""
+
+    executor = AgenticToolExecutor(Source(), ["a.py", "b.py", "c.py"])
+    async with asyncio.timeout(2):
+        search = asyncio.create_task(executor.execute("grep_repo", {"pattern": "needle"}))
+        await later_started.wait()
+        if outcome == "cancel":
+            search.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await search
+        elif outcome == "failure":
+            assert await search == "[error executing `grep_repo`: first failure]"
+        else:
+            assert (await search).count("a.py:") == 30
+    assert later_closed.is_set()
+
+
+@pytest.mark.parametrize(("room", "expected"), [(16_000, 1), (16_001, 2), (50_000, 4)])
+async def test_early_read_reserve(room: int, expected: int) -> None:
+    paths = [f"f{n}.py" for n in range(6)]
+    source = _Source(dict.fromkeys(paths, "x"))
+    executor = AgenticToolExecutor(source, paths, bytes_used=_MAX_TOTAL_OUTPUT_BYTES - room)
+    await executor.prefetch([("read_file", {"path": path}) for path in paths])
+    assert source.read == paths[:expected]
 
 
 async def _step(executor: AgenticToolExecutor, paths: list[str]) -> list[str]:
