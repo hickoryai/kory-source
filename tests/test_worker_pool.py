@@ -612,6 +612,27 @@ def test_only_the_current_claim_can_answer_or_hand_back(fleet):
     assert fleet.post(ann, work, ANSWER).status_code == 200
 
 
+@pytest.mark.parametrize("requeue", ["hand-back", "expired-lease"])
+def test_pickup_metric_counts_only_the_first_claim(fleet, monkeypatch, requeue):
+    samples = []
+    monkeypatch.setattr(store_module.queue_metrics, "review_call_claimed", samples.append)
+    ann = join(fleet.net, "ann", used=0)
+    _, work = queue_review(fleet.store)
+    fleet.clock.now += 1
+    assert fleet.poll(ann)["work_id"] == work
+    assert samples == [1.0]
+
+    if requeue == "hand-back":
+        assert fleet.post(ann, f"{work}/hand-back", {}).status_code == 200
+        fleet.clock.now += 1
+        read(fleet.net, ann, 0)
+    else:
+        fleet.clock.now += store_module.WORK_LEASE_SECONDS + 1
+
+    assert fleet.poll(ann)["work_id"] == work
+    assert samples == [1.0]
+
+
 @pytest.mark.parametrize("late", ["lease", "deadline"])
 def test_a_late_hand_back_changes_nothing(fleet, late):
     ann = join(fleet.net, "ann", used=0)
@@ -1234,6 +1255,7 @@ def seat(tmp_path, monkeypatch):
     # These tests count polls. tests/test_auto_review_tickets.py covers the ticket requests.
     monkeypatch.setenv("KORY_SOURCE_WORKER_TICKETS", "0")
     monkeypatch.setattr(seat_worker, "POLL_SECONDS", 0)
+    monkeypatch.setattr(seat_worker, "PICKUP_POLL_SECONDS", 0)
     path = tmp_path / "workstation" / "association.json"
     path.parent.mkdir()
 

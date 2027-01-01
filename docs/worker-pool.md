@@ -165,8 +165,9 @@ new one, also when the same workstation takes a call again.
 
 ### 2. Renew
 
-Poll at least every 30 seconds with the call in `exclude`; every 2 seconds is
-normal. After 30 seconds without a poll, another worker may take the call. A
+Poll at least every 30 seconds with the call in `exclude`. The bundled worker
+waits one second after a healthy empty poll and two seconds after a failed poll.
+After 30 seconds without a poll, another worker may take the call. A
 call left out of `exclude` is offered to the same workstation again.
 
 A renewal does not keep a call the workstation may no longer run, for example
@@ -195,6 +196,9 @@ newer reading. After ten hand-backs a call keeps the time it has left.
 A new workstation cannot continue a kept conversation. Source does not offer it
 that turn. The review opens a new conversation with the whole transcript, which
 uses no retry.
+
+An ended review can still have a close waiting for its worker. Source stores the
+close before publishing the review and the worker acknowledges it independently.
 
 ## Shared-token workers
 
