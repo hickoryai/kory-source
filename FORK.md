@@ -155,8 +155,9 @@ can be far too low.
 
 Runners differ in speed, so the mean of several runs gives a steadier balance. Keep each
 run, suite and version in its own folder and run `--seconds` on each folder. Then take
-the mean of each file over the outputs of the same suite. One folder with the reports of
-two versions is refused, because it holds each part twice.
+the mean of each file over the outputs of the same suite. Save these means in the
+matching `postgres` or `mysql` entry in `tests/ci_part_seconds.json`. One folder with the
+reports of two versions is refused, because it holds each part twice.
 
 The number of parts of a suite is in `ci.yml` in three places: the `part` list, the
 number after the slash in `--ci-part`, and the two job counts in the joining job. For
