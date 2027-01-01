@@ -177,7 +177,9 @@ async def test_same_prompt_can_settle_a_clash_and_restart_without_work(tree):  #
     assert check["complete"] and not check["contradictions"]
     assert check["settled"][0]["settled_by"] == [grant]
     later = Evidence("restarted", FRESH.subject, ())
-    assert start(tree, evidence=later)["decision_check"] == check
+    warm = start(tree, evidence=later)["decision_check"]
+    assert warm.pop("coverage_observed_at") >= check.pop("coverage_observed_at")
+    assert warm == check
 
 
 async def test_an_oversize_prompt_never_opens_a_job(tree):  # noqa: F811
@@ -551,7 +553,8 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
     check = done["decision_check"]
     assert not check["complete"] and "comparison_limit" in check["reasons"]
     assert check["scope"]["status"] == "ran"
-    compared, omitted = check["comparison_coverage"]
+    assert "comparison_coverage" not in check
+    compared, omitted = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
     assert (compared["decision_id"], compared["status"]) == (small, "compared")
     assert omitted == {"decision_ids": [giant], "status": "omitted", "reason": "comparison_limit"}
     assert done["basis"]["finding"]
@@ -688,10 +691,8 @@ async def test_the_scope_question_reads_a_long_request_history_in_one_round(tree
     # The answer is kept, so the same check needs no second reading.
     again = start(tree, evidence=Evidence("restarted", FRESH.subject, ()), bytes_left=room)
     warm = again["decision_check"]
-    expected = check.pop("comparison_coverage")
-    actual = warm.pop("comparison_coverage")
-    assert actual == expected[: len(actual)]
-    assert again["comparison_coverage_remaining"] == len(expected) - len(actual)
+    assert again["next_result_offset"] is None
+    assert warm.pop("coverage_observed_at") >= check.pop("coverage_observed_at")
     assert warm == check
 
 
@@ -827,7 +828,7 @@ async def test_reading_the_parts_never_builds_the_prompt_again(tree, monkeypatch
     beyond = addition(TEXT, "as a first step", source=asked)
     assert finish(tree, page, additions=[beyond], prompt=prompt)["state"] == "succeeded"
     finished = stored(tree, page)
-    assert finished.keys() == {"single", "result", "coverage", "snapshot"}
+    assert finished.keys() == {"single", "result", "coverage", "snapshot", "comparison_details"}
     assert "text" not in finished["result"]["checked_input"]
 
 
@@ -930,13 +931,13 @@ async def test_unranked_owner_rule_and_unrelated_control_have_revision_receipts(
     }
     assert {
         (row["decision_id"], row["comparison_revision"], row["status"])
-        for row in done["comparison_coverage"]
+        for row in comparison_page(tree, page)["decision_check"]["comparison_coverage"]
     } == {
         (key, text_checks.comparison_revision(tree.get(key)), "compared")
         for key in (standing, requested)
     }
     assert {hit["decision_id"] for hit in done["contradictions"]} == {standing, requested}
-    assert "does not widen that authorization" in page["pending_work"][0]["prompt"]
+    assert "does not extend to wider" in page["pending_work"][0]["prompt"]
 
     control = start(tree, "Correct a typo in the sandbox instructions.")
     clean = finish(tree, control)["decision_check"]
@@ -974,3 +975,87 @@ def test_unverified_and_empty_checks_have_no_clean_coverage(tree):  # noqa: F811
     empty = start(tree)["decision_check"]
     assert empty["reason"] == "no_owner_decisions"
     assert empty["checked"] == 0 and not empty["complete"]
+
+
+def comparison_page(registry, page, offset=0, *, bytes_left=None):
+    return text_checks.work(
+        registry,
+        {"job_id": page["id"], "coverage_offset": offset},
+        AGENT,
+        FRESH,
+        READS,
+        bytes_left=bytes_left,
+    )
+
+
+async def test_a_named_file_brings_an_unranked_rule_into_a_full_prompt(
+    tree,  # noqa: F811
+    monkeypatch,
+):
+    repo, path = "example/backups", "designs/labels.py"
+    tree.db.execute(
+        "INSERT INTO registry_agent_sessions "
+        "(id, principal, principal_key, sub, actor_kind, repo) VALUES (?, ?, ?, ?, ?, ?)",
+        (FRESH.session, "p", "k", "s", "agent", repo),
+    )
+    rule = await record(tree, body="Keep lettering horizontal at every entrance.")
+    await record(tree, body="Improve the signage.", ticket=CHILD)
+    seed_corpus_distractors(tree, AGENT.owner)
+    text = f"Rotate the wayfinding labels ninety degrees in {path}. {CORPUS_TEXT}".strip()
+    candidates = tree.text_check_candidates(AGENT.owner, READS)
+    ranked = text_checks._selected_decisions(candidates, text, set())
+    assert [row["id"] for row in ranked].index(rule) > 100
+    room = reply_room(16_000)
+    unanchored = start(tree, text, bytes_left=room)
+    assert rule not in shown(unanchored, assembled(tree, unanchored, bytes_left=room))["decisions"]
+
+    tree.link_anchor(rule, {"repo": repo, "path": path}, OWNER, access=READS)
+    page = start(tree, text, bytes_left=room)
+    prompt = assembled(tree, page, bytes_left=room)
+    assert rule in shown(page, prompt)["decisions"]
+    assert page["selected"] < page["corpus_total"] == 2002
+    done = finish(tree, page, clashes={rule}, prompt=prompt)
+    [hit] = done["decision_check"]["contradictions"]
+    assert (hit["decision_id"], hit["action"]) == (rule, "stop")
+    assert filing(tree, page["id"], text=text)
+
+    control = start(tree, f"Correct spelling in {path}. " + CORPUS_TEXT, bytes_left=room)
+    control_prompt = assembled(tree, control, bytes_left=room)
+    assert rule in shown(control, control_prompt)["decisions"]
+    assert not finish(tree, control, prompt=control_prompt)["decision_check"]["contradictions"]
+
+    def no_inventory_read(*_):
+        pytest.fail("reading coverage details must reuse the recorded observation")
+
+    monkeypatch.setattr(text_checks, "_snapshot_reason", no_inventory_read)
+    details = comparison_page(tree, page, bytes_left=room)
+    assert details["next_coverage_offset"] is not None
+    omitted = 0
+    while True:
+        omitted += sum(
+            len(row["decision_ids"])
+            for row in details["decision_check"]["comparison_coverage"]
+            if row["status"] == "omitted"
+        )
+        if (offset := details["next_coverage_offset"]) is None:
+            break
+        details = comparison_page(tree, page, offset, bytes_left=room)
+    assert omitted == done["decision_check"]["coverage_receipt"]["omitted"]
+
+
+async def test_a_filing_answer_survives_an_unrelated_inventory_change(tree, monkeypatch):  # noqa: F811
+    clash = await record(tree, body=RULE)
+    await record(tree, body="Inspect backup retention.", ticket=CHILD)
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1000)
+    finish(tree, start(tree), clashes={clash})
+    other = replace(AGENT, sub="second-credential")
+    monkeypatch.setattr(text_checks.time, "time", lambda: 1001)
+    current = start(tree, actor=other)
+    finish(tree, current, actor=other)
+
+    await record(tree, body="Print parcel labels in blue.")
+    args = filing_request(current)
+    found = text_checks.filing_findings(tree, args, other, FRESH, READS)
+    assert (found["found"], found["answered"]) == ([False], [True])
+    monkeypatch.setattr(text_checks, "_snapshot_reason", lambda *_: "revision_lookup_failed")
+    assert text_checks.filing_findings(tree, args, other, FRESH, READS) == found

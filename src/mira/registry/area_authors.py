@@ -231,6 +231,7 @@ def of_text(
     earlier: Iterable[str] = (),
     home: str = "",
     platform: str = "",
+    file_decisions: set[str] | None = None,
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
@@ -238,11 +239,12 @@ def of_text(
     the text names, then every file it names, then for each passage the decisions that share
     words with it. ``home`` is the repository its writer works in, on ``platform``. A plan covers several
     topics, so its writer can be an author of one area only. A search past its reader's
-    deadline ends with an error, after the areas that were complete by then.
+    deadline ends with an error, after the areas that were complete by then. If supplied,
+    ``file_decisions`` collects matching file anchors, including the caller's own records.
     """
     with _history_until(reg.db.search_deadline) as history:
         about = _About(text, home.strip().lower(), platform.strip().lower())
-        yield from _areas(reg, about, people, access, earlier, lambda: history)
+        yield from _areas(reg, about, people, access, earlier, lambda: history, file_decisions)
 
 
 def _areas(
@@ -252,6 +254,7 @@ def _areas(
     access: AccessContext,
     earlier: Iterable[str],
     history: Callable[[], Any],
+    file_decisions: set[str] | None,
 ) -> Iterator[Area]:
     """What ``of_text`` finds, with the past changes read from ``history``."""
     text = about.text
@@ -284,7 +287,10 @@ def _areas(
     tied: list[set[str]] = []
     for passage in passages:
         on_files = _on_files(reg, _NAMED_FILE.findall(passage), access, about)
-        tied.append({row["id"] for rows in on_files.values() for row in rows})
+        ids = {row["id"] for rows in on_files.values() for row in rows}
+        tied.append(ids)
+        if file_decisions is not None:
+            file_decisions.update(ids)
         for path, rows in on_files.items():
             reg.db.check_search_deadline()
             if not _made_one(reg, rows, people) and (

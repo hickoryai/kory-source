@@ -2368,7 +2368,11 @@ def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
         late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
         # The finished check gives its result again. An answer after it changes nothing.
         assert done["decision_check"]["checked_input"].pop("text") == _SUBMITTED_TEXT
-        assert late["structuredContent"]["decision_check"] == done["decision_check"]
+        observed = late["structuredContent"]["decision_check"]
+        assert observed.pop("coverage_observed_at") >= done["decision_check"].pop(
+            "coverage_observed_at"
+        )
+        assert observed == done["decision_check"]
     # The submitted text and the prompt are not kept with the result.
     [[stored]] = text_registry.db.execute("SELECT payload FROM registry_text_checks")
     assert _SUBMITTED_TEXT not in stored and _TEXT_RULE not in stored
@@ -2583,17 +2587,37 @@ def test_a_new_check_pages_its_result_within_mcp_limit(env, text_registry, monke
         page = call(client, "complete_text_decision_check", {**args, "answers": [answer]})
         assert page["contradictions_remaining"] > 0
         hits = []
-        covered = []
+        receipt = page["decision_check"]["coverage_receipt"]
         while True:
             check = page["decision_check"]
             hits += [hit["decision_id"] for hit in check["contradictions"]]
-            covered += [row["decision_id"] for row in check["comparison_coverage"]]
+            assert "comparison_coverage" not in check
             if (offset := page["next_result_offset"]) is None:
                 break
-            assert offset == len(hits) + len(covered)
+            assert offset == len(hits)
             page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
         assert hits == list(selected)
-        assert set(covered) == rules.keys() and len(covered) == len(rules)
+
+        from mira.registry import text_checks
+
+        def inventory_read(*_):
+            pytest.fail("coverage detail pages must not re-read the owner inventory")
+
+        monkeypatch.setattr(text_checks, "_snapshot_reason", inventory_read)
+        covered = []
+        offset = 0
+        while offset is not None:
+            page = call(client, "complete_text_decision_check", {**args, "coverage_offset": offset})
+            covered += page["decision_check"]["comparison_coverage"]
+            offset = page["next_coverage_offset"]
+        assert {row["decision_id"] for row in covered} == rules.keys()
+        assert len(covered) == receipt["rows"] == len(rules)
+        digest_input = json.dumps(
+            covered, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
+        from hashlib import sha256
+
+        assert sha256(digest_input.encode()).hexdigest() == receipt["sha256"]
 
 
 def test_text_too_large_for_one_prompt_says_so_and_judges_nothing(env, text_registry):
