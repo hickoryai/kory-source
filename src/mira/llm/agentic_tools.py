@@ -11,6 +11,7 @@ loop itself lives in ``passes.py:agentic_review_loop``.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import logging
 import re
@@ -97,6 +98,11 @@ _MAX_GREP_BYTES_PER_HIT = 240
 _MAX_TOTAL_OUTPUT_BYTES = 50_000  # all tool calls in one review combined
 # Each scanned file is a network round-trip via source_fetcher; keep tight.
 _MAX_GREP_FILES = 15
+# Files read from the source at the same time.
+_READS_AT_ONCE = 8
+# Output set aside for each queued lookup when reads start early: a full file
+# with its line numbers. Files of very short lines can need more.
+_RESERVED_PER_LOOKUP = 16_000
 
 
 # A model-supplied glob like `{a,b}{c,d}...` expands multiplicatively; refuse
@@ -167,6 +173,7 @@ class AgenticToolExecutor:
     repo_tree: list[str]
     bytes_used: int = 0
     _content_cache: dict[str, str | None] = field(default_factory=dict)
+    _prefetched: set[str] = field(default_factory=set)
     call_log: list[dict] = field(default_factory=list)
 
     async def execute(self, name: str, args: dict) -> str:
@@ -204,6 +211,55 @@ class AgenticToolExecutor:
 
         self.bytes_used += len(result)
         return result
+
+    async def prefetch(self, calls: list[tuple[str, dict]]) -> None:
+        """Read together the files that the next ``read_file`` calls ask for.
+
+        Call it before each lookup with the lookups still to run. Output is set
+        aside for each one in call order, and a file whose lookup may not fit in
+        what is left is not read early. A file that fails here is read again by
+        its own lookup, which reports the error.
+        """
+        if not calls or (
+            calls[0][0] == "read_file" and (calls[0][1] or {}).get("path") in self._prefetched
+        ):
+            return
+        left = max(0, _MAX_TOTAL_OUTPUT_BYTES - self.bytes_used)
+        fits = -(-left // _RESERVED_PER_LOOKUP)
+        paths = [
+            str((args or {}).get("path") or "")
+            for name, args in calls[:fits]
+            if name == "read_file"
+        ]
+        wanted = [
+            p
+            for p in paths
+            if p and p not in self._prefetched and (not self.repo_tree or p in self.repo_tree)
+        ]
+        self._prefetched.update(wanted)
+        await self._load(wanted)
+
+    async def _load(self, paths: list[str]) -> dict[str, Exception]:
+        """Put the content of ``paths`` in the cache, a few files at a time.
+
+        Every read ends before this returns. A failed read is not cached; its
+        error is returned under its path.
+        """
+        failed: dict[str, Exception] = {}
+        missing = [p for p in dict.fromkeys(paths) if p not in self._content_cache]
+        for start in range(0, len(missing), _READS_AT_ONCE):
+            batch = missing[start : start + _READS_AT_ONCE]
+            found = await asyncio.gather(
+                *(self.source_fetcher.fetch(p) for p in batch), return_exceptions=True
+            )
+            for path, content in zip(batch, found, strict=True):
+                if isinstance(content, Exception):
+                    failed[path] = content
+                elif isinstance(content, BaseException):
+                    raise content
+                else:
+                    self._content_cache[path] = content
+        return failed
 
     async def _read_file(self, path: str) -> str:
         # Don't waste tokens hunting for files we know don't exist.
@@ -295,15 +351,19 @@ class AgenticToolExecutor:
         ]
         hits: list[str] = []
         files_scanned = 0
+        failed: dict[str, Exception] = {}
 
         for cand in eligible:
             if len(hits) >= _MAX_GREP_HITS or files_scanned >= _MAX_GREP_FILES:
                 break
+            if files_scanned % _READS_AT_ONCE == 0:
+                end = min(files_scanned + _READS_AT_ONCE, _MAX_GREP_FILES)
+                failed = await self._load(eligible[files_scanned:end])
+            # A failure counts only when the search gets to that file.
+            if cand in failed:
+                raise failed[cand]
             files_scanned += 1
             content = self._content_cache.get(cand)
-            if content is None and cand not in self._content_cache:
-                content = await self.source_fetcher.fetch(cand)
-                self._content_cache[cand] = content
             if not content:
                 continue
 

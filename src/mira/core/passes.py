@@ -8,6 +8,7 @@ the heavyweight review model isn't paying for verification work.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json as _json
 import logging
@@ -154,20 +155,28 @@ async def _agentic_steps(
             }
         )
 
+        requests: list[tuple[str, dict]] = []
         for call in tool_calls:
             fn = call.get("function") or {}
-            name = fn.get("name") or ""
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = _json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                args = {}
+            requests.append((fn.get("name") or "", args))
+        prefetch = getattr(executor, "prefetch", None)
+
+        for at, (call, (name, args)) in enumerate(zip(tool_calls, requests, strict=True)):
             if lookups >= max_lookups:
                 tool_result = (
                     f"[not run: this review's {max_lookups}-lookup cap is used up; "
                     "submit your review now]"
                 )
             else:
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    args = _json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except Exception:
-                    args = {}
+                if prefetch is not None:
+                    # Best effort: the lookup itself reports a file that cannot be read.
+                    with contextlib.suppress(Exception):
+                        await prefetch(requests[at : at + max_lookups - lookups])
                 lookups += 1
                 tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
                 if not msg.get("reused"):

@@ -101,6 +101,20 @@ posting recovery keep their existing path. A worker receives cancellation for
 obsolete model calls on its next poll. The new review reads open and settled
 decision findings from the recorded history.
 
+### What runs at the same time
+
+A review has two parts, and they start together once the commit's diff is read:
+
+- **The review.** The walkthrough, the code, security and dependency checks and the
+  repository rules run together. Then one call checks the findings and the next writes
+  the summary, because each needs the result before it.
+- **The decision check.** It reads the whole pull request diff, also when the review
+  reads only what a push added. It has its own time and text limits.
+
+The review posts when both parts have ended, so it takes as long as the slower one. An
+unfinished decision check still posts as `Decisions were not checked.` When the review
+part fails or is stopped, its decision check stops too and runs again with the next run.
+
 ### Retries after an unreadable answer
 
 A gate review first asks the model to correct an answer it cannot read, then asks the

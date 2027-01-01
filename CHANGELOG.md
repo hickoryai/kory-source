@@ -14,6 +14,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The decision check runs at the same time as the rest of a review.** It used to start
+  after the other checks ended. Every check still runs in full, and the review still posts
+  only when both parts are done. File history, searches and the files one step asks for are
+  also read together instead of one by one. See `docs/review-pipeline.md`.
 - **The Roadmap's two levels are renamed.** "Company initiative" now reads "Initiative",
   and "Initiative" now reads "Sub initiative", on the Roadmap pages, the zoom view, the
   side panel and the roadmap tools' text. Keys, stored data and the `kory-roadmap/1` file

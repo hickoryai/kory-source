@@ -1513,7 +1513,7 @@ A review that went back to the queue asked its models for everything again.
 - `src/mira/auto_review/store.py`: the `replay_key` column of `auto_review_work`,
   `keep_answer` and `kept_answers`.
 - `src/mira/auto_review/runner.py`: `_review` supplies the saved answers and logs
-  the counts. The decision check uses no finished answer.
+  the counts. The decision check uses no finished answer (`beside_review` in `kory.py`).
 - `src/mira/auto_review/reviewer_routing.py`: `line_excludes`.
 - `src/mira/core/passes.py`: a lookup that an earlier run counted is not counted
   again.
@@ -1711,3 +1711,17 @@ Earlier sections name these files by their old paths.
   the views, with Kory Source's reads (`zoom-host.ts`, new) and router link.
 - `ui/mira/map-package/` (new): builds and packs `@kory-source/map` (`npm run pack:map`). It is
   not part of the image. Its theme is read from `src/index.css` at build time.
+
+## The decision check runs beside the review (HAI-17061)
+
+The decision check waited for every other check of a review to end.
+
+- `src/mira/auto_review/runner.py`: `_beside` runs both parts and waits for both.
+- `src/mira/registry/review_decisions.py`: `add_decision_pass` adds the check's own result.
+- `src/mira/llm/kory.py`: `beside_review` keeps the check's calls apart from the review's
+  saved answers and token total.
+- `src/mira/llm/agentic_tools.py`, `src/mira/core/passes.py`: a search reads its files
+  eight at a time. A step reads together the files that fit in the output it has left.
+  The answers do not change.
+- `src/mira/review_api/snapshot.py`: file history is read eight files at a time. A failed
+  read ends the others.

@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 # GitHub's compare API returns at most 300 files across pages.
 _COMPARE_PAGE_SIZE = 100
 _COMPARE_MAX_FILES = 300
+_HISTORY_READS_AT_ONCE = 8
 
 
 def _api_url() -> str:
@@ -488,12 +489,21 @@ class ReadOnlySnapshotProvider(BaseProvider):
     ) -> dict[str, list[FileHistoryEntry]]:
         if self._reader is None:
             return {}
-        out: dict[str, list[FileHistoryEntry]] = {}
-        for path in paths:
-            hist = await self._reader.history(path, self._snapshot.meta.head_sha, max_per_file)
-            if hist:
-                out[path] = hist
-        return out
+        reader, head = self._reader, self._snapshot.meta.head_sha
+        room = asyncio.Semaphore(_HISTORY_READS_AT_ONCE)
+
+        async def read(path: str) -> list[FileHistoryEntry]:
+            async with room:
+                return await reader.history(path, head, max_per_file)
+
+        # A failure or a stop ends every read before it reaches the caller.
+        try:
+            async with asyncio.TaskGroup() as group:
+                reads = [group.create_task(read(path)) for path in paths]
+        except ExceptionGroup as failed:
+            raise failed.exceptions[0] from None
+        found = [task.result() for task in reads]
+        return {path: history for path, history in zip(paths, found, strict=True) if history}
 
     # ── writes ──
 
