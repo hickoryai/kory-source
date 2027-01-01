@@ -129,7 +129,8 @@ def _round(
     with queue._cursor() as cur:
         cur.execute(
             "INSERT INTO auto_review_requests (id, platform, owner, repo, pr_number, head_sha, "
-            "title, state, created_at, updated_at, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "title, state, created_at, updated_at, started_at, run_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 round_id,
                 platform,
@@ -142,8 +143,15 @@ def _round(
                 created,
                 created,
                 started,
+                round_id if started else "",
             ),
         )
+        if started:
+            cur.execute(
+                "INSERT INTO auto_review_attempts "
+                "(run_id, request_id, requested_at, started_at) VALUES (?, ?, ?, ?)",
+                (round_id, round_id, created, started),
+            )
     return round_id
 
 

@@ -883,6 +883,7 @@ async def test_local_reviewer_claims_and_answers_through_the_service_routes(
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.05)
     store = AutoReviewStore(db)
     job = _running(store)
     work_id = _work(store, job.id, prompt="[router: skill=review-opinion]\nreview this")
@@ -929,6 +930,7 @@ async def test_outside_worker_that_claims_first_keeps_the_call_from_the_local_re
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.05)
     store = AutoReviewStore(db)
     work_id = _work(store, _running(store).id)
     assert store.claim_work("workstation").id == work_id
@@ -951,6 +953,7 @@ async def test_local_reviewer_pauses_after_repeated_outages(
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.05)
     store = AutoReviewStore(db)
     failing = [_work(store, _running(store, number=n).id, prompt="DIE") for n in range(3)]
     assert await worker.start_local_reviewer() is True
@@ -1021,6 +1024,7 @@ async def test_local_reviewer_claims_a_repository_import_without_a_relay(
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.05)
     with rp.policy():
         store, work_id = _import_queue(tmp_path, monkeypatch)
         try:
@@ -1062,6 +1066,7 @@ async def test_outside_worker_that_claims_an_import_first_keeps_it(
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_ROUTER_CONFIG_DIR", str(_router_config(tmp_path / "cfg")))
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.05)
     with rp.policy():
         store, work_id = _import_queue(tmp_path, monkeypatch)
         claimed = store.claim()

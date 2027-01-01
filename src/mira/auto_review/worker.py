@@ -67,6 +67,9 @@ from mira.tracing.review_usage import token_fields
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 2.0
+# A healthy poll can pick up a new turn or a close even when all places are
+# occupied. Keep the slower interval for paused workers and failed polls.
+PICKUP_POLL_SECONDS = 1.0
 # One request for work may take this long in all before the worker asks again.
 POLL_TIMEOUT = 90.0
 # The service keeps a thread of its shared pool on a poll until its database
@@ -384,11 +387,11 @@ async def run_worker(
                 if active:
                     await asyncio.wait(
                         active.values(),
-                        timeout=POLL_SECONDS,
+                        timeout=POLL_SECONDS if paused else PICKUP_POLL_SECONDS,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 else:
-                    await asyncio.sleep(POLL_SECONDS)
+                    await asyncio.sleep(PICKUP_POLL_SECONDS)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -482,6 +485,7 @@ async def _run_item(complete: Completer, item: dict[str, Any]) -> tuple[str, dic
     body = item.get("body") or {}
     timeout = float(item.get("timeout_seconds") or 30) + 30
     is_import = item.get("kind") == "corpus_import" or item["work_id"].startswith("iw_")
+    started = time.monotonic()
     try:
         status_code, payload = await complete(body, timeout)
     except httpx.TimeoutException:
@@ -500,6 +504,16 @@ async def _run_item(complete: Completer, item: dict[str, Any]) -> tuple[str, dic
         else:
             failure["failure_reason"] = "transport_error"
         return "workstation_outage", failure
+    finally:
+        if item.get("request_id") and not body.get("close") and not is_import:
+            logger.info(
+                "auto review AI turn request=%s work=%s claim=%s stage=%s duration_seconds=%.3f",
+                item["request_id"],
+                item["work_id"],
+                item.get("claim_id", ""),
+                item.get("stage") or "unknown",
+                time.monotonic() - started,
+            )
     if status_code >= 400:
         state = payload.get("state")
         kind = state if isinstance(state, str) else ""

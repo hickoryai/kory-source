@@ -1597,6 +1597,7 @@ async def test_seat_transport_round_trip(db: AppDatabase) -> None:
             work = store.next_pending()
             if work is not None:
                 assert work.prompt == "review this"
+                assert work.stage == "review"
                 assert work.model == ROUTEABLE_MODEL
                 assert work.timeout_seconds == 1800
                 assert store.answer_work(
@@ -1625,6 +1626,54 @@ async def test_seat_transport_round_trip(db: AppDatabase) -> None:
     assert payload["text"] == '{"comments": []}'
     assert payload["actual_model"] == ROUTEABLE_MODEL
     assert payload["conversation"] == {"id": "conv-1", "opened": True}
+
+
+async def test_review_close_is_delivered_after_the_review_ends(db: AppDatabase) -> None:
+    store = _store(db)
+    job = _running(store)
+    turn_id = store.create_work(
+        job.id, prompt="review", model=ROUTEABLE_MODEL, timeout_seconds=30, conversation_id="conv"
+    )
+    turn = store.claim_work("worker")
+    assert turn is not None and turn.id == turn_id
+    assert store.answer_work(turn.id, text="done", worker="worker", claim_id=turn.claim_id)
+
+    transport = seat_transport(store, job.id, job.run_id)
+    body = {"conversation_id": "conv", "close": True}
+    assert await asyncio.wait_for(transport({"body": body}), 1) == {
+        "state": "queued",
+        "conversation_id": "conv",
+    }
+    assert store.begin_post(job.id)
+    assert store.mark_posted(job.id, 123)
+
+    assert store.claim_work("other-worker") is None
+    close = store.claim_work("worker")
+    assert close is not None and close.is_close
+    assert not store.answer_work(close.id, worker="other-worker", claim_id=close.claim_id)
+    assert store.answer_work(close.id, state="closed", worker="worker", claim_id=close.claim_id)
+    assert store.claim_work("worker") is None
+
+
+async def test_review_retry_does_not_receive_the_earlier_runs_close(db: AppDatabase) -> None:
+    store = _store(db)
+    job = _running(store)
+    transport = seat_transport(store, job.id, job.run_id)
+    await asyncio.wait_for(transport({"body": {"conversation_id": "conv", "close": True}}), 1)
+    assert store.requeue_unposted(job.id)
+    assert store.claim_work("worker") is None
+    restarted = store.claim_next("next-run", lease_seconds=60, deadline_seconds=300)
+    assert restarted is not None and restarted.id == job.id
+    assert store.claim_work("worker") is None
+
+
+def test_worker_routes_reuse_the_initialized_store(db: AppDatabase, monkeypatch) -> None:
+    from mira.auto_review import routes
+
+    monkeypatch.setattr(routes, "_db", lambda: db)
+    store = routes._store()
+    assert store._db is db
+    assert routes._store() is store
 
 
 @pytest.mark.parametrize(
@@ -2210,9 +2259,51 @@ async def test_executor_starts_every_queued_review_and_cancels_all_on_stop(
     assert all(store.get(job).posted_review_id == "" for job in started)
 
 
-async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
+async def test_worker_picks_up_a_call_queued_halfway_through_the_idle_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
+    monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
+    monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "seat-secret")
+    empty = asyncio.Event()
+    ready = asyncio.Event()
+    started = asyncio.Event()
+
+    async def handle(request: Request) -> Response:
+        if request.url.path == "/api/auto-review/work":
+            if not ready.is_set():
+                empty.set()
+                return Response(204)
+            if started.is_set():
+                return Response(204)
+            return Response(
+                200,
+                json={"work_id": "call", "request_id": "review", "body": {"prompt": "review"}},
+            )
+        if request.url.path == "/api/agent/llm-complete":
+            started.set()
+            return Response(200, json={"text": "done", "actual_model": ROUTEABLE_MODEL})
+        return Response(200, json={})
+
+    async with AsyncClient(transport=MockTransport(handle)) as client:
+        worker = asyncio.create_task(run_worker(client=client))
+        try:
+            await asyncio.wait_for(empty.wait(), 2)
+            # An arrival halfway through the one-second wait has half of the
+            # pickup target left for the next poll and delivery.
+            await asyncio.sleep(0.5)
+            ready.set()
+            await asyncio.wait_for(started.wait(), 1)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+
+
+async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="mira.auto_review.worker")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW", "1")
     monkeypatch.setenv("KORY_SOURCE_URL", "https://source.test")
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "test-secret")
@@ -2240,6 +2331,7 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
                 json={
                     "work_id": item,
                     "request_id": "review",
+                    "stage": "decisions",
                     "body": {"prompt": item},
                     "timeout_seconds": 30,
                 },
@@ -2270,6 +2362,11 @@ async def test_worker_runs_every_call_at_once_without_duplicate_dispatch(
                 await worker
         assert not running
         assert not client.is_closed
+    turns = [
+        record.getMessage() for record in caplog.records if "auto review AI turn" in record.message
+    ]
+    assert len(turns) == len(pending)
+    assert all("stage=decisions duration_seconds=" in turn for turn in turns)
 
 
 def _worker_env(monkeypatch: pytest.MonkeyPatch, poll_timeout: float) -> None:
