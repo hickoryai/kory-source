@@ -346,6 +346,15 @@ than once, when a provider's `post_review` builds
 body text, or when anything other than `review_finish.py` applies the
 confidence ceiling.
 
+For a review served by the built-in local seat, a turn has two minutes to
+show its first model or tool activity and another two minutes after each
+such update. The seat closes the router when this window expires and
+returns the same confirmed timeout that lets the review retry the unfinished
+turn. The existing overall call deadline still applies. Local logs use
+`local review call ended reason=` with `no_start`, `no_progress`, `deadline`
+or `shutdown`. A worker that forwards calls to a relay uses the relay's
+completion limits.
+
 ## Releases and shutdowns
 
 Each instance that runs automatic reviews keeps a row in `auto_review_runners`
