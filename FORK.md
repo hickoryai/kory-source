@@ -150,7 +150,10 @@ file without a registry left by another file.
 To balance the parts again, download the `test-parts-*` artifacts of one version of
 a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
 and use its output to replace only the matching `postgres` or `mysql` entry in
-`tests/ci_part_seconds.json`. A file without an entry still runs.
+`tests/ci_part_seconds.json`. A file without an entry still runs, on an estimate that
+can be far too low. Runners differ in speed, so the mean of several complete runs over
+both versions gives a steadier balance. The number of parts is in `ci.yml` three times for
+each suite: the `part` list, `--ci-part`, and the number of jobs the joining job expects.
 
 ## Review-without-post API (HAI-12286)
 

@@ -51,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6]
 
     # Throwaway Postgres for the opt-in registry tests (concurrent importers,
     # transaction rollback). They skip when REGISTRY_TEST_POSTGRES_URL is unset.
@@ -87,7 +87,7 @@ jobs:
       - name: Test
         run: >-
           uv run python -m pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
-          -p tests.ci_parts --ci-suite postgres --ci-part ${{ matrix.part }}/4
+          -p tests.ci_parts --ci-suite postgres --ci-part ${{ matrix.part }}/6
           --ci-report test-parts/part-${{ matrix.part }}.json
 
       - name: Keep the report for the job that joins the parts
@@ -136,8 +136,8 @@ jobs:
             --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
             awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
             grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
-          test "$(grep -c '^success ' jobs.txt)" = 5
-          test "$(wc -l < jobs.txt)" = 5
+          test "$(grep -c '^success ' jobs.txt)" = 7
+          test "$(wc -l < jobs.txt)" = 7
         shell: bash
 
   # This repository holds the originals of the shared hooks and rules, at the
@@ -193,7 +193,7 @@ jobs:
       fail-fast: false
       matrix:
         mysql-version: ["8.0", "8.4"]
-        part: [1, 2, 3, 4, 5, 6]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
 
     # Throwaway server with synthetic credentials. The tests create and drop
     # their own databases, so the URL uses an account allowed to do that.
@@ -231,7 +231,7 @@ jobs:
       - name: Test
         run: >-
           uv run python -m pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
-          -p tests.ci_parts --ci-suite mysql --ci-part ${{ matrix.part }}/6
+          -p tests.ci_parts --ci-suite mysql --ci-part ${{ matrix.part }}/8
           --ci-report test-parts/part-${{ matrix.part }}.json
 
       - name: Keep the report for the job that joins the parts
@@ -280,8 +280,8 @@ jobs:
             --jq '.jobs[] | [.run_attempt, .conclusion // "none", .name] | @tsv' | sort -n |
             awk -F'\t' '{ last[$3] = $2 } END { for (name in last) print last[name], name }' |
             grep -E "^[a-z_]+ $JOBS" | tee jobs.txt
-          test "$(grep -c '^success ' jobs.txt)" = 6
-          test "$(wc -l < jobs.txt)" = 6
+          test "$(grep -c '^success ' jobs.txt)" = 8
+          test "$(wc -l < jobs.txt)" = 8
         shell: bash
 
   ui:
