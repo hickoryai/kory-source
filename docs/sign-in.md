@@ -87,11 +87,13 @@ of its own.
 | `AUTH_IAP_AUDIENCE` | The IAP JWT audience, such as `/projects/123456789/global/backendServices/987654321` |
 | `AUTH_ADMIN_EMAILS` | Optional comma-separated addresses that receive dashboard admin access |
 | `AUTH_IAP_EXTRA_AUDIENCES` | Optional comma-separated further audiences to accept (see below) |
+| `AUTH_IAP_EXTRA_AUDIENCE_DOMAINS` | Comma-separated Workspace domains whose people a further audience admits. Required with `AUTH_IAP_EXTRA_AUDIENCES` |
 
 IAP's access policy decides who reaches the dashboard. Grant access there, to
 Google accounts or groups. With
 [extra audiences](#accepting-assertions-from-another-iap-resource), each listed
-resource's policy also admits people. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
+resource's policy also admits people, limited to the people of
+`AUTH_IAP_EXTRA_AUDIENCE_DOMAINS`. `AUTH_IAP_ALLOWED_DOMAINS` is not supported: if it
 is set, sign-in is unavailable, so that nobody relies on a second gate that
 restricts nothing.
 
@@ -116,6 +118,20 @@ AUTH_IAP_EXTRA_AUDIENCES=/projects/123456789/global/backendServices/111,/project
 it is accepted. One malformed entry makes sign-in unavailable. Restart Kory
 Source after changing the list.
 
+A deployment that lists audiences must also set
+`AUTH_IAP_EXTRA_AUDIENCE_DOMAINS` to the Google Workspace domains of its people:
+
+```
+AUTH_IAP_EXTRA_AUDIENCE_DOMAINS=example.com,example.org
+```
+
+An assertion for a listed audience is accepted only when its `hd` (hosted domain)
+claim and the domain of its email are both in this list. Domains match whole and
+without case, so a subdomain needs its own entry. A service account, whose email
+ends in `.gserviceaccount.com`, is always refused. With the list unset or empty,
+every assertion for a listed audience is refused. One malformed entry makes
+sign-in unavailable. These checks do not apply to `AUTH_IAP_AUDIENCE`.
+
 Listing an audience has a cost. Weigh it before you add one:
 
 - The proxy, or anyone who controls the machine it runs on, can replay a
@@ -123,7 +139,8 @@ Listing an audience has a cost. Weigh it before you add one:
   10 minutes, and Kory Source allows 30 seconds of clock difference. A replay
   can do anything that person can, including admin actions.
 - For a listed audience, the access policy of that resource decides who reaches
-  the dashboard, not the access policy of Kory Source's own resource. To remove
+  the dashboard, within the listed domains, not the access policy of Kory
+  Source's own resource. To remove
   a person's access, remove it from every listed resource as well as from Kory
   Source's own.
 

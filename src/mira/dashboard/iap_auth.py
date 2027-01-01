@@ -4,6 +4,8 @@ IAP signs every request it forwards with an ES256 JWT in the
 ``x-goog-iap-jwt-assertion`` header. Kory Source verifies that assertion on each
 dashboard API request against Google's rotating IAP key set and the deployment's
 configured audiences. No cookie or unsigned header is ever accepted in its place.
+An assertion for an audience other than the deployment's own is accepted only for
+a person from a configured Google Workspace domain.
 """
 
 from __future__ import annotations
@@ -34,6 +36,9 @@ _GOOGLE_SUBJECT = re.compile(r"accounts[.]google[.]com:([0-9]+)")
 # Backend service, App Engine and Cloud Run audiences all start this way.
 _AUDIENCE = re.compile(r"/projects/[0-9]+/[A-Za-z0-9._:/-]+")
 _EMAIL = re.compile(r"[^@\s:]+@[^@\s]+")
+_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?[.])+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+# Every Google service account's email address ends this way.
+_SERVICE_ACCOUNT_SUFFIX = ".gserviceaccount.com"
 # Google's allowance for clock differences when checking ``iat`` and ``exp``.
 _CLOCK_SKEW_SECONDS = 30
 
@@ -55,6 +60,8 @@ class IapSettings:
     # Further audiences this deployment trusts, such as a proxy that forwards
     # the assertion its own IAP backend issued.
     extra_audiences: tuple[str, ...] = ()
+    # Workspace domains whose people an extra audience admits. Empty admits nobody.
+    extra_audience_domains: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls) -> IapSettings | None:
@@ -69,6 +76,11 @@ class IapSettings:
             for value in _setting("AUTH_ADMIN_EMAILS").split(",")
             if value.strip()
         )
+        domains = frozenset(
+            value.strip().lower()
+            for value in _setting("AUTH_IAP_EXTRA_AUDIENCE_DOMAINS").split(",")
+            if value.strip()
+        )
         if _setting("AUTH_IAP_ALLOWED_DOMAINS"):
             # IAP's access policy decides who reaches the dashboard. A domain
             # list here would look like a second gate while restricting nothing,
@@ -79,9 +91,10 @@ class IapSettings:
         if not (
             all(_AUDIENCE.fullmatch(a) for a in (audience, *extra_audiences))
             and all(_EMAIL.fullmatch(a) for a in admins)
+            and all(_DOMAIN.fullmatch(d) for d in domains)
         ):
             return None
-        return cls(audience, admins, extra_audiences)
+        return cls(audience, admins, extra_audiences, domains)
 
     def identity(self, assertion: str) -> tuple[str, str, bool]:
         """Verify an IAP assertion; return (Google account ID, email, admin)."""
@@ -105,4 +118,18 @@ class IapSettings:
         if not isinstance(email, str) or not _EMAIL.fullmatch(email):
             raise ValueError("Invalid IAP email")
         email = email.lower()
+        # Only the deployment's own audience, exactly, skips the person check.
+        if claims["aud"] != self.audience:
+            self._require_listed_person(email, claims.get("hd"))
         return match.group(1), email, email in self.admins
+
+    def _require_listed_person(self, email: str, hosted_domain: object) -> None:
+        """Refuse all but a person whose account and address are in a listed domain."""
+        if email.endswith(_SERVICE_ACCOUNT_SUFFIX):
+            raise ValueError("A service account cannot use an extra IAP audience")
+        if not (
+            isinstance(hosted_domain, str)
+            and hosted_domain.lower() in self.extra_audience_domains
+            and email.rpartition("@")[2] in self.extra_audience_domains
+        ):
+            raise ValueError("IAP identity is not in an extra audience domain")

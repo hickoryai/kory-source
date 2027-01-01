@@ -14,6 +14,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A listed IAP audience admits only people from listed domains.** Set
+  `AUTH_IAP_EXTRA_AUDIENCE_DOMAINS` to the Workspace domains of your people. A
+  deployment that lists `AUTH_IAP_EXTRA_AUDIENCES` without it now refuses every
+  assertion for those audiences. Service accounts are always refused for them.
+  `AUTH_IAP_AUDIENCE` behaves as before. See `docs/sign-in.md`.
+
 - **CI finishes sooner.** The test files are shared out by new timings, and each Python
   version runs in six parts and each MySQL version in eight. Every test still runs on
   every version.
