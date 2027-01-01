@@ -257,6 +257,7 @@ async def relay(store, monkeypatch):
     monkeypatch.setenv("KORY_SOURCE_AUTO_REVIEW_TOKEN", "secret")
     monkeypatch.setenv(capacity.ENV_REVIEW_LIMIT, "2")
     monkeypatch.setattr(worker, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(worker, "PICKUP_POLL_SECONDS", 0.01)
     monkeypatch.setattr(routes, "_store", lambda: store)
     monkeypatch.setattr(routes, "_import_store", lambda: None)
     app = FastAPI()

@@ -141,7 +141,7 @@ async def test_a_failed_review_ends_the_check_and_its_open_call(store, monkeypat
 
     async def decisions(engine: Any, *_args: Any, **_kwargs: Any) -> None:
         try:
-            await engine.llm.complete(_ask("decide"))
+            await engine.llm.complete(_ask("the decisions question"))
         except asyncio.CancelledError:
             ended.append("cancelled")
             raise
@@ -164,7 +164,7 @@ async def test_a_failed_review_ends_the_check_and_its_open_call(store, monkeypat
 
 async def test_a_restart_takes_over_the_open_calls_of_both_parts(store, monkeypatch) -> None:
     async def decisions(engine: Any, *_args: Any, **_kwargs: Any) -> None:
-        await engine.llm.complete(_ask("decide"))
+        await engine.llm.complete(_ask("the decisions question"))
 
     async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
         await llm.review(_ask("one"))
@@ -175,6 +175,9 @@ async def test_a_restart_takes_over_the_open_calls_of_both_parts(store, monkeypa
     seat = _Worker(store)
     async with _running_review(store, job, monkeypatch, review) as first:
         works = [await seat.take(), await seat.take()]
+        # Each call is logged under its own part, although both are open at once.
+        stages = {"the decisions question" in work.prompt: work.stage for work in works}
+        assert stages == {True: "decisions", False: "review"}
         await first.stop()
     assert store.get(job.id).state == "queued"
     for work in works:
@@ -192,7 +195,7 @@ async def test_the_check_stays_out_of_the_reviews_token_total(store, monkeypatch
 
     async def decisions(engine: Any, *_args: Any, **_kwargs: Any) -> None:
         assert kory.beside_review.get()
-        await engine.llm.complete(_ask("decide"))
+        await engine.llm.complete(_ask("the decisions question"))
         checked.set()
 
     async def review(llm: KoryProvider, _pr: Any) -> ReviewResult:
