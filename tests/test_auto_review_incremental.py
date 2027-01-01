@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from mira.core.engine import ReviewEngine
 from mira.exceptions import StaleReviewError, UnanchoredReviewError
 from mira.llm.kory import RouterTransportError
 from mira.models import ReviewComment, ReviewResult, Severity
+from mira.review_api import git_delta
 from mira.review_api.snapshot import FrozenSnapshot, PullMeta, SnapshotError, SnapshotReader
 from tests.review_render import rendered
 from tests.server_db import BACKENDS, app_database
@@ -295,7 +297,8 @@ def test_renamed_file_keeps_unchanged_line():
 
 @pytest.mark.parametrize("push_count", [1, 2])
 @pytest.mark.parametrize("rewrite", [False, True])
-async def test_push_during_review_posts_once_on_latest(store, push_count, rewrite):
+async def test_push_during_review_posts_once_on_latest(store, push_count, rewrite, caplog):
+    caplog.set_level("INFO", logger="mira.auto_review.runner")
     enqueue(store, HEADS[0])
     job = store.claim_next("worker", lease_seconds=60, deadline_seconds=60)
     current = HEADS[0]
@@ -304,10 +307,12 @@ async def test_push_during_review_posts_once_on_latest(store, push_count, rewrit
     reader.get_pull = AsyncMock(side_effect=lambda _number: frozen(current).meta)
     reader.freeze = AsyncMock(side_effect=lambda meta: frozen(meta.head_sha))
 
-    async def delta(meta, previous):
+    async def delta(meta, previous, *, paths, previous_paths):
+        assert paths == ["a.py"]
+        assert previous_paths == ["a.py"]
         assert previous == HEADS[0]
         if rewrite:
-            raise SnapshotError("incremental_unavailable", "rewritten history")
+            raise SnapshotError("rewritten_history/git_object_http_404", "cannot compare commits")
         return replace(frozen(meta.head_sha), diff_text=DELTA + OTHER)
 
     reader.incremental = AsyncMock(side_effect=delta)
@@ -352,7 +357,15 @@ async def test_push_during_review_posts_once_on_latest(store, push_count, rewrit
     assert len(calls) == 2
     assert [p[0] for p in posts] == [HEADS[push_count]]
     assert store.get(job.id).state == "superseded"
-    assert store.get_by_head("example", "project", 1, current).state == "posted"
+    posted = store.get_by_head("example", "project", 1, current)
+    assert posted.state == "posted"
+    if rewrite:
+        assert (
+            f"full fallback request={posted.id} reason=rewritten_history/git_object_http_404 "
+            f"previous={HEADS[0]} head={current}" in caplog.text
+        )
+    else:
+        assert "full fallback" not in caplog.text
     assert store.claim_next("other", lease_seconds=60, deadline_seconds=60) is None
 
 
@@ -398,20 +411,200 @@ async def test_push_during_post_preparation_reuses_finished_result(store):
     assert store.get_by_head("example", "project", 1, HEADS[1]).state == "posted"
 
 
-async def test_compare_rewritten_history_falls_back():
-    async def token():
-        return "test-token"
+@pytest.mark.parametrize(
+    ("comparison", "expected_reason"),
+    [
+        ("rewrite", "rewritten_history"),
+        ("missing_patch", "compare_missing_patch"),
+        ("file_limit", "compare_file_limit"),
+        ("unavailable", "diff_unavailable"),
+    ],
+)
+async def test_recovers_exact_delta(caplog, comparison, expected_reason):
+    previous, head, old_blob, new_blob = HEADS
+    unrelated = "a" * 40
+    requests = []
+    caplog.set_level("INFO", logger="mira.review_api.snapshot")
+
+    def respond(request):
+        endpoint, sha = request.url.path.rsplit("/", 2)[-2:]
+        requests.append((endpoint, sha))
+        if endpoint == "trees":
+            return Response(
+                200,
+                json={
+                    "tree": [
+                        {
+                            "path": "a.py",
+                            "mode": "100644",
+                            "sha": old_blob if sha == previous else new_blob,
+                        },
+                        {"path": "unchanged.py", "mode": "100644", "sha": unrelated},
+                        {"path": "unrelated.py", "mode": "100644", "sha": sha},
+                    ]
+                },
+            )
+        if endpoint == "blobs":
+            assert sha in (old_blob, new_blob)
+            assert request.headers["accept"] == "application/vnd.github.raw+json"
+            return Response(200, content=b"reviewed\n" if sha == old_blob else b"new version")
+        if comparison == "unavailable":
+            return Response(404)
+        if comparison == "rewrite":
+            return Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
+        files = [{"filename": "a.py"}] * (300 if comparison == "file_limit" else 1)
+        return Response(200, json={"merge_base_commit": {"sha": previous}, "files": files})
 
     reader = SnapshotReader(
-        "example",
-        "project",
-        token,
-        transport=MockTransport(
-            lambda request: Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
-        ),
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
     )
-    with pytest.raises(SnapshotError, match="linear"):
-        await reader.incremental(frozen(HEADS[1]).meta, HEADS[0])
+    delta = await reader.incremental(frozen(head).meta, previous, paths=["a.py", "unchanged.py"])
+    assert delta.merge_base_sha == previous
+    assert delta.changed_paths == ["a.py"]
+    assert "-reviewed\n+new version\n\\ No newline at end of file\n" in delta.diff_text
+    assert [(kind, sha) for kind, sha in requests if kind != "compare"] == [
+        ("trees", previous),
+        ("trees", head),
+        ("blobs", old_blob),
+        ("blobs", new_blob),
+    ]
+    assert f"exact Git comparison recovered reason={expected_reason}" in caplog.text
+
+
+async def test_recovered_patch_carries_findings_in_repeated_lines():
+    old = b"repeated\n" * 250
+    hunks = await git_delta._git_hunks(old, b"new\n" + old)
+    assert [line for line in hunks.splitlines() if line.startswith(("+", "-"))] == ["+new"]
+    patch = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunks
+    carried = carry_findings(ReviewResult(comments=[finding("keep", 125)]), patch, {"a.py"})
+    assert [comment.line for comment in carried.comments] == [126]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_recovered_rename_keeps_a_finding_on_its_new_path(ambiguous):
+    previous, head, blob, _ = HEADS
+
+    def respond(request):
+        if "/compare/" in request.url.path:
+            return Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
+        assert "/trees/" in request.url.path
+        names = ["a.py"] if request.url.path.endswith(previous) else ["b.py"]
+        if ambiguous and names == ["b.py"]:
+            names.append("c.py")
+        return Response(
+            200, json={"tree": [{"path": path, "mode": "100644", "sha": blob} for path in names]}
+        )
+
+    reader = SnapshotReader(
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
+    )
+    if ambiguous:
+        with pytest.raises(SnapshotError) as exc:
+            await reader.incremental(
+                frozen(head).meta, previous, paths=["b.py", "c.py"], previous_paths=["a.py"]
+            )
+        assert exc.value.code == "rewritten_history/git_rename_unresolved"
+        return
+    delta = await reader.incremental(
+        frozen(head).meta, previous, paths=["b.py"], previous_paths=["a.py"]
+    )
+    carried = carry_findings(
+        ReviewResult(comments=[finding("keep", 12)]), delta.diff_text, {"b.py"}
+    )
+    assert [(comment.path, comment.line) for comment in carried.comments] == [("b.py", 12)]
+
+
+async def test_timed_out_patch_worker_is_reaped(monkeypatch):
+    create_process = asyncio.create_subprocess_exec
+    started = asyncio.Event()
+    deadline_ready = asyncio.get_running_loop().create_future()
+    workers = []
+
+    async def slow_process(*args, **kwargs):
+        proc = await create_process(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
+        workers.append(proc)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(git_delta.asyncio, "create_subprocess_exec", slow_process)
+
+    async def compare():
+        async with asyncio.timeout(None) as deadline:
+            deadline_ready.set_result(deadline)
+            await git_delta._git_hunks(b"old\n", b"new\n")
+
+    task = asyncio.create_task(compare())
+    deadline = await deadline_ready
+    await asyncio.wait_for(started.wait(), 5)
+    assert not task.done()
+    deadline.reschedule(asyncio.get_running_loop().time())
+    with pytest.raises(TimeoutError):
+        await task
+    assert workers[0].returncode is not None
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("missing", "git_object_http_404"),
+        ("size", "git_object_size_limit"),
+        ("timeout", "git_compare_timeout"),
+    ],
+)
+async def test_recovery_failures_keep_the_full_review_fallback(monkeypatch, failure, reason):
+    async def respond(request):
+        if "/compare/" in request.url.path:
+            return Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
+        if failure == "size":
+            return Response(200, content=b"x" * 10)
+        if failure == "timeout":
+            await asyncio.sleep(1)
+        return Response(404)
+
+    reader = SnapshotReader(
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
+    )
+    if failure == "size":
+        monkeypatch.setattr(git_delta, "_MAX_TREE_BYTES", 8)
+    if failure == "timeout":
+        monkeypatch.setattr(git_delta, "_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(SnapshotError) as exc:
+        await reader.incremental(frozen(HEADS[1]).meta, HEADS[0], paths=["a.py"])
+    assert exc.value.code == f"rewritten_history/{reason}"
+
+
+async def test_third_concurrent_recovery_falls_back_without_downloading():
+    two_started = asyncio.Event()
+    resume = asyncio.Event()
+    tree_requests = 0
+
+    async def respond(request):
+        nonlocal tree_requests
+        if "/compare/" in request.url.path:
+            return Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
+        tree_requests += 1
+        if tree_requests == 2:
+            two_started.set()
+        await resume.wait()
+        return Response(200, json={"tree": []})
+
+    reader = SnapshotReader(
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
+    )
+    meta = frozen(HEADS[1]).meta
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(reader.incremental(meta, HEADS[0], paths=["a.py"]))
+        second = tasks.create_task(reader.incremental(meta, HEADS[0], paths=["a.py"]))
+        await asyncio.wait_for(two_started.wait(), 2)
+        try:
+            with pytest.raises(SnapshotError, match="Cannot recover") as exc:
+                await reader.incremental(meta, HEADS[0], paths=["a.py"])
+            assert exc.value.code == "rewritten_history/git_recovery_busy"
+            assert tree_requests == 2
+        finally:
+            resume.set()
+    assert first.result().diff_text == second.result().diff_text == ""
+    assert (await reader.incremental(meta, HEADS[0], paths=["a.py"])).diff_text == ""
 
 
 @pytest.mark.parametrize("delta", [FULL, ""])
@@ -510,7 +703,9 @@ async def test_push_during_each_round_keeps_latest_request_lease(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=AsyncMock(side_effect=lambda meta: frozen(meta.head_sha)),
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
 
@@ -576,7 +771,9 @@ async def test_push_while_loading_next_snapshot_skips_intermediate_head(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=freeze,
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
 
@@ -618,7 +815,9 @@ async def test_cancellation_requeues_the_latest_active_head(store):
         get_pull=AsyncMock(side_effect=lambda n: frozen(current).meta),
         freeze=AsyncMock(side_effect=lambda meta: frozen(meta.head_sha)),
         incremental=AsyncMock(
-            side_effect=lambda meta, old: replace(frozen(meta.head_sha), diff_text="")
+            side_effect=lambda meta, old, *, paths, previous_paths: replace(
+                frozen(meta.head_sha), diff_text=""
+            )
         ),
     )
     with pytest.raises(asyncio.CancelledError):

@@ -17,8 +17,8 @@ import logging
 import os
 import ssl
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -28,6 +28,7 @@ from mira.exceptions import MiraError, ProviderError
 from mira.models import FileHistoryEntry, PRInfo
 from mira.providers.base import BaseProvider
 from mira.providers.github import _file_to_diff
+from mira.review_api.git_delta import GitDeltaError, exact_diff
 
 logger = logging.getLogger(__name__)
 
@@ -263,16 +264,52 @@ class SnapshotReader:
             unavailable_paths=unavailable,
         )
 
-    async def incremental(self, meta: PullMeta, previous_sha: str) -> FrozenSnapshot:
-        """Compare descendant heads. A rewritten history requires a full review."""
-        from dataclasses import replace
+    async def incremental(
+        self,
+        meta: PullMeta,
+        previous_sha: str,
+        *,
+        paths: Collection[str],
+        previous_paths: Collection[str] = (),
+    ) -> FrozenSnapshot:
+        """Compare the exact head trees, including across a rewrite of the branch."""
+        try:
+            delta = await self.freeze(replace(meta, base_sha=previous_sha, changed_files=0))
+        except SnapshotError as exc:
+            reason = exc.code
+        else:
+            if delta.merge_base_sha != previous_sha:
+                reason = "rewritten_history"
+            elif len(delta.changed_paths) >= _COMPARE_MAX_FILES:
+                reason = "compare_file_limit"
+            elif delta.unavailable_paths:
+                reason = "compare_missing_patch"
+            else:
+                return delta
 
-        delta = await self.freeze(replace(meta, base_sha=previous_sha, changed_files=0))
-        if delta.merge_base_sha != previous_sha or delta.unavailable_paths:
+        # Compare the actual trees of the two immutable commits, within the PR.
+        try:
+            token = await self._token()
+            async with await self._client() as client:
+                diff, changed_paths = await exact_diff(
+                    client,
+                    f"{_api_url()}/repos/{self.owner}/{self.repo}",
+                    token,
+                    previous_sha,
+                    meta.head_sha,
+                    paths,
+                    previous_paths=previous_paths,
+                )
+        except GitDeltaError as exc:
             raise SnapshotError(
-                "incremental_unavailable", "Commit delta is not complete and linear"
-            )
-        return delta
+                f"{reason}/{exc.reason}", "Cannot recover an exact commit delta"
+            ) from exc
+        except (MiraError, OSError, httpx.HTTPError) as exc:
+            raise SnapshotError(
+                f"{reason}/git_client_unavailable", "Cannot read exact Git objects"
+            ) from exc
+        logger.info("review exact Git comparison recovered reason=%s", reason)
+        return FrozenSnapshot(meta, previous_sha, diff, changed_paths)
 
     async def pull_commits(self, meta: PullMeta) -> list[dict[str, Any]]:
         """Read full commit messages in the frozen PR's base-to-head range."""
