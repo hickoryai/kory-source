@@ -151,9 +151,17 @@ To balance the parts again, download the `test-parts-*` artifacts of one version
 a CI run into a folder. Run `python3 scripts/check_test_parts.py <folder> --seconds`
 and use its output to replace only the matching `postgres` or `mysql` entry in
 `tests/ci_part_seconds.json`. A file without an entry still runs, on an estimate that
-can be far too low. Runners differ in speed, so the mean of several complete runs over
-both versions gives a steadier balance. The number of parts is in `ci.yml` three times for
-each suite: the `part` list, `--ci-part`, and the number of jobs the joining job expects.
+can be far too low.
+
+Runners differ in speed, so the mean of several runs gives a steadier balance. Keep each
+run, suite and version in its own folder and run `--seconds` on each folder. Then take
+the mean of each file over the outputs of the same suite. One folder with the reports of
+two versions is refused, because it holds each part twice.
+
+The number of parts of a suite is in `ci.yml` in three places: the `part` list, the
+number after the slash in `--ci-part`, and the two job counts in the joining job. For
+MySQL both counts are the number of parts. For Python they are one more, because the
+`python-checks` job counts too.
 
 ## Review-without-post API (HAI-12286)
 
