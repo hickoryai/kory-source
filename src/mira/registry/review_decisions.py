@@ -41,6 +41,7 @@ import tempfile
 import time
 from calendar import monthrange
 from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -93,6 +94,9 @@ DEFAULT_EXTRA_BYTES = 400_000
 # How often a gate review runs an unfinished check, inside the one time limit.
 MAX_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 15.0
+# Above the measured p99 of late turns in completed production checks (164 s).
+# Two full turn attempts leave two minutes of the default check allowance.
+MODEL_TURN_SECONDS = 240.0
 # Kept back from the time limit to close the model session.
 _CLOSE_SECONDS = 10.0
 # Kept free in the text limit for the tool list and output rules of a last step.
@@ -104,6 +108,7 @@ _FINAL_REASONS = frozenset(
         "invalid_package",
         "no_registry",
         "no_seat",
+        "model_turn_timed_out",
         "over_budget",
         "step_cap",
         "timed_out",
@@ -314,7 +319,8 @@ async def attach_review_decisions(
     result.decisions_section = UNCHECKED
     head = getattr(getattr(snapshot, "meta", None), "head_sha", "")
     seconds = mcp_limits.positive_int(SECONDS_ENV, DEFAULT_SECONDS)
-    deadline = time.monotonic() + seconds
+    started = time.monotonic()
+    deadline = started + seconds
     run = _Run(
         SendBudget(mcp_limits.positive_int(EXTRA_BYTES_ENV, DEFAULT_EXTRA_BYTES)),
         close_seconds=min(_CLOSE_SECONDS, seconds / 10),
@@ -322,6 +328,7 @@ async def attach_review_decisions(
     )
     reason = ""
     limited = send_budget.set(run.budget)
+    tracking = _active_run.set(run)
     try:
         for attempt in range(1, (MAX_ATTEMPTS if required else 1) + 1):
             reason = await _attempt(
@@ -337,6 +344,7 @@ async def attach_review_decisions(
             logger.info("decision pass attempt=%d reason=%s; trying again", attempt, reason)
             await asyncio.sleep(RETRY_DELAY_SECONDS)
     finally:
+        _active_run.reset(tracking)
         send_budget.reset(limited)
     if reason:
         proved, carried = _carried(run.carry, run.proved)
@@ -347,13 +355,17 @@ async def attach_review_decisions(
     outcome: Literal["checked", "unchecked"] = "unchecked" if reason else "checked"
     result.decision_review = DecisionReviewReceipt(PACKAGE_REVISION, head, outcome, reason)
     logger.info(
-        "decision pass package=%s head=%s outcome=%s reason=%s sent_bytes=%d limit_bytes=%d",
+        "decision pass package=%s head=%s outcome=%s reason=%s sent_bytes=%d limit_bytes=%d "
+        "seconds=%.3f model_turns=%d model_turn_timeouts=%d",
         PACKAGE_REVISION,
         head,
         outcome,
         reason,
         run.budget.sent,
         run.budget.limit,
+        time.monotonic() - started,
+        run.model_turns,
+        run.model_turn_timeouts,
     )
 
 
@@ -407,6 +419,11 @@ class _Run:
     recorded: Callable[[], tuple[list[Any], str]] | None = None
     # The findings of earlier versions that hold on this one, once they are read.
     carry: decision_carry.Carry | None = None
+    model_turns: int = 0
+    model_turn_timeouts: int = 0
+
+
+_active_run: ContextVar[_Run | None] = ContextVar("decision_review_run", default=None)
 
 
 async def _attach(
@@ -1212,10 +1229,13 @@ async def _ask(
     from mira.auto_review.store import encoded_bytes
 
     budget = send_budget.get()
+    run = _active_run.get()
+    if run is not None:
+        close_seconds = min(close_seconds, run.close_seconds)
     reasks = 0
     try:
         for _step in range(MAX_STEPS):
-            message = await llm.complete_agentic(messages, tools=tools)
+            message = await _model_turn(llm, messages, tools, run, close_seconds)
             calls = message.get("tool_calls") or []
             if not calls:
                 rejected = message.get("rejected")
@@ -1270,12 +1290,44 @@ async def _ask(
                 messages.append({"role": "user", "content": _FINISH})
         raise _Unchecked("step_cap")
     finally:
-        end = getattr(llm, "end_agentic", None)
-        if end is not None:
-            try:
-                await asyncio.wait_for(end(messages), close_seconds)
-            except Exception:
-                logger.warning("decision pass session close failed", exc_info=True)
+        await _end_transcript(llm, messages, close_seconds)
+
+
+async def _model_turn(
+    llm: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    run: _Run | None,
+    close_seconds: float,
+) -> dict[str, Any]:
+    if run is None:
+        return await llm.complete_agentic(messages, tools=tools)
+    for retry in (False, True):
+        run.model_turns += 1
+        timer = asyncio.timeout(MODEL_TURN_SECONDS)
+        try:
+            async with timer:
+                return await llm.complete_agentic(messages, tools=tools)
+        except TimeoutError as exc:
+            if not timer.expired():
+                raise
+            run.model_turn_timeouts += 1
+            if retry:
+                raise _Unchecked("model_turn_timed_out") from exc
+        # A cancelled turn may have reached the model. Close its session before
+        # asking again with the transcript, including all completed lookups.
+        logger.info("decision model turn timed out after %d earlier messages", len(messages) - 2)
+        await _end_transcript(llm, messages, close_seconds)
+    raise AssertionError("unreachable decision turn")
+
+
+async def _end_transcript(llm: Any, messages: list[dict[str, Any]], seconds: float) -> None:
+    end = getattr(llm, "end_agentic", None)
+    if end is not None:
+        try:
+            await asyncio.wait_for(end(messages), seconds)
+        except Exception:
+            logger.warning("decision pass session close failed", exc_info=True)
 
 
 def _turn(message: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
