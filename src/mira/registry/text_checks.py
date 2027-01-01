@@ -852,30 +852,39 @@ def _decision_date(row: dict) -> tuple[float, str]:
     return (row["decided_at"] or row["created_at"], row["id"])
 
 
+def _in_owner_context(row: dict, sessions: frozenset[str]) -> bool:
+    source = row["source_url"]
+    return row["session"] in sessions or (
+        source.startswith("session:")
+        and source.removeprefix("session:").partition("#")[0] in sessions
+    )
+
+
 def _prose_candidates(
-    live: list[dict], evidence: Evidence, assigned: set[str]
+    live: list[dict], sessions: frozenset[str], replacements: set[str], assigned: set[str]
 ) -> tuple[list[dict], list[dict]]:
     """Use owner provenance and recency without relying on the submission's words.
 
     The verified chain supplies context for an older rule. Active corrections and
-    confirmed exceptions in that chain precede routine updates. A bounded selection
-    of recent rules adds cross-session context. Neither tier changes authority.
+    confirmed exceptions in that chain precede routine updates. Live replacements
+    retain the older instructions' context even across sessions. The ordering
+    leaves the replacement's authority and scope as recorded.
     """
-    sessions = {evidence.session, *(event.session for event in evidence.events)}
     contextual: list[dict] = []
     remaining: list[dict] = []
     for row in live:
         if row["id"] in assigned:
             continue
-        source_session = row["source_url"].removeprefix("session:").partition("#")[0]
-        from_session = row["session"] in sessions or (
-            row["source_url"].startswith("session:") and source_session in sessions
-        )
-        (contextual if from_session else remaining).append(row)
+        in_context = row["id"] in replacements or _in_owner_context(row, sessions)
+        (contextual if in_context else remaining).append(row)
     return (
         sorted(
             contextual,
-            key=lambda row: (row["active_amendment"], _decision_date(row)),
+            key=lambda row: (
+                row["id"] in replacements,
+                row["active_amendment"],
+                _decision_date(row),
+            ),
             reverse=True,
         ),
         nlargest(MAX_CANDIDATES, remaining, key=_decision_date),
@@ -1040,23 +1049,26 @@ def _area_decisions(
     access: AccessContext,
     earlier: Iterable[str] = (),
     session: str = "",
-) -> tuple[list[dict], bool, set[str], str | None, set[str]]:
+    replacement_lookup: Callable[[Registry], set[str]] | None = None,
+) -> tuple[list[dict], bool, set[str], str | None, set[str], set[str] | None]:
     """Other authors' shared decisions in the areas ``text`` would change, whether the
     search finished, and which of ``earlier`` may still be live.
 
     It may take ``AREA_SECONDS``. What it prepared by then still counts. ``earlier`` names the
     decisions that a check of this text found. They come first. A missing repository value
     means the lookup could not establish the session's repository. The file anchor matches
-    come back even for areas already owned by this caller."""
+    come back even for areas already owned by this caller. Owner replacements
+    use the time left after preparing the protected area evidence."""
     earlier = set(earlier)
     if not _area_slots.acquire(blocking=False):
         logger.warning("A text check skipped its area: too many searches wait")
-        return [], False, earlier, None, set()
+        return [], False, earlier, None, set(), None if replacement_lookup else set()
     started = monotonic()
     ready: list[dict] = []
     written_in: str | None = None
     file_decisions: set[str] = set()
     standing: list[set[str]] = []
+    replacements: list[set[str]] = [] if replacement_lookup else [set()]
     complete = threading.Event()
 
     def look() -> None:
@@ -1081,9 +1093,13 @@ def _area_decisions(
             if earlier:
                 reader.db.check_search_deadline()
                 standing.append(area_authors.standing(reader, earlier))
+            if missed is None:
+                complete.set()
+            if replacement_lookup:
+                reader.db.check_search_deadline()
+                replacements.append(replacement_lookup(reader))
         if missed is not None:
             raise missed
-        complete.set()
 
     work = _area_executor.submit(copy_context().run, look)
     # Also runs when the work is cancelled before it starts.
@@ -1101,6 +1117,7 @@ def _area_decisions(
         standing[0] if standing else earlier,
         written_in,
         file_decisions.copy(),
+        replacements[0] if replacements else None,
     )
 
 
@@ -1233,9 +1250,27 @@ def submit(
         for key in json.loads(answer)
     }
     found_on = _found_on(reg, covered, earlier_findings)
-    area, area_finished, standing, repo, file_decisions = _area_decisions(
-        reg, text, people, access, found_on.values(), evidence.session
+    sessions = frozenset({evidence.session, *(event.session for event in evidence.events)})
+    amendments = [
+        row["id"]
+        for row in owned
+        if strict and row["active_amendment"] and not _in_owner_context(row, sessions)
+    ]
+
+    def replacement_lookup(reader: Registry) -> set[str]:
+        return reader.text_check_replacements(person, access, sessions, amendments)
+
+    area, area_finished, standing, repo, file_decisions, replacements = _area_decisions(
+        reg,
+        text,
+        people,
+        access,
+        found_on.values(),
+        evidence.session,
+        replacement_lookup if amendments else None,
     )
+    replacement_lookup_failed = replacements is None
+    replacements = replacements or set()
     owner_stamp = _digest(
         [(row["id"], row["updated_at"], row["decision_revision"], row["status"]) for row in owned]
     )
@@ -1293,7 +1328,9 @@ def submit(
     anchored_ids = file_decisions.intersection(own) - priority if strict else set()
     anchored = [row for row in live if row["id"] in anchored_ids]
     contextual, recent = (
-        _prose_candidates(live, evidence, priority | anchored_ids) if strict else ([], [])
+        _prose_candidates(live, sessions, replacements, priority | anchored_ids)
+        if strict
+        else ([], [])
     )
     prose: dict[str, str] = {}
 
@@ -1305,22 +1342,26 @@ def submit(
 
         # The first lexical match gets a place in the order before either prose
         # tier. Then take one from each, within the same prompt and byte limit.
-        first_ids = set(chosen)
-        rest = ((row, "") for row in ranked if row["id"] not in first_ids)
-        for group in zip_longest(
-            rest,
-            ((row, "owner_session") for row in contextual),
+        streams = [
+            ((row, "") for row in ranked),
+            (
+                (row, "owner_supersession" if row["id"] in replacements else "owner_session")
+                for row in contextual
+            ),
             ((row, "recent_owner") for row in recent),
-        ):
-            for item in group:
+        ]
+        while streams:
+            remaining = []
+            for stream in streams:
+                item = next((item for item in stream if item[0]["id"] not in chosen), None)
                 if item is None:
                     continue
                 row, source = item
-                key = row["id"]
-                if key not in chosen:
-                    chosen[key] = row
-                    if source:
-                        prose[key] = source
+                chosen[row["id"]] = row
+                if source:
+                    prose[row["id"]] = source
+                remaining.append(stream)
+            streams = remaining
         return list(chosen.values())[:most]
 
     payload = {
@@ -1333,6 +1374,7 @@ def submit(
         "owner": _digest("text check owner", person),
         "covered": covered,
         "corpus_total": len(live),
+        "replacement_lookup_failed": replacement_lookup_failed,
         "snapshot": {
             "owner": owner_stamp,
             "repo": repo,
@@ -3203,6 +3245,8 @@ def _result(reg: Registry, payload: dict, answers: dict, settlements: dict) -> d
     if "comparison_coverage" in payload:
         if payload.get("area", {}).get("status") == "not_run":
             reasons.add("area_lookup_failed")
+        if payload.get("replacement_lookup_failed"):
+            reasons.add("replacement_lookup_failed")
         if payload.get("citation_omitted"):
             reasons.add("citations_omitted")
         if payload["comparison_omitted"]:

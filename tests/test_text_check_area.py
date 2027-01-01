@@ -679,7 +679,7 @@ def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
     monkeypatch.setattr(
         text_checks,
         "_area_decisions",
-        lambda *_: ([], True, set() if ended else {rules["outage"]}, "", set()),
+        lambda *_: ([], True, set() if ended else {rules["outage"]}, "", set(), set()),
     )
     for _ in range(2):  # Also after a check that carried it on.
         again = check(reg)

@@ -4166,6 +4166,53 @@ class Registry:
             self._row("decision", row[:-1]) | {"active_amendment": bool(row[-1])} for row in rows
         ]
 
+    def text_check_replacements(
+        self, owner: str, access: AccessContext, sessions: frozenset[str], candidates: list[str]
+    ) -> set[str]:
+        """Which live, readable owner amendments descend from the verified context.
+
+        Walk backwards from live amendment candidates using the relationship source
+        index. Check every ancestor's visibility and authorship. Only actual
+        replacement edges count, so a scoped exception kept beside a rule stays
+        separate from that rule.
+        """
+        if not sessions or not candidates:
+            return set()
+        visible, params = _access.visible_sql(access, alias="d")
+        owned = (
+            f"{visible} AND d.author_kind = 'human' AND d.authority_tier = 'explicit_human' "
+            "AND LOWER(TRIM(d.author)) IN (?, ?)"
+        )
+        bindings = [*params, owner, f"registry-actor:{owner}"]
+        names = sorted(sessions)
+        session_slots = ", ".join("?" for _ in names)
+        source_matches = " OR ".join("d.source_url LIKE ? ESCAPE '!'" for _ in names)
+        sources = [_like_escape(f"session:{session}#") + "%" for session in names]
+        found: set[str] = set()
+        for start in range(0, len(candidates), _IN_BATCH):
+            self.db.check_search_deadline()
+            batch = candidates[start : start + _IN_BATCH]
+            slots = ", ".join("?" for _ in batch)
+            # Keep SQLite's recursive join anchored to the reached IDs.
+            rows = self.db.execute(
+                "WITH RECURSIVE ancestry(replacement, ancestor) AS ("
+                " SELECT d.id, d.id FROM registry_decisions d "
+                f" WHERE d.id IN ({slots}) AND d.status = 'recorded' AND {owned}"  # noqa: S608
+                " UNION "
+                " SELECT a.replacement, d.id FROM ancestry a "
+                " CROSS JOIN registry_relationships r CROSS JOIN registry_decisions d "
+                " WHERE r.source_id = a.ancestor AND d.id = r.target_id "
+                " AND r.type IN ('supersedes', 'corrects') AND r.status = 'active' "
+                f" AND d.status = 'superseded' AND {owned}"
+                ") SELECT DISTINCT a.replacement FROM ancestry a "
+                "CROSS JOIN registry_decisions d "
+                f"WHERE d.id = a.ancestor AND a.ancestor <> a.replacement AND (d.session IN ({session_slots}) "
+                f"OR {source_matches})",
+                [*batch, *bindings, *bindings, *names, *sources],
+            )
+            found.update(key for (key,) in rows)
+        return found
+
     def _text_check_owner(self, owner: str, access: AccessContext | None) -> tuple[str, tuple]:
         where, params = self._live_human_where(access)
         return (

@@ -1186,26 +1186,66 @@ async def test_unanchored_paraphrase_reaches_the_bounded_comparison(
             assert covered["selected_by"] == reason
 
 
-async def test_an_unanchored_owner_amendment_invalidates_the_original_comparison(tree):  # noqa: F811
-    original, evidence = await unanchored_prose_rule(tree)
+AMENDMENT_RULE = (
+    "Visual themes may synchronize across locales only after a curator signs off. "
+    + "An archivist logs the authorization before synchronizing regional typography. " * 8
+).strip()
+AMENDMENT_CONTROL = "After the curator signs off, apply the color adjustment to other translations."
+
+
+@pytest.mark.parametrize("two_hops", [False, True])
+async def test_an_unanchored_owner_amendment_invalidates_the_original_comparison(
+    tree,  # noqa: F811
+    two_hops,
+):
+    original, evidence = await unanchored_prose_rule(tree, from_session=True)
+    if two_hops:
+        tree.db.execute("UPDATE registry_decisions SET session = '' WHERE id = ?", (original,))
     room = reply_room(16_000)
     page = start_prose(tree, PROSE_CHANGE, evidence, bytes_left=room)
     prompt = assembled(tree, page, bytes_left=room)
-    found = finish(tree, page, prompt=prompt, clashes={original})
+    found = finish(tree, page, prompt=prompt, evidence=evidence, clashes={original})
     assert found["decision_check"]["contradictions"][0]["decision_id"] == original
-    amendment = await record(
-        tree,
-        "later-owner-session",
-        body="Edits to palette choices may propagate to the other language editions.",
-    )
-    assert tree.supersede(amendment, original, OWNER)["applied"]
-    current = start_prose(tree, PROSE_CHANGE, evidence, bytes_left=room)
-    prompt = assembled(tree, current, bytes_left=room)
-    decisions = shown(current, prompt)["decisions"]
-    assert amendment in decisions and original not in decisions
-    new = finish(tree, current, prompt=prompt)["decision_check"]
-    assert not new["contradictions"]
-    assert new["coverage_receipt"] != found["decision_check"]["coverage_receipt"]
+    prior = original
+    if two_hops:
+        prior = await record(
+            tree, "another-owner-session", body="Defer palette changes until review."
+        )
+        assert tree.supersede(prior, original, OWNER)["applied"]
+    amendment = await record(tree, "different-owner-session", body=AMENDMENT_RULE)
+    assert tree.supersede(amendment, prior, OWNER)["applied"]
+    for number in range(12):
+        await record(
+            tree, "different-owner-session", body=f"File workshop attendance slip {number}."
+        )
+    rows = tree.text_check_candidates(OWNER.sub, READS)
+    ranking = text_checks._selected_decisions(rows, PROSE_CHANGE, set())
+    assert [row["id"] for row in ranking].index(amendment) > 100
+    recent = sorted(rows, key=text_checks._decision_date, reverse=True)[
+        : text_checks.MAX_CANDIDATES
+    ]
+    assert amendment not in {row["id"] for row in recent}
+
+    for text, clashes in ((PROSE_CHANGE, {amendment}), (AMENDMENT_CONTROL, set())):
+        current = start_prose(tree, text, evidence, bytes_left=room)
+        prompt = assembled(tree, current, bytes_left=room)
+        selected = shown(current, prompt)
+        assert selected["text"] == text
+        decisions = selected["decisions"]
+        assert amendment in decisions and original not in decisions and prior not in decisions
+        new = finish(tree, current, prompt=prompt, evidence=evidence, clashes=clashes)[
+            "decision_check"
+        ]
+        assert {hit["decision_id"] for hit in new["contradictions"]} == clashes
+        assert new["coverage_receipt"] != found["decision_check"]["coverage_receipt"]
+        if text == PROSE_CHANGE:
+            rows = comparison_page(tree, current)["decision_check"]["comparison_coverage"]
+            [covered] = [row for row in rows if row.get("decision_id") == amendment]
+            assert covered["selected_by"] == "owner_supersession"
+            assert covered["comparison_revision"] == text_checks.comparison_revision(
+                tree.get(amendment)
+            )
+
     old = text_checks.work(tree, {"job_id": page["id"]}, AGENT, evidence, READS)["decision_check"]
     assert old["reason"] == "stale_decisions" and not old["coverage_current"]
 
@@ -1326,3 +1366,77 @@ async def test_a_long_owner_session_preserves_the_direct_match_and_early_correct
             [covered] = [row for row in rows if row.get("decision_id") == early]
             assert covered["comparison_revision"] == text_checks.comparison_revision(by_id[early])
             assert covered["selected_by"] == "owner_session"
+
+
+async def test_verified_replacements_exclude_scoped_exceptions_and_unreadable_history(reg):  # noqa: F811
+    original = await record(reg, FRESH.session, body="Allow manual sorting for standard reports.")
+    replacement = await record(reg, "replacement", body="Use a fixed sort order.")
+    assert reg.supersede(replacement, original, OWNER)["applied"]
+    sessions = frozenset({FRESH.session})
+    assert reg.text_check_replacements(OWNER.sub, READS, sessions, [replacement]) == {replacement}
+
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = ?, source_system = ? WHERE id = ?",
+        ("restricted", "example", original),
+    )
+    assert reg.text_check_replacements(OWNER.sub, READS, sessions, [replacement]) == set()
+    reg.db.execute(
+        "UPDATE registry_decisions SET corpus_id = '', source_system = '' WHERE id = ?",
+        (original,),
+    )
+    reg.db.execute(
+        "UPDATE registry_relationships SET status = 'kept_both', type = 'conflicts_with' "
+        "WHERE source_id = ? AND target_id = ? AND type = 'supersedes'",
+        (replacement, original),
+    )
+    assert reg.text_check_replacements(OWNER.sub, READS, sessions, [replacement]) == set()
+
+
+async def test_failed_replacement_lookup_leaves_the_comparison_incomplete(tree, monkeypatch):  # noqa: F811
+    original = await record(tree, FRESH.session, body=PROSE_RULE)
+    replacement = await record(tree, "replacement", body=AMENDMENT_RULE)
+    assert tree.supersede(replacement, original, OWNER)["applied"]
+
+    def unavailable(*_):
+        raise TimeoutError
+
+    monkeypatch.setattr(type(tree), "text_check_replacements", unavailable)
+    page = start_prose(tree, PROSE_CHANGE, FRESH)
+    result = finish(tree, page)["decision_check"]
+    assert result["checked"] == 1 and not result["complete"]
+    assert "replacement_lookup_failed" in result["reasons"]
+    assert result["area"]["status"] == "ran"
+    assert not result["contradictions"]
+
+
+async def test_a_shared_top_match_does_not_consume_the_recent_owner_turn(tree):  # noqa: F811
+    text = "Review quokka almanac formatting."
+    second = await record(
+        tree,
+        "different-session",
+        body=(
+            "The almanac formatting has its own production notes. " + "Print field labels. " * 400
+        ).strip(),
+    )
+    recent = await record(
+        tree,
+        "different-session",
+        body=("Order lamps for the archive. " + "Inspect cabinet hinges. " * 355).strip(),
+    )
+    top = await record(
+        tree,
+        "different-session",
+        body=(text + " " + "Use the equipment checklist. " * 275).strip(),
+    )
+    rows = tree.text_check_candidates(OWNER.sub, READS)
+    ranked = text_checks._selected_decisions(rows, text, set())
+    assert [row["id"] for row in ranked][:2] == [top, second]
+    room = reply_room(16_000)
+    page = start_prose(tree, text, FRESH, bytes_left=room)
+    prompt = assembled(tree, page, bytes_left=room)
+    assert list(shown(page, prompt)["decisions"]) == [top, recent]
+    finish(tree, page, prompt=prompt)
+    rows = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
+    assert any(
+        row.get("decision_id") == recent and row["selected_by"] == "recent_owner" for row in rows
+    )
