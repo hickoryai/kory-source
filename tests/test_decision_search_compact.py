@@ -588,6 +588,33 @@ def test_repository_context_walks_every_visible_match_within_the_wire_budget(
             assert row.get("shortened", False) is (detail == "full")
 
 
+@pytest.mark.parametrize("detail", ["short", "full"])
+def test_repository_context_continues_past_oversized_metadata(reg, client, monkeypatch, detail):
+    from mira.registry import mcp_limits
+
+    repo = "example/widgets"
+    path = "src/widgets.py"
+    ids = []
+    for number in range(2):
+        row = reg._blank("decision", HUMAN)
+        row.update(title=f"Widget policy {number}", repo=repo, wording_source="bot_steering")
+        reg._write(row, insert=True)
+        reg.link_anchor(row["id"], {"path": path}, HUMAN)
+        ids.append(row["id"])
+    reg.db.execute("UPDATE registry_decisions SET confidence = 0.9 WHERE id = ?", (ids[0],))
+    for number in range(40):
+        reg.link_anchor(ids[0], {"path": f"src/{number}/" + "widget/" * 35 + "part.py"}, HUMAN)
+
+    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, "10000")
+    args = {"repo": repo, "paths": [path], "detail": detail}
+    first = ok(client, "get_context", args)
+    assert first["items"] == [{"id": ids[0], "shortened": True}]
+    assert first["next_offset"] == 1
+    second = ok(client, "get_context", {**args, "offset": first["next_offset"]})
+    assert [row["id"] for row in second["items"]] == ids[1:]
+    assert "next_offset" not in second
+
+
 def test_a_free_text_question_gets_short_matches(reg, client):
     ids = corpus.seed(reg, fillers=20)
     answer = ok(client, "ask_source_question", {"question": "history imports never expire"})

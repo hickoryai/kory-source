@@ -594,7 +594,8 @@ TOOLS = [
         "ticket, records are short rows and only the newest comments come back, each "
         'cut; pass detail="full" for whole records and every comment. Repository '
         "context returns short rows or whole records with full detail. A full record "
-        "that exceeds the reply limit by itself can be marked shortened. When next_offset "
+        "that exceeds the reply limit by itself can be marked shortened. A record with "
+        "oversized metadata may contain only its ID and the shortened marker. When next_offset "
         "is present, pass it as offset with the same filters and detail to continue.",
         {
             "detail": _DETAIL,
@@ -1834,13 +1835,17 @@ async def _context_reply(
                 high = count - 1
         if fitted is None:
             first = {**payload, "items": items[:1]}
+            if len(items) > 1 or "next_offset" in payload:
+                first["next_offset"] = offset + 1
             if items and compact_results.wants_full(args):
                 short = compact_results.repository_context(first)
                 short["items"][0]["shortened"] = True
-                if len(items) > 1 or "next_offset" in payload:
-                    short["next_offset"] = offset + 1
                 if _reply_size(msg_id, short) <= limit:
                     fitted = short
+            if fitted is None and items:
+                identity = {**first, "items": [{"id": items[0]["id"], "shortened": True}]}
+                if _reply_size(msg_id, identity) <= limit:
+                    fitted = identity
             if fitted is None:
                 return _oversize_reply(msg_id, "get_context", _reply_size(msg_id, first), limit)
         payload = fitted
