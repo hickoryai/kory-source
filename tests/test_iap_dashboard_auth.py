@@ -39,12 +39,13 @@ LISTED = (
 )
 UNLISTED = "/projects/123456789/global/backendServices/333"
 EXTRA = "AUTH_IAP_EXTRA_AUDIENCES"
+DOMAINS = "AUTH_IAP_EXTRA_AUDIENCE_DOMAINS"
 CONFIG = {
     "AUTH_PROVIDER": "iap",
     "AUTH_IAP_AUDIENCE": AUDIENCE,
     "AUTH_ADMIN_EMAILS": "owner@example.com",
 }
-ENV = (*CONFIG, EXTRA, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
+ENV = (*CONFIG, EXTRA, DOMAINS, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
 HEADER = iap_auth.ASSERTION_HEADER
 OMIT = object()
 ADMIN_PASSWORD = secrets.token_urlsafe(16)
@@ -401,6 +402,12 @@ def test_prefixed_iap_sign_in_and_sign_out(iap_client, db, signing_key, monkeypa
         (EXTRA, f"{LISTED[0]} {LISTED[1]}"),
         (EXTRA, f"{LISTED[0]},*"),
         ("AUTH_IAP_ALLOWED_DOMAINS", "example.com"),
+        (DOMAINS, "*"),
+        (DOMAINS, "*.example.com"),
+        (DOMAINS, "example"),
+        (DOMAINS, "@example.com"),
+        (DOMAINS, "example.com other.example.org"),
+        (DOMAINS, "example.com,https://example.org"),
     ],
 )
 def test_incomplete_settings_fail_closed(db, iap_client, signing_key, monkeypatch, name, value):
@@ -414,16 +421,21 @@ def test_incomplete_settings_fail_closed(db, iap_client, signing_key, monkeypatc
 @pytest.fixture
 def listed_client(db, iap_client, monkeypatch):
     monkeypatch.setenv(EXTRA, f" {LISTED[0]} , {LISTED[1]},")
+    monkeypatch.setenv(DOMAINS, " Example.COM , example.org,")
     return make_client(db)
 
 
 @pytest.mark.parametrize("audience", [AUDIENCE, *LISTED])
 def test_own_and_listed_audiences_are_accepted(listed_client, signing_key, audience):
-    admin = me(listed_client, assertion(signing_key, aud=audience))
+    admin = me(listed_client, assertion(signing_key, aud=audience, hd="example.com"))
     assert admin.status_code == 200
     assert admin.json()["is_admin"] is True
     member = assertion(
-        signing_key, aud=audience, sub="accounts.google.com:1002", email="member@example.com"
+        signing_key,
+        aud=audience,
+        sub="accounts.google.com:1002",
+        email="member@example.com",
+        hd="example.com",
     )
     response = me(listed_client, member)
     assert response.status_code == 200
@@ -441,13 +453,87 @@ def test_own_and_listed_audiences_are_accepted(listed_client, signing_key, audie
     ],
 )
 def test_extra_audiences_relax_no_other_check(listed_client, signing_key, overrides):
-    assert me(listed_client, assertion(signing_key, **overrides)).status_code == 401
+    claims = {"hd": "example.com", **overrides}
+    assert me(listed_client, assertion(signing_key, **claims)).status_code == 401
 
 
 def test_listed_audience_keeps_signature_and_cross_site_checks(listed_client, db, signing_key):
-    assert me(listed_client, assertion(ec_key(), aud=LISTED[0])).status_code == 401
-    signed = {HEADER: assertion(signing_key, aud=LISTED[0])}
+    forged = assertion(ec_key(), aud=LISTED[0], hd="example.com")
+    assert me(listed_client, forged).status_code == 401
+    signed = {HEADER: assertion(signing_key, aud=LISTED[0], hd="example.com")}
     assert listed_client.post("/api/auth/logout", headers=signed).status_code == 403
+
+
+SERVICE_ACCOUNT = "dev-x-sa@example-project.iam.gserviceaccount.com"
+
+
+@pytest.mark.parametrize("audience", LISTED)
+@pytest.mark.parametrize(
+    ("email", "hosted_domain"),
+    [
+        (SERVICE_ACCOUNT, OMIT),
+        (SERVICE_ACCOUNT, "example.com"),
+        (SERVICE_ACCOUNT.upper(), "example.com"),
+        ("person@example.com", OMIT),
+        ("person@example.com", ""),
+        ("person@example.com", ["example.com"]),
+        ("person@example.com", "other.example.net"),
+        ("person@gmail.com", OMIT),
+        ("person@gmail.com", "example.com"),
+        ("person@sub.example.com", "example.com"),
+        ("person@example.com", "sub.example.com"),
+        ("person@notexample.com", "example.com"),
+        ("person@example.com.attacker.net", "example.com"),
+    ],
+)
+def test_listed_audiences_admit_only_listed_people(
+    listed_client, db, signing_key, audience, email, hosted_domain
+):
+    before = len(db.list_users())
+    token = assertion(signing_key, aud=audience, email=email, hd=hosted_domain)
+    response = me(listed_client, token)
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid IAP assertion"}
+    assert len(db.list_users()) == before
+
+
+def test_a_configured_service_account_domain_still_refuses_service_accounts(
+    listed_client, db, signing_key, monkeypatch
+):
+    domain = SERVICE_ACCOUNT.partition("@")[2]
+    monkeypatch.setenv(DOMAINS, domain)
+    client = make_client(db)
+    token = assertion(signing_key, aud=LISTED[0], email=SERVICE_ACCOUNT, hd=domain)
+    assert me(client, token).status_code == 401
+
+
+def test_listed_domains_match_without_case(listed_client, signing_key):
+    token = assertion(signing_key, aud=LISTED[0], email="Owner@EXAMPLE.com", hd="Example.Com")
+    assert me(listed_client, token).status_code == 200
+
+
+def test_an_audience_list_claim_is_not_the_own_audience(listed_client, signing_key):
+    token = assertion(signing_key, aud=[AUDIENCE, LISTED[0]], email=SERVICE_ACCOUNT)
+    assert me(listed_client, token).status_code == 401
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", " , "])
+def test_listed_audiences_without_domains_admit_nobody(
+    db, iap_client, signing_key, monkeypatch, value
+):
+    monkeypatch.setenv(EXTRA, LISTED[0])
+    if value is not None:
+        monkeypatch.setenv(DOMAINS, value)
+    client = make_client(db)
+    token = assertion(signing_key, aud=LISTED[0], hd="example.com")
+    assert me(client, token).status_code == 401
+    assert me(client, assertion(signing_key)).status_code == 200
+
+
+@pytest.mark.parametrize("email", [SERVICE_ACCOUNT, "person@gmail.com"])
+def test_the_own_audience_does_not_use_the_domain_list(listed_client, signing_key, email):
+    token = assertion(signing_key, sub="accounts.google.com:1003", email=email)
+    assert me(listed_client, token).status_code == 200
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", " , "])
