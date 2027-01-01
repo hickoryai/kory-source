@@ -2367,6 +2367,7 @@ def test_a_reported_judge_failure_ends_the_check_unchecked(env, text_registry):
         done = _work_text(client, tok, evidence, job, failed)["structuredContent"]
         late = _work_text(client, tok, evidence, job, [_answer_text(item, "dec_late")])
         # The finished check gives its result again. An answer after it changes nothing.
+        assert done["decision_check"]["checked_input"].pop("text") == _SUBMITTED_TEXT
         assert late["structuredContent"]["decision_check"] == done["decision_check"]
     # The submitted text and the prompt are not kept with the result.
     [[stored]] = text_registry.db.execute("SELECT payload FROM registry_text_checks")
@@ -2581,12 +2582,18 @@ def test_a_new_check_pages_its_result_within_mcp_limit(env, text_registry, monke
         args = {"job_id": page["id"]}
         page = call(client, "complete_text_decision_check", {**args, "answers": [answer]})
         assert page["contradictions_remaining"] > 0
-        hits = [hit["decision_id"] for hit in page["decision_check"]["contradictions"]]
-        while (offset := page["next_result_offset"]) is not None:
-            assert offset == len(hits)
+        hits = []
+        covered = []
+        while True:
+            check = page["decision_check"]
+            hits += [hit["decision_id"] for hit in check["contradictions"]]
+            covered += [row["decision_id"] for row in check["comparison_coverage"]]
+            if (offset := page["next_result_offset"]) is None:
+                break
+            assert offset == len(hits) + len(covered)
             page = call(client, "complete_text_decision_check", {**args, "result_offset": offset})
-            hits += [hit["decision_id"] for hit in page["decision_check"]["contradictions"]]
         assert hits == list(selected)
+        assert set(covered) == rules.keys() and len(covered) == len(rules)
 
 
 def test_text_too_large_for_one_prompt_says_so_and_judges_nothing(env, text_registry):

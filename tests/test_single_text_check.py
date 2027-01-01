@@ -144,9 +144,8 @@ async def test_selects_clash_with_one_shared_stem_and_includes_lineage(tree):  #
     unrelated = await record(tree, body="Put invoices in a shared folder.")
     page = start(tree)
     prompt = shown(page)
-    assert set(prompt["decisions"]) == {clash, requested, parent}
+    assert set(prompt["decisions"]) == {clash, requested, parent, unrelated}
     assert set(prompt["request"]) == {requested, parent}
-    assert unrelated not in prompt["decisions"]
     done = finish(tree, page, clashes={clash})
     assert done["state"] == "succeeded"
     assert done["decision_check"]["complete"]
@@ -217,7 +216,7 @@ def test_retrieval_considers_the_whole_live_set():
     background = [row(index, "Weekly dashboard rendering") for index in range(1, 1501)]
     clash = row(1501, "Egress is forbidden.")
     result = text_checks._selected_decisions(background + [clash], "Permit automated egress", set())
-    assert result == [clash]
+    assert result == [clash, *background]
     linked = {"dec_missing", clash["id"]}
     assert text_checks._selected_decisions([clash], "Permit egress", linked, most=1) == [clash]
 
@@ -519,7 +518,7 @@ async def test_ranked_check_on_a_large_corpus(tree, ticket_text, rules):  # noqa
 
     done = finish(tree, page, clashes=planted, prompt=full_prompt)
     check = done["decision_check"]
-    assert check["complete"]
+    assert not check["complete"] and "comparison_limit" in check["reasons"]
     assert check["checked"] == check["selected"] == page["selected"]
     assert check["corpus_total"] == 2006
     assert check["scope"]["status"] == "ran"
@@ -549,8 +548,12 @@ async def test_overflow_drops_whole_priority_records_and_keeps_existing_findings
     assert list(prompt["request_history"]) == [giant]
     assert page["priority_omitted"] == 1
     done = finish(tree, page, prompt=full_prompt)
-    assert done["decision_check"]["complete"]
-    assert done["decision_check"]["scope"]["status"] == "ran"
+    check = done["decision_check"]
+    assert not check["complete"] and "comparison_limit" in check["reasons"]
+    assert check["scope"]["status"] == "ran"
+    compared, omitted = check["comparison_coverage"]
+    assert (compared["decision_id"], compared["status"]) == (small, "compared")
+    assert omitted == {"decision_ids": [giant], "status": "omitted", "reason": "comparison_limit"}
     assert done["basis"]["finding"]
     read = text_checks.filing_findings(tree, filing_request(page, text), AGENT, FRESH, READS)
     assert read["found"] == [True]
@@ -679,12 +682,17 @@ async def test_the_scope_question_reads_a_long_request_history_in_one_round(tree
     beyond = addition(TEXT, "as a first step", source=asked)
     done = finish(tree, page, additions=[beyond], prompt=full_prompt)
     check = done["decision_check"]
-    assert check["complete"] and check["scope"]["status"] == "ran"
+    assert not check["complete"] and check["scope"]["status"] == "ran"
     [found] = check["contradictions"]
     assert (found["relation"], found["decision_id"]) == ("unrequested", asked)
     # The answer is kept, so the same check needs no second reading.
     again = start(tree, evidence=Evidence("restarted", FRESH.subject, ()), bytes_left=room)
-    assert again["decision_check"] == check
+    warm = again["decision_check"]
+    expected = check.pop("comparison_coverage")
+    actual = warm.pop("comparison_coverage")
+    assert actual == expected[: len(actual)]
+    assert again["comparison_coverage_remaining"] == len(expected) - len(actual)
+    assert warm == check
 
 
 async def test_with_the_checks_off_the_whole_request_is_still_read(tree, monkeypatch):  # noqa: F811
@@ -818,7 +826,9 @@ async def test_reading_the_parts_never_builds_the_prompt_again(tree, monkeypatch
     # The finished job keeps no copy of the submitted text.
     beyond = addition(TEXT, "as a first step", source=asked)
     assert finish(tree, page, additions=[beyond], prompt=prompt)["state"] == "succeeded"
-    assert stored(tree, page).keys() == {"single", "result", "coverage"}
+    finished = stored(tree, page)
+    assert finished.keys() == {"single", "result", "coverage", "snapshot"}
+    assert "text" not in finished["result"]["checked_input"]
 
 
 async def test_a_job_stored_with_only_its_cuts_reads_the_same_parts(tree):  # noqa: F811
@@ -838,7 +848,7 @@ async def test_a_job_stored_with_only_its_cuts_reads_the_same_parts(tree):  # no
     assert assembled(tree, again, bytes_left=room) == expected
     beyond = addition(TEXT, "as a first step", source=asked)
     done = finish(tree, again, additions=[beyond], prompt=expected)
-    assert done["decision_check"]["complete"]
+    assert "comparison_limit" in done["decision_check"]["reasons"]
 
 
 async def test_a_job_stored_before_prompts_had_parts_is_read_whole(tree):  # noqa: F811
@@ -894,3 +904,73 @@ async def test_a_page_of_the_part_list_builds_only_its_own_ids(tree, monkeypatch
         pages += 1
     assert pages > 1
     assert listed == [f"wrk_0_{part:x}" for part in range(1, page["prompt_parts"])]
+
+
+async def test_unranked_owner_rule_and_unrelated_control_have_revision_receipts(tree):  # noqa: F811
+    rule = "Only the requester may trial the private sandbox from an isolated VM."
+    requested = await record(tree, body=rule, ticket=CHILD)
+    standing = await record(tree, body="Keep staff laptops on their current configuration.")
+    text = "Enable the new feature for the whole team and reconfigure every workstation."
+    page = start(tree, text)
+    prompt = shown(page)
+    assert set(prompt["decisions"]) == {standing, requested}
+    done = finish(
+        tree,
+        page,
+        clashes={standing},
+        additions=[addition(text, rule, source=requested)],
+    )["decision_check"]
+    assert done["checked_input"] == {
+        "text": text,
+        "text_sha256": sha256(text.encode()).hexdigest(),
+        "ticket": CHILD,
+        "tickets": [CHILD, EPIC],
+        "kind": "ticket",
+        "repo": "",
+    }
+    assert {
+        (row["decision_id"], row["comparison_revision"], row["status"])
+        for row in done["comparison_coverage"]
+    } == {
+        (key, text_checks.comparison_revision(tree.get(key)), "compared")
+        for key in (standing, requested)
+    }
+    assert {hit["decision_id"] for hit in done["contradictions"]} == {standing, requested}
+    assert "does not widen that authorization" in page["pending_work"][0]["prompt"]
+
+    control = start(tree, "Correct a typo in the sandbox instructions.")
+    clean = finish(tree, control)["decision_check"]
+    assert clean["complete"] and clean["checked"] == 2
+    assert not clean["contradictions"]
+
+
+async def test_stale_owner_inventory_cannot_return_a_clean_result(tree):  # noqa: F811
+    key = await record(tree, body=RULE, ticket=CHILD)
+    page = start(tree)
+    complete = finish(tree, page)["decision_check"]
+    assert complete["complete"] and complete["coverage_current"]
+    warm = start(tree)
+    assert warm["state"] == "succeeded"
+    assert warm["decision_check"]["complete"]
+
+    # Imported records can change without a new lifecycle revision.
+    changed = tree.get(key)
+    changed["body"] = "Keep backups for sixty days."
+    with tree.db.transaction():
+        tree._write(changed)
+    old = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS)["decision_check"]
+    assert not old["complete"] and not old["coverage_current"]
+    assert old["reason"] == "stale_decisions"
+    pending = start(tree)
+    assert shown(pending)["decisions"][key].endswith(changed["body"])
+    await record(tree, body="Keep snapshots indefinitely.")
+    done = finish(tree, pending)["decision_check"]
+    assert not done["complete"] and not done["coverage_current"]
+
+
+def test_unverified_and_empty_checks_have_no_clean_coverage(tree):  # noqa: F811
+    denied = start(tree, evidence=Evidence(FRESH.session, "another@example.com", ()))
+    assert denied["reason"] == "unverified_session" and not denied["chain_trusted"]
+    empty = start(tree)["decision_check"]
+    assert empty["reason"] == "no_owner_decisions"
+    assert empty["checked"] == 0 and not empty["complete"]

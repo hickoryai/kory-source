@@ -251,8 +251,10 @@ _TEXT_CHECK = (
     "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
     "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
     "that limit and continue without an approval card. An unchanged check can reuse valid "
-    "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording "
-    "only in your answer to the prompt. Use decision IDs elsewhere."
+    "answers for 14 days. A check with omitted, unchecked or stale comparisons is not clean. "
+    "The result identifies the submitted text and ticket scope, and lists decision revisions "
+    "with their coverage status. Quote decision wording only in your answer to the prompt. "
+    "Use decision IDs elsewhere."
 )
 
 TOOLS = [
@@ -388,8 +390,9 @@ TOOLS = [
         "work_id and text. To read a part of the prompt, send an answers item with only its work_id. "
         "Read multiple parts in parallel and answer once using answer_work_id. Report an error "
         "only if you cannot judge. Requires the original registry caller and verified session. "
-        "Use result_offset for further pages of contradictions, agent_requirements, settled and "
-        "notes. A contradiction whose answer is set was already put to the person: it still holds "
+        "Use result_offset for further pages of contradictions, agent_requirements, settled, "
+        "notes and comparison_coverage. A contradiction whose answer is set was already put to "
+        "the person: it still holds "
         "the work, so change the text and do not ask again. If a result row comes as item_fragment, "
         "call again with the same result_offset and fragment_offset set to its next_offset until "
         "that is null, then join the text pieces in order before decoding the JSON. "

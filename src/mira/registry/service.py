@@ -4146,10 +4146,23 @@ class Registry:
         another. A statement imported from a session transcript is such a
         record too, stored under its speaker with no session of its own.
         """
+        where, params = self._text_check_owner(owner, access)
+        return self._select(f"{where} ORDER BY created_at, id", params)
+
+    def _text_check_owner(self, owner: str, access: AccessContext | None) -> tuple[str, tuple]:
         where, params = self._live_human_where(access)
-        return self._select(
-            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+        return (
+            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?)",
             (*params, owner, f"registry-actor:{owner}"),
+        )
+
+    def text_check_owner_stamp(self, owner: str, access: AccessContext) -> list[tuple]:
+        """An indexed reread of the visible owner's inventory, without reading the wording."""
+        where, params = self._text_check_owner(owner, access)
+        return self.db.execute(
+            "SELECT id, updated_at, decision_revision, status FROM registry_decisions "
+            f"WHERE {where} ORDER BY created_at, id",  # noqa: S608
+            params,
         )
 
     def ticket_lineage(self, ticket: str, access: AccessContext | None) -> tuple[list[str], str]:
