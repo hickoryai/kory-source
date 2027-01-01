@@ -352,8 +352,8 @@ def _failure(state: str, error: str, detail: str, retryable: bool) -> dict[str, 
 
 
 def _router_error(err: BaseException, requested: str) -> dict[str, Any]:
-    if isinstance(err, RouterError) and err.code == "TIMEOUT":
-        logger.info("local review call ended reason=%s", err.timeout_reason or "no_start")
+    if isinstance(err, RouterError) and err.timeout_reason:
+        logger.info("local review call ended reason=%s", err.timeout_reason)
     return {**classify_error(err), "requested_model": requested, "actual_model": "unknown"}
 
 

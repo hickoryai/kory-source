@@ -650,6 +650,22 @@ async def test_progress_extends_the_silence_window(
     assert payload["text"].count("streaming ") == 8
 
 
+async def test_handshake_timeout_does_not_log_review_silence(
+    stub_router: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    launcher = stub_router.parent / "bin" / "kory"
+    launcher.write_text(
+        launcher.read_text().replace("exec ", "STUB_ROUTER_HANG_INITIALIZE=1 exec ", 1)
+    )
+    monkeypatch.setattr(local_seat, "_HANDSHAKE_SECONDS", 0.1)
+    caplog.set_level("INFO", logger=local_seat.__name__)
+
+    status, payload = await LocalSeat().complete({"prompt": "[router: skill=review-pr]\nHANG"}, 30)
+    assert (status, payload["state"]) == (504, "timeout")
+    assert "initialize: timed out" in payload["detail"]
+    assert "local review call ended reason=" not in caplog.text
+
+
 async def test_a_conversation_keeps_one_process_until_closed(stub_router: Path) -> None:
     seat = LocalSeat()
     try:

@@ -79,6 +79,8 @@ def main():
         request_id = message.get("id")
         params = message.get("params") or {}
         if method == "initialize":
+            if os.environ.get("STUB_ROUTER_HANG_INITIALIZE"):
+                continue
             send({"jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": 1}})
         elif method == "session/new":
             if EARLY:
