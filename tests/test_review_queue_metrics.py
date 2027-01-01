@@ -205,6 +205,21 @@ def test_canceling_an_active_review_closes_its_attempt(
     assert (event["outcome"], event["run_seconds"]) == ("superseded", 30.0)
 
 
+def test_reactivated_head_excludes_the_time_it_spent_superseded(
+    store: AutoReviewStore, clock: list[float]
+) -> None:
+    old = _enqueue(store)
+    clock[0] += 10
+    _enqueue(store, head="b")
+    current = _claim(store)
+    assert store.get(old.id).state == "superseded"
+
+    clock[0] += 300
+    reactivated = store.advance(current.id, old.head_sha)
+    assert reactivated is not None
+    assert store.attempt_wait(reactivated.run_id) == 0
+
+
 def test_interruption_cap_logs_each_skipped_review_once(
     store: AutoReviewStore, clock: list[float], capsys: pytest.CaptureFixture[str]
 ) -> None:

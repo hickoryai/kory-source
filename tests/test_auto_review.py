@@ -3360,6 +3360,26 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def test_return_to_a_running_head_fences_older_supersession(db: AppDatabase) -> None:
+    store = _store(db)
+    old = _running(store)
+    _revive(store, sha=HEAD_NEXT)
+    new = _claim(store)
+    returned_at = time.time() + 1
+
+    # The replacement read GitHub just before the force push returned to the old SHA.
+    restored, inserted = _revive(store, previous=HEAD_NEXT, event_at=returned_at)
+    assert not inserted
+    assert restored.id == old.id
+    store.supersede_predecessors(new)
+    assert store.get(old.id).state == "running"
+
+    # A later push off the restored SHA clears the fence.
+    _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=returned_at + 1)
+    store.supersede_predecessors(new)
+    assert store.get(old.id).state == "superseded"
+
+
 @pytest.mark.parametrize("code", sorted(RETRYABLE_SKIP_CODES))
 def test_retryable_skip_is_revived(db: AppDatabase, code: str) -> None:
     store = _store(db)

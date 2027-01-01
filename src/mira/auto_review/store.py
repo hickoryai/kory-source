@@ -185,6 +185,11 @@ FINAL_REVIEW_POSTED_CODE = "final_review_posted"
 FINAL_REVIEW_POSTED_MESSAGE = "every posted review of this head is 5/5"
 NEWER_HEAD_CODE = "newer_head"
 
+
+def _restored_head_key(platform: str, owner: str, repo: str, number: int, role: str) -> str:
+    return f"auto_review:restored_head:{platform}:{owner}/{repo}#{number}:{role}"
+
+
 # Skip codes a later pull request event may retry. Each one is an outage, a
 # timeout or a race that can clear by itself, so a fresh request can succeed.
 # Every other code, such as ``write_blocked``, ``diff_unavailable``,
@@ -1409,6 +1414,13 @@ class AutoReviewStore:
 
         if not legacy_gate_request_id:
             inserted = insert_current()
+        restoration_key = _restored_head_key(platform, owner, repo, pr_number, role)
+        if previous_head_sha and event_at:
+            cur.execute("SELECT value FROM settings WHERE key = ?", (restoration_key,))
+            if restoration := cur.fetchone():
+                restored = json.loads(restoration[0])
+                if previous_head_sha == restored["head"] and event_at > restored["event_at"]:
+                    cur.execute("DELETE FROM settings WHERE key = ?", (restoration_key,))
         superseded_by_newer = False
         returned_to_head = False
         if not inserted and revive_unposted:
@@ -1492,6 +1504,19 @@ class AutoReviewStore:
                     head_sha,
                     role,
                 )
+        if returned_to_head and not inserted:
+            # Enqueue can deduplicate an already-running head that became current again.
+            # Keep that accepted transition even though no request row was replaced.
+            cur.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (
+                    restoration_key,
+                    json.dumps(
+                        {"head": head_sha, "former": previous_head_sha, "event_at": event_at}
+                    ),
+                ),
+            )
         if inserted:
             cur.execute(
                 "UPDATE auto_review_requests SET state = 'superseded', lease_owner = '', "  # noqa: S608
@@ -1601,10 +1626,11 @@ class AutoReviewStore:
         cur.execute(
             "INSERT INTO auto_review_attempts (run_id, request_id, requested_at, started_at) "
             "SELECT r.run_id, r.id, "
+            "CASE WHEN ? = 'superseded' THEN r.started_at ELSE "
             "COALESCE((SELECT MAX(a.ended_at) FROM auto_review_attempts a "
-            "WHERE a.request_id = r.id AND a.ended_at > 0), ?), r.started_at "
+            "WHERE a.request_id = r.id AND a.ended_at > 0), ?) END, r.started_at "
             "FROM auto_review_requests r WHERE r.id = ?",
-            (min(now, requested), prior.id),
+            (prior.state, min(now, requested), prior.id),
         )
 
     @staticmethod
@@ -2327,6 +2353,25 @@ class AutoReviewStore:
             state, run = self._lock_run(cur, current.id)
             if state != "running" or run != current.run_id:
                 return
+            cur.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (
+                    _restored_head_key(
+                        current.platform,
+                        current.owner,
+                        current.repo,
+                        current.pr_number,
+                        current.role,
+                    ),
+                ),
+            )
+            if restoration := cur.fetchone():
+                restored = json.loads(restoration[0])
+                if (
+                    restored["former"] == current.head_sha
+                    and restored["event_at"] > current.created_at
+                ):
+                    return
             where = (
                 "platform = ? AND owner = ? AND repo = ? AND pr_number = ? AND role = ? "
                 "AND created_at < ? AND state = 'running' AND posted_review_id = '' "
