@@ -14,6 +14,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **CI finishes sooner.** The test files are shared out by new timings, and each Python
+  version runs in six parts and each MySQL version in eight. Every test still runs on
+  every version.
 - **The decision check runs at the same time as the rest of a review.** It used to start
   after the other checks ended. Every check still runs in full, and the review still posts
   only when both parts are done. File history, searches and the files one step asks for are
