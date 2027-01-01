@@ -6,8 +6,8 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import screening, text_checks
-from mira.registry.decision_evidence import Evidence
+from mira.registry import Actor, screening, text_checks
+from mira.registry.decision_evidence import Event, Evidence
 from tests import registry_policy as rp
 from tests.screening_steps import LARGE, PROHIBITION, SMALL
 from tests.test_registry_text_check import (  # noqa: F401
@@ -1006,9 +1006,6 @@ async def test_a_named_file_brings_an_unranked_rule_into_a_full_prompt(
     ranked = text_checks._selected_decisions(candidates, text, set())
     assert [row["id"] for row in ranked].index(rule) > 100
     room = reply_room(16_000)
-    unanchored = start(tree, text, bytes_left=room)
-    assert rule not in shown(unanchored, assembled(tree, unanchored, bytes_left=room))["decisions"]
-
     tree.link_anchor(rule, {"repo": repo, "path": path}, OWNER, access=READS)
     page = start(tree, text, bytes_left=room)
     prompt = assembled(tree, page, bytes_left=room)
@@ -1028,8 +1025,13 @@ async def test_a_named_file_brings_an_unranked_rule_into_a_full_prompt(
         pytest.fail("reading coverage details must reuse the recorded observation")
 
     monkeypatch.setattr(text_checks, "_snapshot_reason", no_inventory_read)
+    [(deadline,)] = tree.db.execute(
+        "SELECT deadline_at FROM registry_text_checks WHERE id = ?", (page["id"],)
+    )
+    monkeypatch.setattr(text_checks.time, "time", lambda: deadline - 0.01)
     details = comparison_page(tree, page, bytes_left=room)
     assert details["next_coverage_offset"] is not None
+    monkeypatch.setattr(text_checks.time, "time", lambda: deadline + 0.01)
     omitted = 0
     while True:
         omitted += sum(
@@ -1043,7 +1045,13 @@ async def test_a_named_file_brings_an_unranked_rule_into_a_full_prompt(
     assert omitted == done["decision_check"]["coverage_receipt"]["omitted"]
 
 
-async def test_a_filing_answer_survives_an_unrelated_inventory_change(tree, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("changed_scope", ["repo", "lineage"])
+async def test_a_filing_answer_preserves_its_scope(tree, monkeypatch, changed_scope):  # noqa: F811
+    tree.db.execute(
+        "INSERT INTO registry_agent_sessions "
+        "(id, principal, principal_key, sub, actor_kind, repo) VALUES (?, ?, ?, ?, ?, ?)",
+        (FRESH.session, "p", "k", "s", "agent", "example/backups"),
+    )
     clash = await record(tree, body=RULE)
     await record(tree, body="Inspect backup retention.", ticket=CHILD)
     monkeypatch.setattr(text_checks.time, "time", lambda: 1000)
@@ -1057,5 +1065,165 @@ async def test_a_filing_answer_survives_an_unrelated_inventory_change(tree, monk
     args = filing_request(current)
     found = text_checks.filing_findings(tree, args, other, FRESH, READS)
     assert (found["found"], found["answered"]) == ([False], [True])
-    monkeypatch.setattr(text_checks, "_snapshot_reason", lambda *_: "revision_lookup_failed")
-    assert text_checks.filing_findings(tree, args, other, FRESH, READS) == found
+
+    def unavailable(*_):
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(text_checks, "_session_repository", unavailable)
+        assert text_checks.filing_findings(tree, args, other, FRESH, READS) == found
+
+    if changed_scope == "repo":
+        tree.db.execute(
+            "UPDATE registry_agent_sessions SET repo = ? WHERE id = ?",
+            ("example/reports", FRESH.session),
+        )
+    else:
+        tree.db.execute(
+            "UPDATE registry_work SET sync_status = 'pending_links' WHERE ticket = ?", (CHILD,)
+        )
+    rebound = text_checks.filing_findings(tree, args, other, FRESH, READS)
+    assert (rebound["found"], rebound["answered"]) == ([True], [False])
+
+
+PROSE_RULE = "Each localized edition keeps its own visual settings. Revisions must stay local."
+PROSE_CHANGE = (
+    "When an editor adjusts a language's colors, propagate the choice to all translations."
+)
+PROSE_CONTROL = "Correct a mislabeled color in one translation and leave the other editions alone."
+
+
+def seed_prose_distractors(registry, *, count=2000):
+    with registry.db.transaction():
+        for index in range(count):
+            registry.db.execute(
+                "INSERT INTO registry_decisions "
+                "(id, title, body, repo, author, author_kind, authority_tier, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'human', 'explicit_human', ?)",
+                (
+                    f"dec_{index:016x}",
+                    f"Editor color worksheet {index} for language training",
+                    "For the editor's color training, explain how translation exercises distinguish "
+                    "local revisions from workshop demonstrations. Include all worksheet choices.",
+                    "example/backups",
+                    OWNER.sub,
+                    index + 2,
+                ),
+            )
+
+
+async def unanchored_prose_rule(registry, *, from_session=False):
+    seed_prose_distractors(registry)
+    if not from_session:
+        key = await record(registry, "older-unrelated-session", body=PROSE_RULE)
+        return key, FRESH
+    event = Event("parent-owner-session", "owner-message", PROSE_RULE)
+    written = Evidence(event.session, OWNER.sub, (event,))
+    obj = await registry.put_object(
+        {
+            "title": PROSE_RULE,
+            "body": PROSE_RULE,
+            "repo": "example/backups",
+            "session": event.session,
+            "branch": "feature/edition-colors",
+            "quote": PROSE_RULE,
+            "source": f"session:{event.session}#{event.event}",
+        },
+        Actor("agent", "parent-agent", owner=OWNER.sub),
+        evidence=written,
+        access=READS,
+    )
+    key = obj["object"]["id"]
+    registry.db.execute(
+        "UPDATE registry_decisions SET decided_at = 1, created_at = 1 WHERE id = ?",
+        (key,),
+    )
+    return key, Evidence(FRESH.session, OWNER.sub, (event,))
+
+
+def start_prose(registry, text, evidence, *, bytes_left=None):
+    return text_checks.submit(
+        registry,
+        {"session": evidence.session, "text": text},
+        AGENT,
+        evidence,
+        READS,
+        bytes_left=bytes_left,
+    )
+
+
+@pytest.mark.parametrize("from_session,reason", [(True, "owner_session"), (False, "recent_owner")])
+async def test_unanchored_paraphrase_reaches_the_bounded_comparison(
+    tree,  # noqa: F811
+    from_session,
+    reason,
+):
+    key, evidence = await unanchored_prose_rule(tree, from_session=from_session)
+    rows = tree.text_check_candidates(OWNER.sub, READS)
+    ranked = text_checks._selected_decisions(rows, PROSE_CHANGE, set())
+    assert [row["id"] for row in ranked].index(key) > 100
+    if from_session:
+        assert tree.get(key)["created_at"] < min(
+            row["created_at"] for row in rows if row["id"] != key
+        )
+    assert not tree.anchors(key) and not tree.get(key)["ticket"]
+
+    room = reply_room(16_000)
+    for text, expected_clashes in ((PROSE_CHANGE, {key}), (PROSE_CONTROL, set())):
+        page = start_prose(tree, text, evidence, bytes_left=room)
+        prompt = assembled(tree, page, bytes_left=room)
+        sent = shown(page, prompt)
+        assert sent["text"] == text and key in sent["decisions"]
+        assert page["selected"] < page["corpus_total"] == 2001
+        done = finish(tree, page, prompt=prompt, evidence=evidence, clashes=expected_clashes)
+        check = done["decision_check"]
+        assert {finding["decision_id"] for finding in check["contradictions"]} == expected_clashes
+        assert not check["complete"] and check["scope"]["reason"] == "no_ticket"
+        rows = comparison_page(tree, page)["decision_check"]["comparison_coverage"]
+        [covered] = [row for row in rows if row.get("decision_id") == key]
+        assert (covered["status"], covered["selected_by"]) == ("compared", reason)
+
+
+async def test_an_unanchored_owner_amendment_invalidates_the_original_comparison(tree):  # noqa: F811
+    original, evidence = await unanchored_prose_rule(tree)
+    room = reply_room(16_000)
+    page = start_prose(tree, PROSE_CHANGE, evidence, bytes_left=room)
+    prompt = assembled(tree, page, bytes_left=room)
+    found = finish(tree, page, prompt=prompt, clashes={original})
+    assert found["decision_check"]["contradictions"][0]["decision_id"] == original
+    amendment = await record(
+        tree,
+        "later-owner-session",
+        body="Edits to palette choices may propagate to the other language editions.",
+    )
+    assert tree.supersede(amendment, original, OWNER)["applied"]
+    current = start_prose(tree, PROSE_CHANGE, evidence, bytes_left=room)
+    prompt = assembled(tree, current, bytes_left=room)
+    decisions = shown(current, prompt)["decisions"]
+    assert amendment in decisions and original not in decisions
+    new = finish(tree, current, prompt=prompt)["decision_check"]
+    assert not new["contradictions"]
+    assert new["coverage_receipt"] != found["decision_check"]["coverage_receipt"]
+    old = text_checks.work(tree, {"job_id": page["id"]}, AGENT, evidence, READS)["decision_check"]
+    assert old["reason"] == "stale_decisions" and not old["coverage_current"]
+
+
+def test_result_page_counts_after_a_stopping_fragment_and_across_lists():
+    rows = {
+        "contradictions": [{"action": "stop", "text": "x" * 4000}, {"action": "ask"}],
+        "agent_requirements": [{"id": "citation"}],
+        "notes": [{"id": "note"}],
+        "comparison_coverage": [{"id": "comparison"}],
+    }
+    room = reply_room(1200)
+    page = text_checks._result_page("txt_example", rows, 0, room)
+    assert page["stopping_contradictions_remaining"] == 1
+    assert page["next_result_offset"] == 0
+    while (part := page["item_fragment"]["next_offset"]) is not None:
+        page = text_checks._result_page("txt_example", rows, 0, room, fragment_offset=part)
+    assert page["stopping_contradictions_remaining"] == 0
+    assert page["contradictions_remaining"] == page["agent_requirements_remaining"] == 1
+    assert page["next_result_offset"] == 1
+    rest = text_checks._result_page("txt_example", rows, 1, room)
+    assert rest["decision_check"] == {**rows, "contradictions": rows["contradictions"][1:]}
+    assert rest["next_result_offset"] is None

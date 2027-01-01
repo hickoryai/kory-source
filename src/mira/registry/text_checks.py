@@ -23,14 +23,14 @@ import re
 import threading
 import time
 import uuid
-from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
-from functools import partial
+from functools import cache, partial
 from hashlib import sha256
-from itertools import islice, product, zip_longest
+from heapq import nlargest
+from itertools import accumulate, islice, product, zip_longest
 from time import monotonic
 from typing import Annotated, Literal
 
@@ -758,14 +758,38 @@ def _answered_filing_checks(reg, jobs, actor, person, evidence, access, now) -> 
         return {}
     slots = ", ".join("?" for _ in ids)
     answered = {}
+    snapshots = {}
     for job, raw in reg.db.execute(
         f"SELECT id, payload FROM registry_text_checks WHERE id IN ({slots}) "  # noqa: S608
         "AND principal = ? AND person = ? AND session = ? AND access_key = ? AND deadline_at > ?",
         (*ids, actor.sub, person, evidence.session, access.cache_key, now),
     ):
-        coverage = json.loads(raw).get("coverage") or {}
+        payload = json.loads(raw)
+        coverage = payload.get("coverage") or {}
         if coverage.get("answered_at"):
-            answered[job, coverage["scope"]] = _open_hashes(coverage), coverage["answered_at"]
+            key = (job, coverage["scope"])
+            answered[key] = _open_hashes(coverage), coverage["answered_at"]
+            if snapshot := payload.get("snapshot"):
+                snapshots[key] = snapshot
+    if not snapshots:
+        return answered
+    # An answer stays bound to the scope it covered. Unrelated owner edits and
+    # an unverified lookup leave the original finding hashes in force.
+    try:
+        with reg.work_reader(deadline=monotonic() + AREA_SECONDS) as reader:
+            home = ""
+            if any(snapshot["repo"] is not None for snapshot in snapshots.values()):
+                home = _repository(*_session_repository(reader, evidence.session))
+
+            @cache
+            def lineage(ticket: str) -> tuple[list[str], str]:
+                return reader.ticket_lineage(ticket, access)
+
+            for key, snapshot in snapshots.items():
+                if not _same_scope(snapshot, home, lineage):
+                    answered.pop(key)
+    except Exception as error:
+        logger.warning("A filing read could not verify the check scope: %s", type(error).__name__)
     return answered
 
 
@@ -822,6 +846,36 @@ def _selected_decisions(
     if most is None:
         ordered.update(dict.fromkeys(by_id))
     return [by_id[key] for key in islice((key for key in ordered if key in by_id), most)]
+
+
+def _decision_date(row: dict) -> tuple[float, str]:
+    return (row["decided_at"] or row["created_at"], row["id"])
+
+
+def _prose_candidates(
+    live: list[dict], evidence: Evidence, assigned: set[str]
+) -> tuple[list[dict], list[dict]]:
+    """Use owner provenance and recency without relying on the submission's words.
+
+    The verified chain supplies context for an older rule. A bounded selection of the
+    newest remaining owner rules also reaches the judge across unrelated sessions.
+    Both tiers are part of the existing prompt budget and carry no extra authority.
+    """
+    sessions = {evidence.session, *(event.session for event in evidence.events)}
+    contextual: list[dict] = []
+    remaining: list[dict] = []
+    for row in live:
+        if row["id"] in assigned:
+            continue
+        source_session = row["source_url"].removeprefix("session:").partition("#")[0]
+        from_session = row["session"] in sessions or (
+            row["source_url"].startswith("session:") and source_session in sessions
+        )
+        (contextual if from_session else remaining).append(row)
+    return (
+        sorted(contextual, key=_decision_date, reverse=True),
+        nlargest(MAX_CANDIDATES, remaining, key=_decision_date),
+    )
 
 
 def _note_coverage(reg: Registry, payload: dict) -> None:
@@ -1006,14 +1060,8 @@ def _area_decisions(
         areas: list[area_authors.Area] = []
         try:
             with reg.work_reader(deadline=started + AREA_SECONDS * _AREA_SEARCH_SHARE) as reader:
-                known = reader.db.execute(
-                    "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?",
-                    (session,),
-                )
-                home, platform = (
-                    str(part or "").strip().lower() for part in (known or [("", "")])[0]
-                )
-                written_in = _repository(home, platform) if home else ""
+                home, platform = _session_repository(reader, session)
+                written_in = _repository(home, platform)
                 for area in area_authors.of_text(
                     reader, text, people, access, earlier, home, platform, file_decisions
                 ):
@@ -1098,7 +1146,26 @@ def _area_row(
 
 def _repository(repo: str, platform: str | None) -> str:
     """The name of a repository. Two platforms can each have one with the same ``repo``."""
-    return f"{repo} on {platform}" if platform else repo
+    return f"{repo} on {platform}" if repo and platform else repo
+
+
+def _session_repository(reg: Registry, session: str) -> tuple[str, str]:
+    rows = reg.db.execute(
+        "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?", (session,)
+    )
+    repo, platform = (rows or [("", "")])[0]
+    return (str(repo or "").strip().lower(), str(platform or "").strip().lower())
+
+
+def _scope_ticket(snapshot: dict) -> str:
+    return "" if snapshot["lineage_reason"] == "no_owner_decisions" else snapshot["ticket"]
+
+
+def _same_scope(snapshot: dict, home: str, lineage: Callable[[str], tuple[list[str], str]]) -> bool:
+    if snapshot["repo"] is not None and snapshot["repo"] != home:
+        return False
+    ticket = _scope_ticket(snapshot)
+    return not ticket or lineage(ticket) == (snapshot["lineage"], snapshot["lineage_reason"])
 
 
 def _only_there(newer: dict, row: dict) -> bool:
@@ -1221,15 +1288,21 @@ def submit(
     # Preserve the existing citation, ticket and protected-area order ahead of this tier.
     anchored_ids = file_decisions.intersection(own) - priority if strict else set()
     anchored = [row for row in live if row["id"] in anchored_ids]
+    contextual, recent = (
+        _prose_candidates(live, evidence, priority | anchored_ids) if strict else ([], [])
+    )
+    prose = {
+        **{row["id"]: "owner_session" for row in contextual},
+        **{row["id"]: "recent_owner" for row in recent},
+    }
+    ordered_first = priority | anchored_ids | prose.keys()
 
     def candidates_in_order() -> list[dict]:
         ranked = _selected_decisions(live, text, linked, findings, most)
         first = [row for row in ranked if row["id"] in priority]
         others = sorted(area, key=lambda row: row["id"] not in priority)
-        rest = (
-            row for row in ranked if row["id"] not in priority and row["id"] not in anchored_ids
-        )
-        return [*first, *others, *anchored, *rest][:most]
+        rest = (row for row in ranked if row["id"] not in ordered_first)
+        return [*first, *others, *anchored, *contextual, *recent, *rest][:most]
 
     payload = {
         "single": True,
@@ -1284,6 +1357,7 @@ def submit(
             "scope": row["scope"],
             **({"repo": row["repo"]} if row["repo"] else {}),
             **({"other_author": True} if row["id"] not in own else {}),
+            **({"selected_by": prose[row["id"]]} if row["id"] in prose else {}),
         }
         for row in [*live, *area]
         if row["id"] in payload["decisions"]
@@ -2165,22 +2239,18 @@ def _snapshot_reason(
             owner_rows = reader.text_check_owner_stamp(person, access)
             if _digest(owner_rows) != snapshot["owner"]:
                 return "stale_decisions"
-            home = snapshot["repo"]
-            if home is not None:
-                rows = reader.db.execute(
-                    "SELECT repo, repo_platform FROM registry_agent_sessions WHERE id = ?",
-                    (snapshot["session"],),
-                )
-                repo, platform = (
-                    str(part or "").strip().lower() for part in (rows or [("", "")])[0]
-                )
-                if (_repository(repo, platform) if repo else "") != home:
-                    return "stale_scope"
-            ticket = snapshot["ticket"]
-            if ticket and snapshot["lineage_reason"] != "no_owner_decisions":
-                lineage, reason = reader.ticket_lineage(ticket, access)
-                if (lineage, reason) != (snapshot["lineage"], snapshot["lineage_reason"]):
-                    return "stale_scope"
+            home = ""
+            if snapshot["repo"] is not None:
+                home = _repository(*_session_repository(reader, snapshot["session"]))
+
+            @cache
+            def scope_lineage(ticket: str) -> tuple[list[str], str]:
+                return reader.ticket_lineage(ticket, access)
+
+            if not _same_scope(snapshot, home, scope_lineage):
+                return "stale_scope"
+            if ticket := _scope_ticket(snapshot):
+                lineage, reason = scope_lineage(ticket)
                 if not reason:
                     linked = reader.decisions_of_tickets(lineage)
                     if linked.intersection(row[0] for row in owner_rows) != set(
@@ -2384,7 +2454,7 @@ def work(
             result = payload.get("result", {})
             if "coverage_receipt" not in result:
                 raise RegistryError("no finished comparison coverage receipt")
-            return _comparison_page(
+            page = _comparison_page(
                 job_id,
                 result,
                 payload["snapshot"],
@@ -2393,6 +2463,8 @@ def work(
                 fragment_offset,
                 bytes_left,
             )
+            reg.db.execute(renew, (renewed, job_id))
+            return page
         if "result" in payload:
             # Another check can have found something since the result was stored.
             basis = _basis(reg, payload.get("coverage"))
@@ -2878,6 +2950,12 @@ def _result_page(
         names.append("comparison_coverage")
     lists = {name: result.get(name, []) for name in names}
     hits = [(name, row) for name, rows in lists.items() for row in rows]
+    ends = dict(zip(lists, accumulate(len(rows) for rows in lists.values()), strict=True))
+    stops = list(
+        accumulate(
+            (row.get("action", "stop") == "stop" for row in lists["contradictions"]), initial=0
+        )
+    )
     room = _reply_room(bytes_left)
     more: dict = {}
     if offset and offset >= len(hits):
@@ -2886,11 +2964,8 @@ def _result_page(
     def render(rows: list[dict], omitted: int) -> dict:
         end = len(hits) - omitted
         shown = [name for name, _ in hits[end - len(rows) : end]]
-        left = Counter(name for name, _ in hits[end:])
-        stopping = sum(
-            name == "contradictions" and row.get("action", "stop") == "stop"
-            for name, row in hits[end:]
-        )
+        left = {name: min(len(group), max(0, ends[name] - end)) for name, group in lists.items()}
+        stopping = stops[-1] - stops[min(end, len(stops) - 1)]
         return {
             "id": job_id,
             "state": "succeeded",
