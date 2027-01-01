@@ -739,7 +739,10 @@ async def execute_request(
                     fallback_reason = ""
                     try:
                         delta = await reader.incremental(
-                            meta, snapshot.meta.head_sha, paths=latest.changed_paths
+                            meta,
+                            snapshot.meta.head_sha,
+                            paths=latest.changed_paths,
+                            previous_paths=snapshot.changed_paths,
                         )
                         carried = carry_findings(
                             without_decision_pass(result),

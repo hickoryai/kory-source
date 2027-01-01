@@ -264,7 +264,12 @@ class SnapshotReader:
         )
 
     async def incremental(
-        self, meta: PullMeta, previous_sha: str, *, paths: Collection[str]
+        self,
+        meta: PullMeta,
+        previous_sha: str,
+        *,
+        paths: Collection[str],
+        previous_paths: Collection[str] = (),
     ) -> FrozenSnapshot:
         """Compare the exact head trees, including across a rewrite of the branch."""
         try:
@@ -292,6 +297,7 @@ class SnapshotReader:
                     previous_sha,
                     meta.head_sha,
                     paths,
+                    previous_paths=previous_paths,
                 )
         except GitDeltaError as exc:
             raise SnapshotError(

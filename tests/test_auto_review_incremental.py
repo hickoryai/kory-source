@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -306,8 +307,9 @@ async def test_push_during_review_posts_once_on_latest(store, push_count, rewrit
     reader.get_pull = AsyncMock(side_effect=lambda _number: frozen(current).meta)
     reader.freeze = AsyncMock(side_effect=lambda meta: frozen(meta.head_sha))
 
-    async def delta(meta, previous, *, paths):
+    async def delta(meta, previous, *, paths, previous_paths):
         assert paths == ["a.py"]
+        assert previous_paths == ["a.py"]
         assert previous == HEADS[0]
         if rewrite:
             raise SnapshotError("rewritten_history/git_object_http_404", "cannot compare commits")
@@ -467,6 +469,78 @@ async def test_recovers_exact_delta(caplog, comparison, expected_reason):
         ("blobs", new_blob),
     ]
     assert f"exact Git comparison recovered reason={expected_reason}" in caplog.text
+
+
+async def test_recovered_patch_carries_findings_in_repeated_lines():
+    old = b"repeated\n" * 250
+    hunks = await git_delta._git_hunks(old, b"new\n" + old)
+    assert [line for line in hunks.splitlines() if line.startswith(("+", "-"))] == ["+new"]
+    patch = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n" + hunks
+    carried = carry_findings(ReviewResult(comments=[finding("keep", 125)]), patch, {"a.py"})
+    assert [comment.line for comment in carried.comments] == [126]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_recovered_rename_keeps_a_finding_on_its_new_path(ambiguous):
+    previous, head, blob, _ = HEADS
+
+    def respond(request):
+        if "/compare/" in request.url.path:
+            return Response(200, json={"merge_base_commit": {"sha": BASE}, "files": []})
+        assert "/trees/" in request.url.path
+        names = ["a.py"] if request.url.path.endswith(previous) else ["b.py"]
+        if ambiguous and names == ["b.py"]:
+            names.append("c.py")
+        return Response(
+            200, json={"tree": [{"path": path, "mode": "100644", "sha": blob} for path in names]}
+        )
+
+    reader = SnapshotReader(
+        "example", "project", AsyncMock(return_value="test-token"), transport=MockTransport(respond)
+    )
+    if ambiguous:
+        with pytest.raises(SnapshotError) as exc:
+            await reader.incremental(
+                frozen(head).meta, previous, paths=["b.py", "c.py"], previous_paths=["a.py"]
+            )
+        assert exc.value.code == "rewritten_history/git_rename_unresolved"
+        return
+    delta = await reader.incremental(
+        frozen(head).meta, previous, paths=["b.py"], previous_paths=["a.py"]
+    )
+    carried = carry_findings(
+        ReviewResult(comments=[finding("keep", 12)]), delta.diff_text, {"b.py"}
+    )
+    assert [(comment.path, comment.line) for comment in carried.comments] == [("b.py", 12)]
+
+
+async def test_timed_out_patch_worker_is_reaped(monkeypatch):
+    create_process = asyncio.create_subprocess_exec
+    started = asyncio.Event()
+    deadline_ready = asyncio.get_running_loop().create_future()
+    workers = []
+
+    async def slow_process(*args, **kwargs):
+        proc = await create_process(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
+        workers.append(proc)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(git_delta.asyncio, "create_subprocess_exec", slow_process)
+
+    async def compare():
+        async with asyncio.timeout(None) as deadline:
+            deadline_ready.set_result(deadline)
+            await git_delta._git_hunks(b"old\n", b"new\n")
+
+    task = asyncio.create_task(compare())
+    deadline = await deadline_ready
+    await asyncio.wait_for(started.wait(), 5)
+    assert not task.done()
+    deadline.reschedule(asyncio.get_running_loop().time())
+    with pytest.raises(TimeoutError):
+        await task
+    assert workers[0].returncode is not None
 
 
 @pytest.mark.parametrize(
