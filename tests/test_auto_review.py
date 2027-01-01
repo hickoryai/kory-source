@@ -3360,19 +3360,24 @@ def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def test_return_to_a_running_head_fences_older_supersession(db: AppDatabase) -> None:
+@pytest.mark.parametrize("three_heads", [False, True], ids=["two-heads", "three-heads"])
+def test_return_to_a_running_head_fences_older_supersession(
+    db: AppDatabase, three_heads: bool
+) -> None:
     store = _store(db)
     old = _running(store)
-    _revive(store, sha=HEAD_NEXT)
-    new = _claim(store)
+    new = _running(store, sha=HEAD_NEXT)
+    latest = _running(store, sha="d" * 40) if three_heads else new
     returned_at = time.time() + 1
 
-    # The replacement read GitHub just before the force push returned to the old SHA.
-    restored, inserted = _revive(store, previous=HEAD_NEXT, event_at=returned_at)
+    # Both replacements read GitHub while they were current, before the force push.
+    restored, inserted = _revive(store, previous=latest.head_sha, event_at=returned_at)
     assert not inserted
     assert restored.id == old.id
+    store.supersede_predecessors(latest)
+    assert store.get(old.id) == old
     store.supersede_predecessors(new)
-    assert store.get(old.id).state == "running"
+    assert store.get(old.id) == old
 
     # A later push off the restored SHA clears the fence.
     _revive(store, sha=HEAD_NEXT, previous=HEAD, event_at=returned_at + 1)
