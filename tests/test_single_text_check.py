@@ -7,8 +7,8 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import Actor, screening, search_words, text_checks
-from mira.registry.db import RegistryDB
+from mira.registry import Actor, area_authors, screening, search_rank, search_words, text_checks
+from mira.registry.db import DecisionSearchTimeout, RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.service import Registry
 from tests import registry_policy as rp
@@ -1352,7 +1352,7 @@ async def test_scoped_goal_uses_shared_prefix_without_displacing_a_rule(
     text = spec["zero"]
 
     with monkeypatch.context() as patch:
-        patch.setattr(text_checks, "_pack_goal_match", lambda *args: None)
+        patch.setattr(text_checks, "_pack_spare", lambda *args: None)
         page = start(tree, text, bytes_left=room)
         baseline = shown(page, assembled(tree, page, bytes_left=room))
         before = stored(tree, page)
@@ -1418,9 +1418,7 @@ async def test_goal_prompt_preserves_literal_prefixes_aliases_and_dates(tree):  
     # Exercise the wire format in isolation. Use an unselected candidate for the extra entry.
     other = await record(tree, body="Check the receipts for this quarter.")
     extra = tree.get(other)
-    augmented, packed = text_checks._pack_goal_match(
-        page["id"], payload, extra, room, page["revision"]
-    )
+    augmented, packed = text_checks._pack_spare(page["id"], payload, extra, room, page["revision"])
     assert room(packed) >= 0
     sent = shown(packed, "".join(augmented["prompt_slices"]))
     assert sent["decisions"][canonical] == text
@@ -1434,7 +1432,7 @@ async def test_goal_prompt_preserves_literal_prefixes_aliases_and_dates(tree):  
     assert augmented["batches"][0][canonical] == "[decision] " + text
     assert augmented["same"] == payload["same"]
     mixed = {**extra, "kind": "work"}
-    assert text_checks._pack_goal_match(page["id"], payload, mixed, room, page["revision"]) is None
+    assert text_checks._pack_spare(page["id"], payload, mixed, room, page["revision"]) is None
 
 
 @pytest.mark.parametrize("theme", OLDER_UNLINKED_CASES)
@@ -1880,7 +1878,7 @@ async def test_a_rare_topic_is_found_in_another_form(tree, said, ruled):  # noqa
     target = await seed_older_unlinked_case(tree, {**spec, "rule": rule})
     text = spec["proposal"].replace("sandbox", said)
     page = start_prose(tree, text, FRESH, bytes_left=reply_room(16_000))
-    assert selected_by(tree, page).get(target) == "indexed_rare_word"
+    assert selected_by(tree, page).get(target) == "indexed_word_form"
 
 
 # Too long for the space that the ordinary pack leaves, and short enough for the goal match.
@@ -1970,3 +1968,88 @@ async def test_a_verdict_on_the_goal_match_is_kept_and_read_back(tree):  # noqa:
     assert {hit["decision_id"] for hit in done["contradictions"]} == {rule}
     again = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS)["decision_check"]
     assert {hit["decision_id"] for hit in again["contradictions"]} == {rule}
+
+
+async def test_a_request_lookup_out_of_time_leaves_the_area_search_complete(tree, monkeypatch):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+
+    def late(*_):
+        raise DecisionSearchTimeout()
+
+    monkeypatch.setattr(area_authors, "sparse_uses", late)
+    page = start(tree, GOAL_TEXT, bytes_left=reply_room(16_000))
+    payload = stored(tree, page)
+    assert payload["area"]["status"] == "ran"
+    assert rule in payload["comparison_omitted"]
+
+
+async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(tree):  # noqa: F811
+    spec = OLDER_UNLINKED_CASES["private_trial"]
+    rule = spec["rule"].replace("sandbox", "string")
+    noise = f"{spec['noise_body']} Keep the strict structure."
+    target = await seed_older_unlinked_case(tree, {**spec, "rule": rule, "noise_body": noise})
+    text = spec["proposal"].replace("sandbox", "string")
+    page = start_prose(tree, text, FRESH, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(target) == "indexed_rare_word"
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [
+        ("policy", "policies"),
+        ("rotate", "rotated", "rotating"),
+        ("cache", "caches", "caching"),
+        ("workstation", "workstations"),
+    ],
+)
+def test_forms_of_one_word_are_the_same(forms):
+    assert len({search_rank.same_form(word) for word in forms}) == 1
+
+
+def test_stems_match_every_word_that_starts_with_them():
+    terms = ["plan", "pla", "work", "plan", "polic"]
+    words = ["plan", "planet", "pl", "workstation", "policy", "other"]
+    for word in words:
+        expected = sum(1 << i for i, term in enumerate(terms) if word.startswith(term))
+        assert search_rank.Stems(terms).held([word]) == expected
+
+
+async def test_both_word_searches_cover_the_same_repositories(tree):  # noqa: F811
+    places = [("org", "example/other"), ("repo", "example/other"), ("repo", "example/backups")]
+    places += [("repo", ""), ("org", "")]
+    for number, (scope, repo) in enumerate(places):
+        seed_owner_rows(
+            tree, ["Park the zephyr cart."], prefix=f"dec_{number:x}", scope=scope, repo=repo
+        )
+    for home in ("example/backups", "example/unknown", ""):
+        about = area_authors._About("Park it.", home, "")
+        scope = area_authors._word_scope(tree, frozenset({OWNER.sub}), READS, about)
+        plan = area_authors._uses(tree, {"zephyr"}, scope)
+        request = area_authors.sparse_uses(tree, {"zephyr"}, scope)
+        assert set(plan["zephyr"]) == set(request["zephyr"]) == set(scope.live)
+        assert len(scope.live) == {"example/backups": 4, "example/unknown": 3, "": 5}[home]
+
+
+@pytest.mark.parametrize("text", [f"{GOAL_TEXT} Oil the zephyr.", "Do it."])
+async def test_a_request_word_counts_by_its_exact_form_whatever_the_plan_says(tree, text):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [f"{GOAL_NOISE} List zephyrs."] * 400)
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    page = start(tree, text, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) == "indexed_owner_goal"
+
+
+@pytest.mark.parametrize("place", ["late_record", "late_words"])
+async def test_the_request_lookup_reads_the_start_of_eight_records(tree, place):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    if place == "late_words":
+        await record(tree, body=f"{'Sweep it. ' * 110} Evaluate the zephyr.", ticket=EPIC)
+    else:
+        for number in range(8):
+            await record(tree, body=f"Sweep floor {number}.", ticket=CHILD)
+        await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    page = start(tree, GOAL_TEXT, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) != "indexed_owner_goal"
