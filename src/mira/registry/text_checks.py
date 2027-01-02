@@ -23,7 +23,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -872,7 +872,8 @@ def _prose_candidates(
 
     The verified chain supplies context for an older rule. Active corrections and
     confirmed exceptions in that chain precede routine updates. Live replacements
-    retain the older instructions' context even across sessions. The ordering
+    retain the older instructions' context even across sessions, and take their
+    place among those corrections by date. The ordering
     leaves the replacement's authority and scope as recorded.
     """
     contextual: list[dict] = []
@@ -886,7 +887,6 @@ def _prose_candidates(
         sorted(
             contextual,
             key=lambda row: (
-                row["id"] in replacements,
                 row["active_amendment"],
                 _decision_date(row),
             ),
@@ -896,23 +896,84 @@ def _prose_candidates(
     )
 
 
-def _indexed_owner_candidates(
-    live: list[dict], clues: dict[str, list[tuple[int, str]]]
-) -> list[dict]:
-    """Prefer sparse indexed evidence confirmed by the current record's wording."""
-    scored: list[tuple[int, int, str]] = []
-    by_id = {row["id"]: row for row in live if row["id"] in clues}
-    for key, row in by_id.items():
-        current = search_rank.words(
-            " ".join(
-                row[field] or ""
-                for field in ("title", "summary", "body", "plain_title", "plain_summary")
+class _Clues:
+    """Sparse words that the text or its request shares with the owner's decisions.
+
+    Investigation accepts a lone rare word. This keeps such clues beside the aggregate
+    ranking, from the postings that the area search has read anyway.
+    """
+
+    def __init__(self, own: list[dict]):
+        self._words = {
+            row["id"]: search_rank.words(
+                " ".join(
+                    row[field] or ""
+                    for field in ("title", "summary", "body", "plain_title", "plain_summary")
+                )
             )
-        )
-        frequencies = [frequency for frequency, word in clues[key] if word in current]
-        if frequencies:
-            scored.append((min(frequencies), -len(frequencies), key))
-    return [by_id[key] for _, _, key in nsmallest(MAX_CANDIDATES, scored)]
+            for row in own
+        }
+        self._rows = {row["id"]: row for row in own}
+        self._read: list[tuple[dict[str, list[str]], Collection[str], bool]] = []
+
+    def request_words(self, text: str) -> frozenset[str]:
+        """The words of ``text`` that can be a clue to one of these decisions."""
+        known = set().union(*self._words.values())
+        return frozenset(w for w in _index_words(_words(text)) if w in known and _is_clue(w))
+
+    def note(self, uses: dict[str, list[str]], scope: Collection[str], request: bool) -> None:
+        """Keep what the area search read. It runs on that search's thread."""
+        self._read.append((uses, scope, request))
+
+    def candidates(self, *, request: bool) -> list[dict]:
+        """The owner's decisions with the rarest clues first, from the text or its request."""
+        found: dict[str, list[int]] = {}
+        for uses, scope, requested in list(self._read):
+            if requested != request:
+                continue
+            limit = search_rank.rare_document_limit(len(scope))
+            counted = self._exact(uses) if request else self._stems(uses, scope, limit)
+            for ids, own in counted:
+                if len(ids) <= limit:
+                    for key in own:
+                        found.setdefault(key, []).append(len(ids))
+        scored = ((min(counts), -len(counts), key) for key, counts in found.items())
+        return [self._rows[key] for _, _, key in nsmallest(MAX_CANDIDATES, scored)]
+
+    def _exact(self, uses: dict[str, list[str]]) -> Iterator[tuple[Collection[str], list[str]]]:
+        for word, ids in uses.items():
+            yield ids, [key for key in ids if word in self._words.get(key, ())]
+
+    def _stems(
+        self, uses: dict[str, list[str]], scope: Collection[str], limit: int
+    ) -> Iterator[tuple[Collection[str], list[str]]]:
+        """Count every form of a word together, as ``search_rank`` does.
+
+        The index was read for the forms in the text alone. The owner's records supply
+        the other forms without another search.
+        """
+        forms: dict[str, set[str]] = {}
+        for word, ids in uses.items():
+            if _is_clue(word):
+                forms.setdefault(search_rank.stem(word), set()).update(ids)
+        # A form that is common by itself needs no count of the others.
+        forms = {term: ids for term, ids in forms.items() if len(ids) <= limit}
+        stems = search_rank.Stems(list(forms))
+        own: dict[int, list[str]] = {}
+        for key, words in self._words.items():
+            if key in scope and (held := stems.held(words)):
+                own.setdefault(held, []).append(key)
+        for i, indexed in enumerate(forms.values()):
+            keys = [key for held, same in own.items() if held >> i & 1 for key in same]
+            yield indexed.union(keys), keys
+
+
+def _is_clue(word: str) -> bool:
+    return (
+        word not in search_rank.STOPWORDS
+        and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
+        and word not in ("no", "not", "never")
+    )
 
 
 def _note_coverage(reg: Registry, payload: dict) -> None:
@@ -1296,37 +1357,16 @@ def submit(
         return reader.text_check_replacements(person, access, sessions, amendments)
 
     own = {row["id"] for row in owned}
-    word_clues: dict[str, list[tuple[int, str]]] = {}
-    goal_clues: dict[str, list[tuple[int, str]]] = {}
+    clues = _Clues(owned if strict else [])
     request, tickets, scope = (
         _owner_request(reg, ticket.strip(), owned, access)
         if owned
         else ([], [], "no_owner_decisions")
     )
-    goal_words = frozenset()
+    goal_words: frozenset[str] = frozenset()
     if strict and not scope:
         excerpts = " ".join(entry["text"][:1024] for entry in request[:8])
-        goal_words = frozenset(_index_words(_words(excerpts))) - search_rank.STOPWORDS
-
-    def indexed_words(uses: dict[str, list[str]], total: int, goal: frozenset[str]) -> None:
-        # Investigation accepts a lone rare word. Reuse the area search's
-        # readable postings to keep those clues beside the aggregate ranking.
-        limit = search_rank.rare_document_limit(total)
-        hits: dict[str, list[tuple[int, str]]] = {}
-        context: dict[str, list[tuple[int, str]]] = {}
-        for word, ids in uses.items():
-            if (
-                len(ids) <= limit
-                and word not in search_rank.STOPWORDS
-                and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
-                and word not in ("no", "not", "never")
-            ):
-                clues = context if word in goal else hits
-                for key in ids:
-                    if key in own:
-                        clues.setdefault(key, []).append((len(ids), word))
-        word_clues.update(hits)
-        goal_clues.update(context)
+        goal_words = clues.request_words(excerpts)
 
     area, area_finished, standing, repo, file_decisions, replacements = _area_decisions(
         reg,
@@ -1336,7 +1376,7 @@ def submit(
         found_on.values(),
         evidence.session,
         replacement_lookup if amendments else None,
-        indexed_words if strict and own else None,
+        clues.note if strict and own else None,
         goal_words,
     )
     replacement_lookup_failed = replacements is None
@@ -1395,7 +1435,7 @@ def submit(
         if strict
         else ([], [])
     )
-    indexed = _indexed_owner_candidates(live, word_clues.copy())
+    indexed = clues.candidates(request=False)
     prose: dict[str, str] = {}
 
     def candidates_in_order() -> list[dict]:
@@ -1474,15 +1514,11 @@ def submit(
         bytes_left,
         revision,
     )
-    if page is not None and area_finished and not replacement_lookup_failed and goal_clues:
+    if page is not None and area_finished and not replacement_lookup_failed and goal_words:
         existing = priority | anchored_ids | payload["decisions"].keys()
         existing.update(row["id"] for row in [*indexed, *contextual, *recent])
         candidate = next(
-            (
-                row
-                for row in _indexed_owner_candidates(live, goal_clues)
-                if row["id"] not in existing
-            ),
+            (row for row in clues.candidates(request=True) if row["id"] not in existing),
             None,
         )
         if candidate is not None and (

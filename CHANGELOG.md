@@ -14,6 +14,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A decision check finds more of the rules that matter to a plan.** A rare word now counts
+  in all its forms, so "sandboxes" finds a rule about a "sandbox". Every word of the
+  ticket's request is looked up, however long the request or the plan is. Corrections from
+  this session and from other sessions are compared newest first.
+
 - **A listed IAP audience admits only people from listed domains.** Set
   `AUTH_IAP_EXTRA_AUDIENCE_DOMAINS` to the Workspace domains of your people. A
   deployment that lists `AUTH_IAP_EXTRA_AUDIENCES` without it now refuses every

@@ -13,7 +13,7 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -216,10 +216,11 @@ class _About:
 
 # How many words of a text are read at once.
 _WORD_BATCH = 50
-# Only collect extra request clues that have at most this many index postings.
+# Only collect extra request clues that at most this many readable decisions use.
 _GOAL_POSTINGS = 8
-_GOAL_WORDS = 24
-_IndexedWords = Callable[[dict[str, list[str]], int, frozenset[str]], None]
+# Receives each word's readable decisions, and every decision that the search covers.
+# The flag marks the words of the request.
+_IndexedWords = Callable[[dict[str, list[str]], Collection[str], bool], None]
 # A paragraph, or one item of a list.
 _PASSAGE = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])")
 # A file with its folder. A bare name such as README.md says nothing about the repository.
@@ -247,8 +248,8 @@ def of_text(
     topics, so its writer can be an author of one area only. A search past its reader's
     deadline ends with an error, after the areas that were complete by then. If supplied,
     ``file_decisions`` collects matching file anchors, including the caller's own records.
-    ``indexed_words`` can consume the postings and their scope size. It also receives the
-    sparse ``goal_words`` that were looked up alongside the proposal's words.
+    ``indexed_words`` can consume the postings of the text's words. After the last area it
+    also receives the sparse ones among ``goal_words``.
     """
     with _history_until(reg.db.search_deadline) as history:
         about = _About(text, home.strip().lower(), platform.strip().lower())
@@ -383,10 +384,10 @@ def _matches(
     """
     words = [set(_index_words(_words(passage))) for passage in passages]
     proposal_words = set().union(*words)
-    # Reuse spare room in the usual word batch. Goal clues never affect area rank.
-    room = min(_GOAL_WORDS, max(0, _WORD_BATCH - len(proposal_words)))
-    extra = frozenset(sorted(goal_words - proposal_words)[:room]) if proposal_words else frozenset()
-    uses = _uses(reg, proposal_words, people, access, about, indexed_words, extra)
+    scope = _word_scope(reg, people, access, about)
+    uses = _uses(reg, proposal_words, scope)
+    if indexed_words is not None:
+        indexed_words({word: uses.get(word, []) for word in proposal_words}, scope.live, False)
     ranks = []
     for each, known in zip(words, tied, strict=True):
         shared = Counter(i for word in each & uses.keys() for i in uses[word])
@@ -406,6 +407,9 @@ def _matches(
             shown = reader.words(dict.fromkeys(i for rank in left.values() for i in rank.next()))
             for rank in left.values():
                 rank.take(shown)
+    # Last, so that a long request never takes time from the areas above.
+    if indexed_words is not None and proposal_words and (extra := goal_words - proposal_words):
+        indexed_words(_sparse_uses(reg, extra, scope), scope.live, True)
 
 
 class _Rank:
@@ -444,20 +448,27 @@ class _Rank:
         return [i for _, i in self.found[:MAX_CANDIDATES]]
 
 
-def _uses(
-    reg: Registry,
-    words: set[str],
-    people: frozenset[str],
-    access: AccessContext,
-    about: _About,
-    indexed_words: _IndexedWords | None = None,
-    goal_words: frozenset[str] = frozenset(),
-) -> dict[str, list[str]]:
-    """The decisions that use each of ``words``.
+_IN_REPO = "(LOWER(repo) = ? AND LOWER(repo_platform) = ?)"
 
-    Only shared decisions count, and the plain wording alone where a decision's own words are
-    hidden from ``people``. When the writer's repository is known, a decision for one repository
-    counts only if the text is ``about`` it.
+
+@dataclass(frozen=True)
+class _WordScope:
+    """The shared decisions whose words count, by id, and the same rule as SQL.
+
+    ``live`` tells whether the person may read a decision's own wording. Where that is
+    hidden, its plain wording alone counts.
+    """
+
+    live: dict[str, int]
+    where: str
+    params: list[Any]
+
+
+def _word_scope(
+    reg: Registry, people: frozenset[str], access: AccessContext, about: _About
+) -> _WordScope:
+    """Only shared decisions count. When the writer's repository is known, a decision for one
+    repository counts only if the text is ``about`` it.
     """
     where, params = reg._live_human_where(access, {"scope": "org"})
     readable, mine = _search_words_readable(wording.Viewer(people))
@@ -467,38 +478,61 @@ def _uses(
         f"FROM {_tables.table('decision')} WHERE {where}",
         [*mine, *params],
     )
-    elsewhere = {
-        place
-        for place in {(repo, platform) for _, _, repo, platform in records}
-        if not about.covers(place[0], place[1] or "", unnamed=not about.home)
+    places = {(repo, platform) for _, _, repo, platform in records}
+    covered = {
+        place for place in places if about.covers(place[0], place[1] or "", unnamed=not about.home)
     }
-    live = {row[0]: row[1] for row in records if (row[2], row[3]) not in elsewhere}
+    live = {row[0]: row[1] for row in records if (row[2], row[3]) in covered}
+    counted = f"{where} AND (plain <> 0 OR (original <> 0 AND {readable}))"
+    values = [*params, *mine]
+    if covered != places:
+        named = sorted((repo, platform or "") for repo, platform in covered if repo)
+        pairs = " OR ".join(["scope <> 'repo'", "repo = ''"] + [_IN_REPO] * len(named))
+        counted = f"{counted} AND ({pairs})"
+        values += [value for place in named for value in place]
+    return _WordScope(live, counted, values)
+
+
+def _uses(reg: Registry, words: set[str], scope: _WordScope) -> dict[str, list[str]]:
+    """The decisions in ``scope`` that use each of ``words``."""
     found: dict[str, list[str]] = {}
-    goal_counts: Counter[str] = Counter()
     ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
         reg.db.check_search_deadline()
-        select = f"SELECT word, object_id, original, plain FROM {_search_words.WORDS}"
-        sql = f"{select} WHERE word IN ({_word_literals(ordered[start : start + _WORD_BATCH])})"
-        goal_params = tuple(sorted(goal_words)) if start == 0 else ()
-        if goal_params:
-            # Discard saturated words without materializing their full posting lists.
-            probe = f" UNION ALL SELECT * FROM ({select} WHERE word = ? LIMIT {_GOAL_POSTINGS + 1}) AS sparse"
-            sql += probe * len(goal_params)
-        for word, object_id, original, plain in reg.db.execute(sql, goal_params):
-            if word in goal_words:
-                goal_counts[word] += 1
-            own_words = live.get(object_id)
+        marks = _word_literals(ordered[start : start + _WORD_BATCH])
+        for word, object_id, original, plain in reg.db.execute(
+            f"SELECT word, object_id, original, plain FROM {_search_words.WORDS} "
+            f"WHERE word IN ({marks})"
+        ):
+            own_words = scope.live.get(object_id)
             if own_words is not None and (plain or (own_words and original)):
                 found.setdefault(word, []).append(object_id)
-    if indexed_words is not None:
-        hints = found
-        if goal_words:
-            hints = {
-                word: ids for word, ids in found.items() if goal_counts[word] <= _GOAL_POSTINGS
-            }
-        indexed_words(hints, len(live), goal_words)
     return found
+
+
+def _sparse_uses(reg: Registry, words: Iterable[str], scope: _WordScope) -> dict[str, list[str]]:
+    """Like ``_uses``, for the words that at most ``_GOAL_POSTINGS`` decisions use.
+
+    Each word stops at the first posting over that, so a common one costs little. Only what
+    counts is limited: a posting that is hidden or not in force never uses up the limit.
+    With a join instead of ``EXISTS``, SQLite reads every live decision for each word.
+    """
+    probe = (
+        f"SELECT * FROM (SELECT word, object_id FROM {_search_words.WORDS} "
+        f"WHERE word = ? AND EXISTS (SELECT 1 FROM {_tables.table('decision')} "
+        f"WHERE id = object_id AND {scope.where}) LIMIT {_GOAL_POSTINGS + 1}) AS sparse"
+    )
+    found: dict[str, list[str]] = {}
+    ordered = sorted(words)
+    for start in range(0, len(ordered), _WORD_BATCH):
+        reg.db.check_search_deadline()
+        batch = ordered[start : start + _WORD_BATCH]
+        for word, object_id in reg.db.execute(
+            " UNION ALL ".join([probe] * len(batch)),
+            [value for each in batch for value in (each, *scope.params)],
+        ):
+            found.setdefault(word, []).append(object_id)
+    return {word: ids for word, ids in found.items() if len(ids) <= _GOAL_POSTINGS}
 
 
 def _on_files(
