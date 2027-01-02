@@ -7,8 +7,8 @@ from hashlib import sha256
 
 import pytest
 
-from mira.registry import Actor, screening, search_words, text_checks
-from mira.registry.db import RegistryDB
+from mira.registry import Actor, area_authors, screening, search_rank, search_words, text_checks
+from mira.registry.db import DecisionSearchTimeout, RegistryDB
 from mira.registry.decision_evidence import Event, Evidence
 from mira.registry.service import Registry
 from tests import registry_policy as rp
@@ -1352,7 +1352,7 @@ async def test_scoped_goal_uses_shared_prefix_without_displacing_a_rule(
     text = spec["zero"]
 
     with monkeypatch.context() as patch:
-        patch.setattr(text_checks, "_pack_goal_match", lambda *args: None)
+        patch.setattr(text_checks, "_pack_spare", lambda *args: None)
         page = start(tree, text, bytes_left=room)
         baseline = shown(page, assembled(tree, page, bytes_left=room))
         before = stored(tree, page)
@@ -1418,9 +1418,7 @@ async def test_goal_prompt_preserves_literal_prefixes_aliases_and_dates(tree):  
     # Exercise the wire format in isolation. Use an unselected candidate for the extra entry.
     other = await record(tree, body="Check the receipts for this quarter.")
     extra = tree.get(other)
-    augmented, packed = text_checks._pack_goal_match(
-        page["id"], payload, extra, room, page["revision"]
-    )
+    augmented, packed = text_checks._pack_spare(page["id"], payload, extra, room, page["revision"])
     assert room(packed) >= 0
     sent = shown(packed, "".join(augmented["prompt_slices"]))
     assert sent["decisions"][canonical] == text
@@ -1434,7 +1432,7 @@ async def test_goal_prompt_preserves_literal_prefixes_aliases_and_dates(tree):  
     assert augmented["batches"][0][canonical] == "[decision] " + text
     assert augmented["same"] == payload["same"]
     mixed = {**extra, "kind": "work"}
-    assert text_checks._pack_goal_match(page["id"], payload, mixed, room, page["revision"]) is None
+    assert text_checks._pack_spare(page["id"], payload, mixed, room, page["revision"]) is None
 
 
 @pytest.mark.parametrize("theme", OLDER_UNLINKED_CASES)
@@ -1792,3 +1790,266 @@ async def test_a_shared_top_match_does_not_consume_the_recent_owner_turn(tree): 
     assert any(
         row.get("decision_id") == recent and row["selected_by"] == "recent_owner" for row in rows
     )
+
+
+def test_active_amendments_compete_by_date_across_sessions():
+    def row(key, at, *, session="", active=False):
+        return {
+            "id": key,
+            "session": session,
+            "source_url": "",
+            "active_amendment": active,
+            "decided_at": at,
+            "created_at": at,
+        }
+
+    here = FRESH.session
+    rows = [
+        row("older_replacement", 10, session="elsewhere", active=True),
+        row("newer_correction", 20, session=here, active=True),
+        row("routine", 30, session=here),
+    ]
+    contextual, recent = text_checks._prose_candidates(
+        rows, frozenset({here}), {"older_replacement"}, set()
+    )
+    assert [item["id"] for item in contextual] == [
+        "newer_correction",
+        "older_replacement",
+        "routine",
+    ]
+    assert recent == []
+
+
+def seed_owner_rows(registry, texts, *, prefix="dec_f", **columns):
+    """Newer owner records with no session, file or ticket, in the word index."""
+    values = {
+        "author": OWNER.sub,
+        "author_kind": "human",
+        "authority_tier": "explicit_human",
+        "wording_source": "bot_steering",
+        "scope": "org",
+        **columns,
+    }
+    ids = [f"{prefix}{number:015x}" for number in range(len(texts))]
+    with registry.db.transaction():
+        for number, (key, body) in enumerate(zip(ids, texts, strict=True)):
+            registry.db.execute(
+                f"INSERT INTO registry_decisions (id, title, body, created_at, {', '.join(values)}) "
+                f"VALUES (?, ?, ?, ?, {', '.join('?' for _ in values)})",
+                (key, f"Worksheet {number}", body, number + 10, *values.values()),
+            )
+    search_words.reindex(registry.db, ids)
+    return ids
+
+
+async def old_rule(registry, body):
+    key = await record(registry, "older-session", body=body)
+    registry.db.execute(
+        "UPDATE registry_decisions SET session = '', created_at = 1, decided_at = 1 WHERE id = ?",
+        (key,),
+    )
+    search_words.reindex(registry.db, [key])
+    return key
+
+
+def selected_by(registry, page):
+    return {
+        row["decision_id"]: row.get("selected_by")
+        for row in stored(registry, page)["comparison_coverage"]
+    }
+
+
+# Each of these fills the prompt ahead of a record with no clue of its own.
+LONG_NOISE = "Correct the workshop handbook caption and its printed glossary page. " * 6
+
+
+async def test_a_common_topic_in_another_form_is_not_a_rare_word(tree):  # noqa: F811
+    unrelated = await old_rule(tree, "Dust one workstation shelf each spring.")
+    seed_owner_rows(tree, [f"{LONG_NOISE} List the workstations."] * 400)
+    text = "Correct the workshop handbook caption for a workstation."
+    page = start_prose(tree, text, FRESH, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(unrelated) != "indexed_rare_word"
+
+
+@pytest.mark.parametrize("said,ruled", [("sandboxes", "sandbox"), ("sandbox", "sandboxes")])
+async def test_a_rare_topic_is_found_in_another_form(tree, said, ruled):  # noqa: F811
+    spec = OLDER_UNLINKED_CASES["private_trial"]
+    rule = spec["rule"].replace("sandbox", ruled)
+    target = await seed_older_unlinked_case(tree, {**spec, "rule": rule})
+    text = spec["proposal"].replace("sandbox", said)
+    page = start_prose(tree, text, FRESH, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(target) == "indexed_word_form"
+
+
+# Too long for the space that the ordinary pack leaves, and short enough for the goal match.
+GOAL_RULE = (
+    "Only one person may try the zephyr machine. "
+    + "Leave every other machine alone until someone approves a wider trial. " * 5
+)
+GOAL_NOISE = "Correct the workshop handbook caption and its printed glossary page."
+GOAL_TEXT = "Correct the workshop handbook caption and printed glossary page."
+
+
+PLAIN_GOAL = " ".join(f"a{chr(97 + n // 26)}{chr(97 + n % 26)}filler" for n in range(60))
+
+
+@pytest.mark.parametrize(
+    "case", ["long_goal", "long_proposal", "hidden_postings", "other_repository"]
+)
+async def test_a_rare_goal_word_is_found_whatever_its_spelling_or_the_plan_length(
+    tree,  # noqa: F811
+    case,
+):
+    rule = await old_rule(tree, GOAL_RULE)
+    # Each common goal word has many postings, so none of them is a clue.
+    common = PLAIN_GOAL if case == "long_goal" else ""
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    seed_owner_rows(tree, [common] * (9 if common else 0), prefix="dec_e")
+    if case == "hidden_postings":
+        # Agent records, ended rules, and words that this person may not read.
+        body = "Park the zephyr cart."
+        seed_owner_rows(
+            tree, [body] * 5, prefix="dec_a", author_kind="agent", authority_tier="agent_authored"
+        )
+        seed_owner_rows(tree, [body] * 5, prefix="dec_b", status="superseded")
+        seed_owner_rows(
+            tree,
+            [body] * 5,
+            prefix="dec_c",
+            author="other@example.com",
+            wording_source="hand_typed",
+            typed_by="other@example.com",
+        )
+    if case == "other_repository":
+        tree.db.execute(
+            "INSERT INTO registry_agent_sessions "
+            "(id, principal, principal_key, sub, actor_kind, owner, repo) "
+            "VALUES (?, 'writer', 'writer-key', ?, 'agent', ?, 'example/backups')",
+            (FRESH.session, AGENT.sub, OWNER.sub),
+        )
+        for prefix, repo in (("dec_a", "example/other"), ("dec_b", "example/backups")):
+            seed_owner_rows(
+                tree,
+                ["Park the zephyr cart."] * 5,
+                prefix=prefix,
+                author="other@example.com",
+                scope="repo",
+                repo=repo,
+            )
+    await record(tree, body=f"{common} Evaluate the zephyr.", ticket=EPIC)
+    extra = ""
+    if case == "long_proposal":
+        extra = " ".join(f"b{chr(97 + n // 26)}{chr(97 + n % 26)}detail" for n in range(60))
+    text = f"{GOAL_TEXT} {extra}"
+    page = start(tree, text, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) == "indexed_owner_goal"
+
+
+async def test_a_goal_word_in_many_readable_rules_is_still_no_clue(tree):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    seed_owner_rows(tree, ["Park the zephyr cart."] * 9, prefix="dec_b", author="other@example.com")
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    page = start(tree, GOAL_TEXT, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) != "indexed_owner_goal"
+
+
+async def test_a_verdict_on_the_goal_match_is_kept_and_read_back(tree):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    room = reply_room(16_000)
+    page = start(tree, GOAL_TEXT, bytes_left=room)
+    assert selected_by(tree, page).get(rule) == "indexed_owner_goal"
+    assert rule in stored(tree, page)["wholes"]
+    prompt = unpack_decision_prefix(shown(page, assembled(tree, page, bytes_left=room)))
+    wire = "\n\n" + json.dumps(prompt, ensure_ascii=False)
+    done = finish(tree, page, prompt=wire, clashes={rule})["decision_check"]
+    assert {hit["decision_id"] for hit in done["contradictions"]} == {rule}
+    again = text_checks.work(tree, {"job_id": page["id"]}, AGENT, FRESH, READS)["decision_check"]
+    assert {hit["decision_id"] for hit in again["contradictions"]} == {rule}
+
+
+async def test_a_request_lookup_out_of_time_leaves_the_area_search_complete(tree, monkeypatch):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+
+    def late(*_):
+        raise DecisionSearchTimeout()
+
+    monkeypatch.setattr(area_authors, "sparse_uses", late)
+    page = start(tree, GOAL_TEXT, bytes_left=reply_room(16_000))
+    payload = stored(tree, page)
+    assert payload["area"]["status"] == "ran"
+    assert rule in payload["comparison_omitted"]
+
+
+async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(tree):  # noqa: F811
+    spec = OLDER_UNLINKED_CASES["private_trial"]
+    rule = spec["rule"].replace("sandbox", "string")
+    noise = f"{spec['noise_body']} Keep the strict structure."
+    target = await seed_older_unlinked_case(tree, {**spec, "rule": rule, "noise_body": noise})
+    text = spec["proposal"].replace("sandbox", "string")
+    page = start_prose(tree, text, FRESH, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(target) == "indexed_rare_word"
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [
+        ("policy", "policies"),
+        ("rotate", "rotated", "rotating"),
+        ("cache", "caches", "caching"),
+        ("workstation", "workstations"),
+    ],
+)
+def test_forms_of_one_word_are_the_same(forms):
+    assert len({search_rank.same_form(word) for word in forms}) == 1
+
+
+def test_stems_match_every_word_that_starts_with_them():
+    terms = ["plan", "pla", "work", "plan", "polic"]
+    words = ["plan", "planet", "pl", "workstation", "policy", "other"]
+    for word in words:
+        expected = sum(1 << i for i, term in enumerate(terms) if word.startswith(term))
+        assert search_rank.Stems(terms).held([word]) == expected
+
+
+async def test_both_word_searches_cover_the_same_repositories(tree):  # noqa: F811
+    places = [("org", "example/other"), ("repo", "example/other"), ("repo", "example/backups")]
+    places += [("repo", ""), ("org", "")]
+    for number, (scope, repo) in enumerate(places):
+        seed_owner_rows(
+            tree, ["Park the zephyr cart."], prefix=f"dec_{number:x}", scope=scope, repo=repo
+        )
+    for home in ("example/backups", "example/unknown", ""):
+        about = area_authors._About("Park it.", home, "")
+        scope = area_authors._word_scope(tree, frozenset({OWNER.sub}), READS, about)
+        plan = area_authors._uses(tree, {"zephyr"}, scope)
+        request = area_authors.sparse_uses(tree, {"zephyr"}, scope)
+        assert set(plan["zephyr"]) == set(request["zephyr"]) == set(scope.live)
+        assert len(scope.live) == {"example/backups": 4, "example/unknown": 3, "": 5}[home]
+
+
+@pytest.mark.parametrize("text", [f"{GOAL_TEXT} Oil the zephyr.", "Do it."])
+async def test_a_request_word_counts_by_its_exact_form_whatever_the_plan_says(tree, text):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [f"{GOAL_NOISE} List zephyrs."] * 400)
+    await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    page = start(tree, text, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) == "indexed_owner_goal"
+
+
+@pytest.mark.parametrize("place", ["late_record", "late_words"])
+async def test_the_request_lookup_reads_the_start_of_eight_records(tree, place):  # noqa: F811
+    rule = await old_rule(tree, GOAL_RULE)
+    seed_owner_rows(tree, [GOAL_NOISE] * 400)
+    if place == "late_words":
+        await record(tree, body=f"{'Sweep it. ' * 110} Evaluate the zephyr.", ticket=EPIC)
+    else:
+        for number in range(8):
+            await record(tree, body=f"Sweep floor {number}.", ticket=CHILD)
+        await record(tree, body="Evaluate the zephyr.", ticket=EPIC)
+    page = start(tree, GOAL_TEXT, bytes_left=reply_room(16_000))
+    assert selected_by(tree, page).get(rule) != "indexed_owner_goal"

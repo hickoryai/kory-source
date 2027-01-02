@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 # Candidates read for one ranked search. SQL orders them by how many stems
@@ -242,23 +242,34 @@ def words(text: str) -> set[str]:
     return set(_WORD.findall(str(text or "").lower()))
 
 
-class Stems:
+class Stems(dict[str, int]):
     """Which stems a set of words matches, as one bit for each stem.
 
-    The same words come back in most records, so each is compared once.
+    Reading a word gives its bits. The same words come back in most records, so each is
+    compared once. It is compared by looking up its own prefixes, so a long text costs no
+    more for each word than a short one.
     """
 
     def __init__(self, terms: Sequence[str]) -> None:
-        self._stems = [(1 << i, term) for i, term in enumerate(terms)]
-        self._seen: dict[str, int] = {}
+        super().__init__()
+        self._stems: dict[str, int] = {}
+        for i, term in enumerate(terms):
+            self._stems[term] = self._stems.get(term, 0) | 1 << i
+        self._lengths = sorted({len(term) for term in terms})
+
+    def __missing__(self, word: str) -> int:
+        bits = 0
+        for length in self._lengths:
+            if length > len(word):
+                break
+            bits |= self._stems.get(word[:length], 0)
+        self[word] = bits
+        return bits
 
     def held(self, words: Iterable[str]) -> int:
         found = 0
         for word in words:
-            bits = self._seen.get(word)
-            if bits is None:
-                bits = self._seen[word] = sum(b for b, term in self._stems if word.startswith(term))
-            found |= bits
+            found |= self[word]
         return found
 
 
@@ -315,8 +326,29 @@ def rank(
     return [row[-1] for row in scored]
 
 
-def rank_passages(candidates: Iterable[Candidate], passages: Iterable[Sequence[str]]) -> list[str]:
-    """Fuse length-normalized word searches for individual passages of a filing."""
+def split_words(text: str) -> list[str]:
+    return _WORD.findall(text.lower())
+
+
+def same_form(word: str) -> str:
+    """What the forms of ``word`` have in common, and a longer word such as ``stringent`` lacks.
+
+    ``stem`` is made to be a prefix. Two words have the same form only if this is equal, so
+    the ``y`` of ``policy`` and the ``e`` of ``rotate`` go, as they do in other forms.
+    """
+    base = stem(word)
+    return base[:-1] if len(base) > 4 and base[-1] in "ey" else base
+
+
+def rank_passages(
+    candidates: Iterable[Candidate],
+    passages: Iterable[Sequence[str]],
+    split: Mapping[str, tuple[list[str], list[str]]] | None = None,
+) -> list[str]:
+    """Fuse length-normalized word searches for individual passages of a filing.
+
+    ``split`` has the ``split_words`` of each candidate's title and text, if the caller has them.
+    """
     queries = list(dict.fromkeys(tuple(terms) for terms in passages if terms))
     rows = list(candidates)
     if not queries or not rows:
@@ -326,13 +358,12 @@ def rank_passages(candidates: Iterable[Candidate], passages: Iterable[Sequence[s
     lengths = []
     matches = []
     for row in rows:
-        title = _WORD.findall(row.title.lower())
-        body = _WORD.findall(row.text.lower())
+        title, body = split[row.id] if split else (split_words(row.title), split_words(row.text))
         lengths.append(len(title) + len(body))
         frequencies: dict[int, float] = {}
         for tokens, weight in ((body, 1.0), (title, TITLE_WEIGHT)):
             for token in tokens:
-                bits = stems.held((token,))
+                bits = stems[token]
                 while bits:
                     bit = bits & -bits
                     frequencies[bit] = frequencies.get(bit, 0) + weight

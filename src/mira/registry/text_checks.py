@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from hashlib import sha256
 from heapq import nlargest, nsmallest
 from itertools import accumulate, islice, product, zip_longest
@@ -807,6 +809,7 @@ def _selected_decisions(
     linked: set[str],
     findings: set[str] | None = None,
     most: int | None = None,
+    split: dict[str, tuple[list[str], list[str]]] | None = None,
 ) -> list[dict]:
     """Explicit and contextual evidence ahead of investigation search matches, ``most`` at most."""
     by_id = {row["id"]: row for row in rows}
@@ -829,15 +832,15 @@ def _selected_decisions(
     candidates = [
         search_rank.Candidate(
             row["id"],
-            f"{row['title']} {row['plain_title']}",
-            f"{row['summary']} {row['body']} {row['plain_summary']}",
+            _ranked_title(row),
+            _ranked_text(row),
             True,
             float(row["confidence"] or 0),
             float(row["created_at"] or 0),
         )
         for row in rows
     ]
-    matching = search_rank.rank_passages(candidates, passages)
+    matching = search_rank.rank_passages(candidates, passages, split)
     ordered = dict.fromkeys(
         [
             *(key for key in newest if key in cited),
@@ -872,7 +875,8 @@ def _prose_candidates(
 
     The verified chain supplies context for an older rule. Active corrections and
     confirmed exceptions in that chain precede routine updates. Live replacements
-    retain the older instructions' context even across sessions. The ordering
+    retain the older instructions' context even across sessions, and take their
+    place among those corrections by date. The ordering
     leaves the replacement's authority and scope as recorded.
     """
     contextual: list[dict] = []
@@ -886,7 +890,6 @@ def _prose_candidates(
         sorted(
             contextual,
             key=lambda row: (
-                row["id"] in replacements,
                 row["active_amendment"],
                 _decision_date(row),
             ),
@@ -896,23 +899,135 @@ def _prose_candidates(
     )
 
 
-def _indexed_owner_candidates(
-    live: list[dict], clues: dict[str, list[tuple[int, str]]]
-) -> list[dict]:
-    """Prefer sparse indexed evidence confirmed by the current record's wording."""
-    scored: list[tuple[int, int, str]] = []
-    by_id = {row["id"]: row for row in live if row["id"] in clues}
-    for key, row in by_id.items():
-        current = search_rank.words(
-            " ".join(
-                row[field] or ""
-                for field in ("title", "summary", "body", "plain_title", "plain_summary")
+class _Clues:
+    """Sparse words that the text or its request shares with the owner's decisions.
+
+    Investigation accepts a lone rare word. This keeps such clues beside the aggregate
+    ranking, from the postings that the area search has read anyway.
+    """
+
+    def __init__(self, own: list[dict]):
+        self._rows = {row["id"]: row for row in own}
+        # Also read by the aggregate ranking, so that each record is split once.
+        self.split = {
+            row["id"]: (
+                search_rank.split_words(_ranked_title(row)),
+                search_rank.split_words(_ranked_text(row)),
             )
+            for row in own
+        }
+        self._words = {key: {*title, *text} for key, (title, text) in self.split.items()}
+        self._known: set[str] = set().union(*self._words.values())
+        self._text: tuple[dict[str, list[str]], area_authors.WordScope] | None = None
+        # The request's words that the text lacks, and those that both have.
+        self._request: tuple[dict[str, list[str]], dict[str, list[str]]] = {}, {}
+
+    def request_words(self, text: str) -> frozenset[str]:
+        """The words of ``text`` that can be a clue to one of these decisions."""
+        words = _index_words(_words(text))
+        return frozenset(w for w in words if w in self._known and _is_clue(w))
+
+    def note_text(self, uses: dict[str, list[str]], scope: area_authors.WordScope) -> None:
+        """Keep what the area search read. It runs on that search's thread."""
+        self._text = uses, scope
+
+    def read_request(self, reader: Registry, words: frozenset[str]) -> None:
+        """Look up the request's words, except those that were read for the text."""
+        if self._text:
+            uses, scope = self._text
+            both = {word: uses[word] for word in words & uses.keys()}
+            sparse = {w: ids for w, ids in both.items() if len(ids) <= area_authors.GOAL_POSTINGS}
+            self._request = area_authors.sparse_uses(reader, words - uses.keys(), scope), sparse
+
+    def of_request(self) -> list[dict]:
+        """The owner's decisions with the rarest words of the request first.
+
+        Words that the text has too come last: the text's own clues cover most of those.
+        """
+        if not self._text:
+            return []
+        limit = search_rank.rare_document_limit(len(self._text[1].live))
+        ranked: dict[str, dict] = {}
+        for uses in self._request:
+            found: dict[str, list[int]] = {}
+            for word, ids in uses.items():
+                if len(ids) <= limit:
+                    self._add(found, word, ids)
+            for row in self._rarest(found):
+                ranked.setdefault(row["id"], row)
+        return list(ranked.values())
+
+    def of_text(self) -> tuple[list[dict], list[dict]]:
+        """The owner's decisions with the rarest words of the text first, and then those
+        that have another form of such a word only.
+
+        Every form of a word counts toward how common it is. The index was read for the
+        forms in the text alone, and the owner's records supply the others without another
+        search.
+        """
+        if not self._text:
+            return [], []
+        uses, scope = self._text
+        limit = search_rank.rare_document_limit(len(scope.live))
+        clues = {word: search_rank.same_form(word) for word in uses if _is_clue(word)}
+        using: dict[str, set[str]] = {form: set() for form in clues.values()}
+        for word, form in clues.items():
+            using[form].update(uses[word])
+        own: dict[str, list[str]] = {form: [] for form in using}
+        alike = {word for word in self._known if _form(word) in own}
+        for key, words in self._words.items():
+            if key in scope.live:
+                for form in {_form(word) for word in words & alike}:
+                    own[form].append(key)
+        sparse = {form for form in using if len(using[form].union(own[form])) <= limit}
+        exact: dict[str, list[int]] = {}
+        shared: Counter[str] = Counter()
+        for word, form in clues.items():
+            if len(uses[word]) <= limit:
+                # Among equals the record with more of the words goes first, common topics too.
+                shared.update(key for key in uses[word] if word in self._words.get(key, ()))
+            if form in sparse:
+                self._add(exact, word, uses[word])
+        other: dict[str, list[int]] = {}
+        for form in sparse:
+            for key in own[form]:
+                if key not in exact:
+                    other.setdefault(key, []).append(len(using[form].union(own[form])))
+        return self._rarest(exact, shared), self._rarest(other)
+
+    def _add(self, found: dict[str, list[int]], word: str, ids: list[str]) -> None:
+        for key in ids:
+            if word in self._words.get(key, ()):
+                found.setdefault(key, []).append(len(ids))
+
+    def _rarest(
+        self, found: dict[str, list[int]], shared: Mapping[str, int] | None = None
+    ) -> list[dict]:
+        scored = (
+            (min(counts), -(shared[key] if shared else len(counts)), key)
+            for key, counts in found.items()
         )
-        frequencies = [frequency for frequency, word in clues[key] if word in current]
-        if frequencies:
-            scored.append((min(frequencies), -len(frequencies), key))
-    return [by_id[key] for _, _, key in nsmallest(MAX_CANDIDATES, scored)]
+        return [self._rows[key] for _, _, key in nsmallest(MAX_CANDIDATES, scored)]
+
+
+# The same words come back in most records, and from one check to the next.
+_form = lru_cache(maxsize=65536)(search_rank.same_form)
+
+
+def _ranked_title(row: dict) -> str:
+    return f"{row['title']} {row['plain_title']}"
+
+
+def _ranked_text(row: dict) -> str:
+    return f"{row['summary']} {row['body']} {row['plain_summary']}"
+
+
+def _is_clue(word: str) -> bool:
+    return (
+        word not in search_rank.STOPWORDS
+        and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
+        and word not in ("no", "not", "never")
+    )
 
 
 def _note_coverage(reg: Registry, payload: dict) -> None:
@@ -1075,7 +1190,7 @@ def _area_decisions(
     session: str = "",
     replacement_lookup: Callable[[Registry], set[str]] | None = None,
     indexed_words: area_authors._IndexedWords | None = None,
-    goal_words: frozenset[str] = frozenset(),
+    request_lookup: Callable[[Registry], None] | None = None,
 ) -> tuple[list[dict], bool, set[str], str | None, set[str], set[str] | None]:
     """Other authors' shared decisions in the areas ``text`` would change, whether the
     search finished, and which of ``earlier`` may still be live.
@@ -1083,8 +1198,8 @@ def _area_decisions(
     It may take ``AREA_SECONDS``. What it prepared by then still counts. ``earlier`` names the
     decisions that a check of this text found. They come first. A missing repository value
     means the lookup could not establish the session's repository. The file anchor matches
-    come back even for areas already owned by this caller. Owner replacements
-    use the time left after preparing the protected area evidence."""
+    come back even for areas already owned by this caller. Owner replacements and
+    then the request's words use the time left after preparing the protected area evidence."""
     earlier = set(earlier)
     if not _area_slots.acquire(blocking=False):
         logger.warning("A text check skipped its area: too many searches wait")
@@ -1114,7 +1229,6 @@ def _area_decisions(
                     platform,
                     file_decisions,
                     indexed_words,
-                    goal_words,
                 ):
                     areas.append(area)
                     reader.db.check_search_deadline()
@@ -1133,6 +1247,10 @@ def _area_decisions(
                 if replacement_lookup:
                     reader.db.check_search_deadline()
                     replacements.append(replacement_lookup(reader))
+                if request_lookup:
+                    # The area is complete by now, so running out of time costs only this.
+                    reader.db.check_search_deadline()
+                    request_lookup(reader)
         if missed is not None:
             raise missed
 
@@ -1296,37 +1414,16 @@ def submit(
         return reader.text_check_replacements(person, access, sessions, amendments)
 
     own = {row["id"] for row in owned}
-    word_clues: dict[str, list[tuple[int, str]]] = {}
-    goal_clues: dict[str, list[tuple[int, str]]] = {}
+    clues = _Clues(owned if strict else [])
     request, tickets, scope = (
         _owner_request(reg, ticket.strip(), owned, access)
         if owned
         else ([], [], "no_owner_decisions")
     )
-    goal_words = frozenset()
+    goal_words: frozenset[str] = frozenset()
     if strict and not scope:
         excerpts = " ".join(entry["text"][:1024] for entry in request[:8])
-        goal_words = frozenset(_index_words(_words(excerpts))) - search_rank.STOPWORDS
-
-    def indexed_words(uses: dict[str, list[str]], total: int, goal: frozenset[str]) -> None:
-        # Investigation accepts a lone rare word. Reuse the area search's
-        # readable postings to keep those clues beside the aggregate ranking.
-        limit = search_rank.rare_document_limit(total)
-        hits: dict[str, list[tuple[int, str]]] = {}
-        context: dict[str, list[tuple[int, str]]] = {}
-        for word, ids in uses.items():
-            if (
-                len(ids) <= limit
-                and word not in search_rank.STOPWORDS
-                and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
-                and word not in ("no", "not", "never")
-            ):
-                clues = context if word in goal else hits
-                for key in ids:
-                    if key in own:
-                        clues.setdefault(key, []).append((len(ids), word))
-        word_clues.update(hits)
-        goal_clues.update(context)
+        goal_words = clues.request_words(excerpts)
 
     area, area_finished, standing, repo, file_decisions, replacements = _area_decisions(
         reg,
@@ -1336,8 +1433,8 @@ def submit(
         found_on.values(),
         evidence.session,
         replacement_lookup if amendments else None,
-        indexed_words if strict and own else None,
-        goal_words,
+        clues.note_text if strict and own else None,
+        partial(clues.read_request, words=goal_words) if goal_words else None,
     )
     replacement_lookup_failed = replacements is None
     replacements = replacements or set()
@@ -1395,11 +1492,11 @@ def submit(
         if strict
         else ([], [])
     )
-    indexed = _indexed_owner_candidates(live, word_clues.copy())
+    indexed, other_forms = clues.of_text()
     prose: dict[str, str] = {}
 
     def candidates_in_order() -> list[dict]:
-        ranked = _selected_decisions(live, text, linked, findings, most)
+        ranked = _selected_decisions(live, text, linked, findings, most, clues.split)
         first = [row for row in ranked if row["id"] in priority]
         others = sorted(area, key=lambda row: row["id"] not in priority)
         chosen = {row["id"]: row for row in [*first, *others, *anchored]}
@@ -1474,22 +1571,26 @@ def submit(
         bytes_left,
         revision,
     )
-    if page is not None and area_finished and not replacement_lookup_failed and goal_clues:
-        existing = priority | anchored_ids | payload["decisions"].keys()
-        existing.update(row["id"] for row in [*indexed, *contextual, *recent])
-        candidate = next(
-            (
-                row
-                for row in _indexed_owner_candidates(live, goal_clues)
-                if row["id"] not in existing
-            ),
-            None,
-        )
-        if candidate is not None and (
-            augmented := _pack_goal_match(job_id, payload, candidate, bytes_left, revision)
-        ):
-            payload, page = augmented
-            prose[candidate["id"]] = "indexed_owner_goal"
+    if page is not None:
+        # Only what is left of the prompt, so that none of these displaces another decision.
+        spare: list[tuple[dict, str]] = []
+        taken = priority | anchored_ids | {row["id"] for row in [*indexed, *contextual, *recent]}
+        if area_finished and not replacement_lookup_failed:
+            held = taken | payload["decisions"].keys()
+            goal = next((row for row in clues.of_request() if row["id"] not in held), None)
+            spare += [(goal, "indexed_owner_goal")] if goal else []
+        spare += [(row, "indexed_word_form") for row in other_forms if row["id"] not in taken]
+        too_long = math.inf
+        for row, source in spare:
+            # The room only shrinks, so nothing as long as an entry that did not fit can fit.
+            size = len(_prompt_entry(row["id"], _statement(row)).encode())
+            if row["id"] in payload["decisions"] or size >= too_long:
+                continue
+            if augmented := _pack_spare(job_id, payload, row, bytes_left, revision):
+                payload, page = augmented
+                prose[row["id"]] = source
+            else:
+                too_long = size
     payload["comparison_coverage"] = [
         {
             "decision_id": row["id"],
@@ -1910,7 +2011,7 @@ def _prompt_entry(key: str, statement: str) -> str:
     return json.dumps({key: statement}, ensure_ascii=False)[1:-1]
 
 
-def _pack_goal_match(
+def _pack_spare(
     job_id: str, payload: dict, row: dict, bytes_left: _BytesLeft, revision: int
 ) -> tuple[dict, dict] | None:
     """Try one extra complete decision after the ordinary pack is frozen."""

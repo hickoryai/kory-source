@@ -14,6 +14,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **A decision check finds more of the rules that matter to a plan.** A rare word in the plan
+  also finds rules that use another form of it, where the prompt has room left: "sandboxes"
+  finds a rule about a "sandbox". A word that is common in its other forms no longer counts
+  as rare. The words of the ticket's request are no longer cut by their spelling or by the
+  length of the plan. Two limits stay: the check reads the first 1,024 characters of each of
+  the request's first eight records, and it matches a request word in its exact form only.
+  Corrections from this session and from other sessions are compared newest first.
+- **Long plans are checked faster.** Matching a plan's words against the owner's rules
+  takes far less extra time for each different word in the plan. A short plan takes slightly
+  longer than before.
+
 - **A listed IAP audience admits only people from listed domains.** Set
   `AUTH_IAP_EXTRA_AUDIENCE_DOMAINS` to the Workspace domains of your people. A
   deployment that lists `AUTH_IAP_EXTRA_AUDIENCES` without it now refuses every
