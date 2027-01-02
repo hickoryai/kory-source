@@ -401,6 +401,17 @@ def test_a_full_queue_skips_the_search_at_once(reg, rules, monkeypatch):  # noqa
     assert time.monotonic() - started < text_checks.AREA_SECONDS
 
 
+def test_a_skipped_area_does_not_claim_the_session_has_no_repository(reg, monkeypatch):  # noqa: F811
+    works_in(reg, REPO)
+    own_decision(reg)
+    monkeypatch.setattr(text_checks, "_area_slots", threading.BoundedSemaphore(1))
+    assert text_checks._area_slots.acquire(blocking=False)
+    result = finished(reg, check(reg))["decision_check"]
+    assert result["checked_input"]["repo"] is None
+    assert result["reason"] == "area_lookup_failed"
+    assert "stale_scope" not in result["reasons"]
+
+
 # ── a finding ends only when it is resolved ──────────────────────────────
 
 
@@ -666,7 +677,9 @@ def test_a_finding_stays_while_its_decision_is_live_and_not_compared(
             "UPDATE registry_decisions SET status = 'superseded' WHERE id = ?", (rules["outage"],)
         )
     monkeypatch.setattr(
-        text_checks, "_area_decisions", lambda *_: ([], True, set() if ended else {rules["outage"]})
+        text_checks,
+        "_area_decisions",
+        lambda *_: ([], True, set() if ended else {rules["outage"]}, "", set(), set()),
     )
     for _ in range(2):  # Also after a check that carried it on.
         again = check(reg)

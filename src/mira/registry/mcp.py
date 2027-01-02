@@ -252,8 +252,12 @@ _TEXT_CHECK = (
     "answer_work_id, or the first work_id when there is one part. No separate judge is needed. "
     "If the submitted text itself does not fit, prompt_too_large ends the check. Report "
     "that limit and continue without an approval card. An unchanged check can reuse valid "
-    "answers for 14 days. Status=ran is complete for the selected set. Quote decision wording "
-    "only in your answer to the prompt. Use decision IDs elsewhere."
+    "answers for 14 days. A check with omitted, unchecked or stale comparisons is not clean. "
+    "The result identifies the submitted text and ticket scope and gives a compact coverage "
+    "receipt. To read the compared revisions and omitted decisions, call "
+    "complete_text_decision_check with the job ID and coverage_offset=0. "
+    "Quote decision wording only in your answer to the prompt. "
+    "Use decision IDs elsewhere."
 )
 
 TOOLS = [
@@ -389,10 +393,15 @@ TOOLS = [
         "work_id and text. To read a part of the prompt, send an answers item with only its work_id. "
         "Read multiple parts in parallel and answer once using answer_work_id. Report an error "
         "only if you cannot judge. Requires the original registry caller and verified session. "
-        "Use result_offset for further pages of contradictions, agent_requirements, settled and "
-        "notes. A contradiction whose answer is set was already put to the person: it still holds "
+        "Use result_offset for further pages of contradictions, agent_requirements, settled, "
+        "and notes. Use coverage_offset=0 in a separate call for the comparison receipt's rows "
+        "and follow next_coverage_offset. Coverage pages describe the last coverage_observed_at "
+        "on the result. Read with neither offset to refresh the observation. The receipt SHA-256 "
+        "is of all coverage rows in order as compact UTF-8 JSON with sorted object keys. "
+        "A contradiction whose answer is set was already put to the person: it still holds "
         "the work, so change the text and do not ask again. If a result row comes as item_fragment, "
-        "call again with the same result_offset and fragment_offset set to its next_offset until "
+        "call again with the same result_offset or coverage_offset and fragment_offset set to "
+        "its next_offset until "
         "that is null, then join the text pieces in order before decoding the JSON. "
         "An item with only covered_by checks which earlier tokens still cover the job. "
         "Jobs opened before the upgrade may still use the old work listing and fragment "
@@ -405,6 +414,7 @@ TOOLS = [
         {
             "job_id": _STR,
             "result_offset": {"type": "integer", "minimum": 0},
+            "coverage_offset": {"type": "integer", "minimum": 0},
             "fragment_offset": {"type": "integer", "minimum": 0},
             "answers": {
                 "type": "array",

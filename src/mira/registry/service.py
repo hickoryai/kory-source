@@ -4161,17 +4161,107 @@ class Registry:
         pred, pparams = _access.visible_sql(access)
         return f"{pred} AND {where}", [*pparams, *params]
 
-    def text_check_candidates(self, owner: str, access: AccessContext | None) -> list[dict]:
+    def text_check_candidates(
+        self, owner: str, access: AccessContext | None, *, amendments: bool = False
+    ) -> list[dict]:
         """Every live record ``owner`` made or said that ``access`` may read, oldest first.
 
         No session scope: a rule set in one session binds a plan written in
         another. A statement imported from a session transcript is such a
-        record too, stored under its speaker with no session of its own.
+        record too, stored under its speaker with no session of its own. The
+        optional amendment flag uses the existing relationship source index.
+        It orders readable owner records without expanding access.
         """
+        where, params = self._text_check_owner(owner, access)
+        if not amendments:
+            return self._select(f"{where} ORDER BY created_at, id", params)
+        rows = self.db.execute(
+            f"SELECT {_tables.select_list('decision')}, "  # noqa: S608
+            "EXISTS (SELECT 1 FROM registry_relationships r "
+            "WHERE r.source_id = registry_decisions.id AND r.corpus_id = registry_decisions.corpus_id "
+            "AND ((r.type IN ('supersedes', 'corrects') AND r.status = 'active') "
+            "OR (r.type = 'conflicts_with' AND r.status = 'kept_both'))) "
+            f"FROM registry_decisions WHERE {where} ORDER BY created_at, id",
+            params,
+        )
+        return [
+            self._row("decision", row[:-1]) | {"active_amendment": bool(row[-1])} for row in rows
+        ]
+
+    def text_check_replacements(
+        self, owner: str, access: AccessContext, sessions: frozenset[str], candidates: list[str]
+    ) -> set[str]:
+        """Which live, readable owner amendments descend from the verified context.
+
+        Walk backwards from live amendment candidates using the relationship source
+        index. Check every ancestor's visibility and authorship. Only actual
+        replacement edges count, so a scoped exception kept beside a rule stays
+        separate from that rule.
+        """
+        if not sessions or not candidates:
+            return set()
+        visible, params = _access.visible_sql(access, alias="d")
+        owned = (
+            f"{visible} AND d.author_kind = 'human' AND d.authority_tier = 'explicit_human' "
+            "AND LOWER(TRIM(d.author)) IN (?, ?)"
+        )
+        bindings = [*params, owner, f"registry-actor:{owner}"]
+        names = sorted(sessions)
+        session_slots = ", ".join("?" for _ in names)
+        # Match the session column or the source before its optional fragment.
+        # Compare encoded bytes so database collations cannot fold session IDs.
+        session_keys = [session.encode().hex().upper() for session in names]
+        sources = [f"session:{session}".encode().hex().upper() for session in names]
+        source_session = (
+            "CASE WHEN INSTR(d.source_url, '#') > 0 "
+            "THEN SUBSTR(d.source_url, 1, INSTR(d.source_url, '#') - 1) ELSE d.source_url END"
+        )
+        exact = "HEX({})"
+        if self.db.postgres:
+            source_session = "SPLIT_PART(d.source_url, '#', 1)"
+            exact = "UPPER(ENCODE(CONVERT_TO({}, 'UTF8'), 'hex'))"
+        session_key = exact.format("d.session")
+        source_key = exact.format(source_session)
+        found: set[str] = set()
+        for start in range(0, len(candidates), _IN_BATCH):
+            self.db.check_search_deadline()
+            batch = candidates[start : start + _IN_BATCH]
+            slots = ", ".join("?" for _ in batch)
+            # Keep SQLite's recursive join anchored to the reached IDs.
+            rows = self.db.execute(
+                "WITH RECURSIVE ancestry(replacement, ancestor) AS ("
+                " SELECT d.id, d.id FROM registry_decisions d "
+                f" WHERE d.id IN ({slots}) AND d.status = 'recorded' AND {owned}"  # noqa: S608
+                " UNION "
+                " SELECT a.replacement, d.id FROM ancestry a "
+                " CROSS JOIN registry_relationships r CROSS JOIN registry_decisions d "
+                " WHERE r.source_id = a.ancestor AND d.id = r.target_id "
+                " AND r.type IN ('supersedes', 'corrects') AND r.status = 'active' "
+                f" AND d.status = 'superseded' AND {owned}"
+                ") SELECT DISTINCT a.replacement FROM ancestry a "
+                "CROSS JOIN registry_decisions d "
+                f"WHERE d.id = a.ancestor AND a.ancestor <> a.replacement "
+                f"AND ({session_key} IN ({session_slots}) "
+                f"OR {source_key} IN ({session_slots}))",
+                [*batch, *bindings, *bindings, *session_keys, *sources],
+            )
+            found.update(key for (key,) in rows)
+        return found
+
+    def _text_check_owner(self, owner: str, access: AccessContext | None) -> tuple[str, tuple]:
         where, params = self._live_human_where(access)
-        return self._select(
-            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?) ORDER BY created_at, id",
+        return (
+            f"{where} AND {_PERSON_SQL} AND LOWER(TRIM(author)) IN (?, ?)",
             (*params, owner, f"registry-actor:{owner}"),
+        )
+
+    def text_check_owner_stamp(self, owner: str, access: AccessContext) -> list[tuple]:
+        """An indexed reread of the visible owner's inventory, without reading the wording."""
+        where, params = self._text_check_owner(owner, access)
+        return self.db.execute(
+            "SELECT id, updated_at, decision_revision, status FROM registry_decisions "
+            f"WHERE {where} ORDER BY created_at, id",  # noqa: S608
+            params,
         )
 
     def ticket_lineage(self, ticket: str, access: AccessContext | None) -> tuple[list[str], str]:

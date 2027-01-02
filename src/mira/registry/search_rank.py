@@ -274,6 +274,11 @@ class Candidate:
     created_at: float
 
 
+def rare_document_limit(total: int) -> int:
+    """How many documents may use a word before it stops qualifying alone."""
+    return max(RARE_MIN, int(RARE_SHARE * total))
+
+
 def rank(
     candidates: Iterable[Candidate], terms: list[str], total: int, *, include_weak: bool = False
 ) -> list[str]:
@@ -294,7 +299,7 @@ def rank(
         parsed.append((c, in_title, in_title | stems.held(words(c.text))))
     df = {t: sum(1 for _, _, held in parsed if held & bits[t]) for t in terms}
     total = max(int(total), len(rows), 1)
-    rare_df = max(RARE_MIN, int(RARE_SHARE * total))
+    rare_df = rare_document_limit(total)
     idf = {t: math.log((total + 1) / (df[t] + 0.5)) + 0.1 for t in terms}
     need = min(2, len(terms))
     scored = []

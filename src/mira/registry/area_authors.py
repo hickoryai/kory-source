@@ -216,6 +216,10 @@ class _About:
 
 # How many words of a text are read at once.
 _WORD_BATCH = 50
+# Only collect extra request clues that have at most this many index postings.
+_GOAL_POSTINGS = 8
+_GOAL_WORDS = 24
+_IndexedWords = Callable[[dict[str, list[str]], int, frozenset[str]], None]
 # A paragraph, or one item of a list.
 _PASSAGE = re.compile(r"\n[ \t]*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])[ \t])")
 # A file with its folder. A bare name such as README.md says nothing about the repository.
@@ -231,6 +235,9 @@ def of_text(
     earlier: Iterable[str] = (),
     home: str = "",
     platform: str = "",
+    file_decisions: set[str] | None = None,
+    indexed_words: _IndexedWords | None = None,
+    goal_words: frozenset[str] = frozenset(),
 ) -> Iterator[Area]:
     """The areas of other authors that a plan or ticket would change, one at a time.
 
@@ -238,11 +245,24 @@ def of_text(
     the text names, then every file it names, then for each passage the decisions that share
     words with it. ``home`` is the repository its writer works in, on ``platform``. A plan covers several
     topics, so its writer can be an author of one area only. A search past its reader's
-    deadline ends with an error, after the areas that were complete by then.
+    deadline ends with an error, after the areas that were complete by then. If supplied,
+    ``file_decisions`` collects matching file anchors, including the caller's own records.
+    ``indexed_words`` can consume the postings and their scope size. It also receives the
+    sparse ``goal_words`` that were looked up alongside the proposal's words.
     """
     with _history_until(reg.db.search_deadline) as history:
         about = _About(text, home.strip().lower(), platform.strip().lower())
-        yield from _areas(reg, about, people, access, earlier, lambda: history)
+        yield from _areas(
+            reg,
+            about,
+            people,
+            access,
+            earlier,
+            lambda: history,
+            file_decisions,
+            indexed_words,
+            goal_words,
+        )
 
 
 def _areas(
@@ -252,6 +272,9 @@ def _areas(
     access: AccessContext,
     earlier: Iterable[str],
     history: Callable[[], Any],
+    file_decisions: set[str] | None,
+    indexed_words: _IndexedWords | None,
+    goal_words: frozenset[str],
 ) -> Iterator[Area]:
     """What ``of_text`` finds, with the past changes read from ``history``."""
     text = about.text
@@ -284,14 +307,19 @@ def _areas(
     tied: list[set[str]] = []
     for passage in passages:
         on_files = _on_files(reg, _NAMED_FILE.findall(passage), access, about)
-        tied.append({row["id"] for rows in on_files.values() for row in rows})
+        ids = {row["id"] for rows in on_files.values() for row in rows}
+        tied.append(ids)
+        if file_decisions is not None:
+            file_decisions.update(ids)
         for path, rows in on_files.items():
             reg.db.check_search_deadline()
             if not _made_one(reg, rows, people) and (
                 area := _others(reg, rows, [], [path], people, owners_of, history)
             ):
                 yield area
-    for place, near in _matches(reg, passages, tied, people, access, about):
+    for place, near in _matches(
+        reg, passages, tied, people, access, about, indexed_words, goal_words
+    ):
         for rows, paths in _word_groups(near, paths_of, about):
             reg.db.check_search_deadline()
             if area := _others(reg, [], rows, paths, people, owners_of, history):
@@ -341,6 +369,8 @@ def _matches(
     people: frozenset[str],
     access: AccessContext,
     about: _About,
+    indexed_words: _IndexedWords | None = None,
+    goal_words: frozenset[str] = frozenset(),
 ) -> Iterator[tuple[int, list[dict]]]:
     """For each passage, its place and people's live shared decisions that share most words.
 
@@ -352,7 +382,11 @@ def _matches(
     take many times as long. A decision that is not indexed yet is not found.
     """
     words = [set(_index_words(_words(passage))) for passage in passages]
-    uses = _uses(reg, set().union(*words), people, access, about)
+    proposal_words = set().union(*words)
+    # Reuse spare room in the usual word batch. Goal clues never affect area rank.
+    room = min(_GOAL_WORDS, max(0, _WORD_BATCH - len(proposal_words)))
+    extra = frozenset(sorted(goal_words - proposal_words)[:room]) if proposal_words else frozenset()
+    uses = _uses(reg, proposal_words, people, access, about, indexed_words, extra)
     ranks = []
     for each, known in zip(words, tied, strict=True):
         shared = Counter(i for word in each & uses.keys() for i in uses[word])
@@ -416,6 +450,8 @@ def _uses(
     people: frozenset[str],
     access: AccessContext,
     about: _About,
+    indexed_words: _IndexedWords | None = None,
+    goal_words: frozenset[str] = frozenset(),
 ) -> dict[str, list[str]]:
     """The decisions that use each of ``words``.
 
@@ -438,16 +474,30 @@ def _uses(
     }
     live = {row[0]: row[1] for row in records if (row[2], row[3]) not in elsewhere}
     found: dict[str, list[str]] = {}
+    goal_counts: Counter[str] = Counter()
     ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
         reg.db.check_search_deadline()
-        for word, object_id, original, plain in reg.db.execute(
-            f"SELECT word, object_id, original, plain FROM {_search_words.WORDS} "
-            f"WHERE word IN ({_word_literals(ordered[start : start + _WORD_BATCH])})"
-        ):
+        select = f"SELECT word, object_id, original, plain FROM {_search_words.WORDS}"
+        sql = f"{select} WHERE word IN ({_word_literals(ordered[start : start + _WORD_BATCH])})"
+        goal_params = tuple(sorted(goal_words)) if start == 0 else ()
+        if goal_params:
+            # Discard saturated words without materializing their full posting lists.
+            probe = f" UNION ALL SELECT * FROM ({select} WHERE word = ? LIMIT {_GOAL_POSTINGS + 1}) AS sparse"
+            sql += probe * len(goal_params)
+        for word, object_id, original, plain in reg.db.execute(sql, goal_params):
+            if word in goal_words:
+                goal_counts[word] += 1
             own_words = live.get(object_id)
             if own_words is not None and (plain or (own_words and original)):
                 found.setdefault(word, []).append(object_id)
+    if indexed_words is not None:
+        hints = found
+        if goal_words:
+            hints = {
+                word: ids for word, ids in found.items() if goal_counts[word] <= _GOAL_POSTINGS
+            }
+        indexed_words(hints, len(live), goal_words)
     return found
 
 
