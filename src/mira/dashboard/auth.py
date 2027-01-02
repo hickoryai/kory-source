@@ -451,11 +451,15 @@ class AuthMiddleware:
         if self.iap is None:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
         assertion = request.headers.get(iap_auth.ASSERTION_HEADER, "")
+        # IAP's own header decides alone when present, even if it is invalid.
+        forwarded = not assertion
+        if forwarded:
+            assertion = request.headers.get(iap_auth.FORWARDED_ASSERTION_HEADER, "")
         if not assertion:
             return JSONResponse(status_code=401, content={"error": "Not authenticated"})
         try:
             # Reads only the signing keys in memory; a background thread fetches them.
-            subject, email, is_admin = self.iap.identity(assertion)
+            subject, email, is_admin = self.iap.identity(assertion, forwarded=forwarded)
         except jwt.PyJWKClientConnectionError:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
         except (jwt.PyJWTError, ValueError, KeyError, TypeError):

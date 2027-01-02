@@ -144,9 +144,22 @@ Listing an audience has a cost. Weigh it before you add one:
   a person's access, remove it from every listed resource as well as from Kory
   Source's own.
 
-The proxy must reach Kory Source without passing through a Google Cloud load
-balancer. The load balancer removes an `x-goog-iap-jwt-assertion` header that a
-client sends.
+The proxy must send the assertion it received, unchanged, in the
+`X-Kory-Source-IAP-Assertion` header. Google Cloud load balancers and Cloud Run
+can remove an `x-goog-iap-jwt-assertion` header that a client sends, so do not
+rely on that header for forwarding.
+
+Kory Source verifies the forwarded assertion in the same way, with two
+differences:
+
+- It is accepted only for an audience in `AUTH_IAP_EXTRA_AUDIENCES`, and always
+  needs a person from `AUTH_IAP_EXTRA_AUDIENCE_DOMAINS`. An assertion for
+  `AUTH_IAP_AUDIENCE` is refused there.
+- It is read only when the request has no `x-goog-iap-jwt-assertion` value. If
+  both are present, IAP's own header decides alone, even when it is invalid.
+
+The proxy must verify the assertion itself before it forwards it, and must drop
+any `X-Kory-Source-IAP-Assertion` header that its client sent.
 
 On every dashboard API request Kory Source verifies the
 `x-goog-iap-jwt-assertion` header: an ES256 signature from Google's IAP keys,

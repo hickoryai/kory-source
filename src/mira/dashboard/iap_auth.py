@@ -4,6 +4,9 @@ IAP signs every request it forwards with an ES256 JWT in the
 ``x-goog-iap-jwt-assertion`` header. Kory Source verifies that assertion on each
 dashboard API request against Google's rotating IAP key set and the deployment's
 configured audiences. No cookie or unsigned header is ever accepted in its place.
+A trusted proxy forwards the assertion it received in
+``x-kory-source-iap-assertion``, because Google's front ends remove the standard
+header from requests that did not pass through IAP.
 An assertion for an audience other than the deployment's own is accepted only for
 a person from a configured Google Workspace domain.
 """
@@ -23,6 +26,8 @@ from mira.dashboard.google_auth import GoogleKeys, _fetch_keys
 logger = logging.getLogger(__name__)
 
 ASSERTION_HEADER = "x-goog-iap-jwt-assertion"
+# The same signed assertion, forwarded by a proxy behind a listed audience.
+FORWARDED_ASSERTION_HEADER = "x-kory-source-iap-assertion"
 ISSUER = "https://cloud.google.com/iap"
 # IAP's documented sign-out: it clears this site's IAP login cookie only, so the
 # next visit returns to Google's account picker. Other sites and the Google
@@ -96,8 +101,11 @@ class IapSettings:
             return None
         return cls(audience, admins, extra_audiences, domains)
 
-    def identity(self, assertion: str) -> tuple[str, str, bool]:
-        """Verify an IAP assertion; return (Google account ID, email, admin)."""
+    def identity(self, assertion: str, *, forwarded: bool = False) -> tuple[str, str, bool]:
+        """Verify an IAP assertion; return (Google account ID, email, admin).
+
+        A ``forwarded`` assertion must be for an extra audience and a listed person.
+        """
         if jwt.get_unverified_header(assertion).get("alg") != "ES256":
             raise ValueError("Invalid IAP signature algorithm")
         signing_key = _KEYS.signing_key(assertion)
@@ -105,7 +113,7 @@ class IapSettings:
             assertion,
             signing_key.key,
             algorithms=["ES256"],
-            audience=[self.audience, *self.extra_audiences],
+            audience=[*([] if forwarded else [self.audience]), *self.extra_audiences],
             issuer=ISSUER,
             options={"require": ["iss", "aud", "exp", "iat", "sub", "email"]},
             leeway=_CLOCK_SKEW_SECONDS,
@@ -118,8 +126,9 @@ class IapSettings:
         if not isinstance(email, str) or not _EMAIL.fullmatch(email):
             raise ValueError("Invalid IAP email")
         email = email.lower()
-        # Only the deployment's own audience, exactly, skips the person check.
-        if claims["aud"] != self.audience:
+        # Only the deployment's own audience, exactly, straight from IAP, skips
+        # the person check.
+        if forwarded or claims["aud"] != self.audience:
             self._require_listed_person(email, claims.get("hd"))
         return match.group(1), email, email in self.admins
 
