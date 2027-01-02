@@ -21,6 +21,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length of the plan. Two limits stay: the check reads the first 1,024 characters of each of
   the request's first eight records, and it matches a request word in its exact form only.
   Corrections from this session and from other sessions are compared newest first.
+  Forms follow English spelling: "copy" and "copied" are one word, and "plan" and "plane"
+  are two. When the time for the request's words runs out, the words read by then still count.
 - **Long plans are checked faster.** Matching a plan's words against the owner's rules
   takes far less extra time for each different word in the plan. A short plan takes slightly
   longer than before.

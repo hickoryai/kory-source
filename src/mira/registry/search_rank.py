@@ -330,14 +330,88 @@ def split_words(text: str) -> list[str]:
     return _WORD.findall(text.lower())
 
 
-def same_form(word: str) -> str:
-    """What the forms of ``word`` have in common, and a longer word such as ``stringent`` lacks.
+# Words that only look like a form of another word.
+_WHOLE_WORDS = frozenset(
+    {"alias", "atlas", "bias", "canvas", "collation", "embed", "foundation", "lens", "news"}
+)
+# Plurals of words in ``u``. Other words in ``us`` are singular, such as ``status``.
+_U_PLURALS = frozenset({"cpus", "gpus", "menus"})
+_EE_PAST = frozenset({"agreed", "decreed", "freed", "guaranteed"})
+# Words that are another word without their last ``e``, such as ``local``.
+_KEEP_E = frozenset(
+    {"envelope", "humane", "locale", "morale", "paste", "range", "rationale", "unite"}
+)
+# What is left of ``pasted``, and of ``buses``, where the spelling alone gives the wrong word.
+_IRREGULAR_BASES = {"past": "paste", "rang": "range", "unit": "unite", "bus": "bus", "gas": "gas"}
+# One short syllable: ``planing`` comes from ``plane``, because ``plan`` gives ``planning``.
+_SHORT = r"(?:[^aeiou]*qu|[^aeiouy]*|y)[aeiouy][^aeiouwxy]"
+_SHORT_BASE = re.compile(_SHORT)
+_SHORT_WITH_E = re.compile(_SHORT + "e")
+_VOWEL = re.compile("[aeiouy]")
+_DOUBLED_END = re.compile(r"([^aeiouy])\1\Z")
 
-    ``stem`` is made to be a prefix. Two words have the same form only if this is equal, so
-    the ``y`` of ``policy`` and the ``e`` of ``rotate`` go, as they do in other forms.
+
+def _singular(word: str) -> str:
+    if len(word) < 4 or not word.endswith("s") or word in _WHOLE_WORDS:
+        return word
+    if word.endswith("ss") or (word.endswith("us") and word not in _U_PLURALS):
+        return word
+    if word.endswith("ies") and len(word) > 4 and word not in _NOT_Y_PLURAL:
+        return word[:-3] + "y"
+    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_ES_AFTER):
+        return _with_e(word[:-2])
+    return word[:-1]
+
+
+def _with_e(base: str) -> str:
+    """The word that lost its ending, with the ``e`` that a short one lost too."""
+    if base in _IRREGULAR_BASES:
+        return _IRREGULAR_BASES[base]
+    return base + "e" if _SHORT_BASE.fullmatch(base) else base
+
+
+def _uninflected(word: str) -> str:
+    word = _singular(word)
+    if word in _WHOLE_WORDS:
+        return word
+    if word in _EE_PAST:
+        return word[:-1]
+    if word.endswith("ied") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith("ation") and len(word) > 7 and not word.endswith("station"):
+        # ``rotation`` is from ``rotate``, and ``installation`` from ``install``.
+        return word[:-3] if len(word) == 8 else _with_e(word[:-5])
+    if word.endswith("ly") and len(word) > 5 and word[-3] not in "abiopu":
+        return word[:-2]
+    for suffix in ("ing", "ed"):
+        base = word.removesuffix(suffix)
+        if base == word or word.endswith("eed") or not _VOWEL.search(base):
+            continue
+        if len(base) > 2 or _SHORT_BASE.fullmatch(base):
+            return _with_e(base)
+    return word
+
+
+def same_form(word: str) -> str:
+    """A key that the forms of one word share: ``copy``, ``copies``, ``copied``, ``copying``.
+
+    Unlike ``stem`` it need not be a prefix, so two words share it only if it is equal. A
+    wrong match can hide a rare word behind a common one, so ``plan`` and ``plane`` differ.
+    The rules are for English spelling, with a few listed exceptions. Irregular forms such
+    as ``wrote`` stay apart, and a name with digits is never changed.
     """
-    base = stem(word)
-    return base[:-1] if len(base) > 4 and base[-1] in "ey" else base
+    if not word.isalpha():
+        return word
+    base = _uninflected(word)
+    if (
+        len(base) > 3
+        and base.endswith("e")
+        and not base.endswith("ee")
+        and base not in _KEEP_E
+        and not _SHORT_WITH_E.fullmatch(base)
+    ):
+        base = base[:-1]
+    return base[:-1] if len(base) > 3 and _DOUBLED_END.search(base) else base
 
 
 def rank_passages(

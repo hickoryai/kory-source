@@ -39,7 +39,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from mira import decision_checks
-from mira.registry import agent_requirements, area_authors, screening, search_rank, wording
+from mira.registry import (
+    agent_requirements,
+    area_authors,
+    screening,
+    search_rank,
+    search_words,
+    wording,
+)
 from mira.registry.access import AccessContext, context_for_actor
 from mira.registry.conflicts import (
     MAX_CANDIDATES,
@@ -919,25 +926,30 @@ class _Clues:
         self._words = {key: {*title, *text} for key, (title, text) in self.split.items()}
         self._known: set[str] = set().union(*self._words.values())
         self._text: tuple[dict[str, list[str]], area_authors.WordScope] | None = None
-        # The request's words that the text lacks, and those that both have.
-        self._request: tuple[dict[str, list[str]], dict[str, list[str]]] = {}, {}
+        self._asked: frozenset[str] = frozenset()
+        # What was read for the request's words that the text lacks.
+        self._request: dict[str, list[str]] = {}
 
     def request_words(self, text: str) -> frozenset[str]:
         """The words of ``text`` that can be a clue to one of these decisions."""
         words = _index_words(_words(text))
-        return frozenset(w for w in words if w in self._known and _is_clue(w))
+        self._asked = frozenset(w for w in words if w in self._known and _is_clue(w))
+        return self._asked
 
     def note_text(self, uses: dict[str, list[str]], scope: area_authors.WordScope) -> None:
         """Keep what the area search read. It runs on that search's thread."""
         self._text = uses, scope
 
     def read_request(self, reader: Registry, words: frozenset[str]) -> None:
-        """Look up the request's words, except those that were read for the text."""
+        """Look up the request's words, except those that were read for the text.
+
+        It can run out of time. Each part that was read by then is kept.
+        """
         if self._text:
             uses, scope = self._text
-            both = {word: uses[word] for word in words & uses.keys()}
-            sparse = {w: ids for w, ids in both.items() if len(ids) <= area_authors.GOAL_POSTINGS}
-            self._request = area_authors.sparse_uses(reader, words - uses.keys(), scope), sparse
+            for found in area_authors.sparse_uses(reader, words - uses.keys(), scope):
+                # A new dict each time: the check may already read the last one.
+                self._request = {**self._request, **found}
 
     def of_request(self) -> list[dict]:
         """The owner's decisions with the rarest words of the request first.
@@ -946,9 +958,12 @@ class _Clues:
         """
         if not self._text:
             return []
-        limit = search_rank.rare_document_limit(len(self._text[1].live))
+        read, scope = self._text
+        limit = search_rank.rare_document_limit(len(scope.live))
+        both = {word: read[word] for word in self._asked & read.keys()}
+        shared = {w: ids for w, ids in both.items() if len(ids) <= area_authors.GOAL_POSTINGS}
         ranked: dict[str, dict] = {}
-        for uses in self._request:
+        for uses in (self._request, shared):
             found: dict[str, list[int]] = {}
             for word, ids in uses.items():
                 if len(ids) <= limit:
@@ -974,10 +989,10 @@ class _Clues:
         for word, form in clues.items():
             using[form].update(uses[word])
         own: dict[str, list[str]] = {form: [] for form in using}
-        alike = {word for word in self._known if _form(word) in own}
+        alike = {word: form for word in self._known if (form := _form(word)) in own}
         for key, words in self._words.items():
             if key in scope.live:
-                for form in {_form(word) for word in words & alike}:
+                for form in {alike[word] for word in words & alike.keys()}:
                     own[form].append(key)
         sparse = {form for form in using if len(using[form].union(own[form])) <= limit}
         exact: dict[str, list[int]] = {}
@@ -1011,7 +1026,13 @@ class _Clues:
 
 
 # The same words come back in most records, and from one check to the next.
-_form = lru_cache(maxsize=65536)(search_rank.same_form)
+_short_form = lru_cache(maxsize=65536)(search_rank.same_form)
+
+
+def _form(word: str) -> str:
+    """``same_form``, kept for the words that the index can hold. A longer one could fill
+    the memory, because records may contain runs of any length."""
+    return _short_form(word) if len(word) <= search_words.MAX_WORD else search_rank.same_form(word)
 
 
 def _ranked_title(row: dict) -> str:

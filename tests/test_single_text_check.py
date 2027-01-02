@@ -1985,6 +1985,46 @@ async def test_a_request_lookup_out_of_time_leaves_the_area_search_complete(tree
     assert rule in payload["comparison_omitted"]
 
 
+@pytest.mark.parametrize("late_at", ["before the lookup", "first batch", "second batch"])
+async def test_request_clues_read_before_the_time_ran_out_still_count(
+    tree,  # noqa: F811
+    monkeypatch,
+    late_at,
+):
+    rule = await old_rule(tree, GOAL_RULE)
+    # The other form is common, so only the request can name this rule.
+    seed_owner_rows(tree, [f"{GOAL_NOISE} List zephyrs."] * 400)
+    # The plan has the word as well, except where the first batch of the lookup reads it.
+    shared = late_at != "second batch"
+    later = " ".join(f"zz{chr(97 + n // 26)}{chr(97 + n % 26)}item" for n in range(60))
+    # Too common to be clues, so that only the zephyr counts.
+    seed_owner_rows(tree, [later] * 9, prefix="dec_e")
+    await record(tree, body=f"Evaluate the zephyr. {later}", ticket=EPIC)
+
+    if late_at == "before the lookup":
+
+        def never(*_, **__):
+            raise DecisionSearchTimeout()
+
+        monkeypatch.setattr(text_checks._Clues, "read_request", never)
+    else:
+        batches = []
+        execute = RegistryDB.execute
+
+        def timed(self, sql, *args):
+            if "AS sparse" in sql:
+                batches.append(sql)
+                if len(batches) == (1 if late_at == "first batch" else 2):
+                    raise DecisionSearchTimeout()
+            return execute(self, sql, *args)
+
+        monkeypatch.setattr(RegistryDB, "execute", timed)
+    text = f"{GOAL_TEXT} Oil the zephyr." if shared else GOAL_TEXT
+    page = start(tree, text, bytes_left=reply_room(16_000))
+    assert stored(tree, page)["area"]["status"] == "ran"
+    assert selected_by(tree, page).get(rule) == "indexed_owner_goal"
+
+
 async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(tree):  # noqa: F811
     spec = OLDER_UNLINKED_CASES["private_trial"]
     rule = spec["rule"].replace("sandbox", "string")
@@ -1998,14 +2038,88 @@ async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(
 @pytest.mark.parametrize(
     "forms",
     [
-        ("policy", "policies"),
-        ("rotate", "rotated", "rotating"),
-        ("cache", "caches", "caching"),
-        ("workstation", "workstations"),
+        "policy policies",
+        "copy copies copied copying",
+        "try tries tried trying",
+        "family families",
+        "plan plans planned planning",
+        "plane planes planed planing",
+        "star stars starred starring",
+        "stare stares stared staring",
+        "file files filed filing",
+        "fill fills filled filling",
+        "use uses used using",
+        "quote quotes quoted quoting quotation",
+        "rotate rotates rotated rotating rotation",
+        "install installs installed installing installation",
+        "cache caches cached caching",
+        "paste pastes pasted pasting",
+        "range ranges ranged ranging",
+        "unite unites united uniting",
+        "class classes",
+        "access accesses accessed accessing",
+        "box boxes boxed boxing",
+        "bus buses",
+        "status statuses",
+        "alias aliases aliased",
+        "cpu cpus",
+        "agree agrees agreed agreeing",
+        "speed speeds speeding",
+        "string strings",
+        "setting settings",
+        "worker workers",
+        "foundation foundations",
+        "workstation workstations",
+        "station stations",
+        "embed embeds embedded embedding",
+        "private privately",
     ],
 )
 def test_forms_of_one_word_are_the_same(forms):
-    assert len({search_rank.same_form(word) for word in forms}) == 1
+    assert len({search_rank.same_form(word) for word in forms.split()}) == 1
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "plan plane planet",
+        "planned planed",
+        "planning planing",
+        "star stare start",
+        "starring staring",
+        "fill file",
+        "past paste",
+        "pasts pastes",
+        "rang range",
+        "unit unite",
+        "units unites",
+        "local locale",
+        "rational rationale",
+        "policy police",
+        "found foundation",
+        "cols collation",
+        "read ready",
+        "new news",
+        "string stringent",
+        "server serve",
+        "a1b2ss a1b2s",
+    ],
+)
+def test_unrelated_words_keep_separate_forms(words):
+    each = words.split()
+    assert len({search_rank.same_form(word) for word in each}) == len(each)
+
+
+def test_the_word_form_cache_keeps_no_long_word():
+    text_checks._short_form.cache_clear()
+    assert text_checks._form("workstations") == text_checks._form("workstation")
+    assert text_checks._form("workstations") == "workstation"
+    kept = text_checks._short_form.cache_info()
+    assert (kept.hits, kept.currsize) == (1, 2)
+    for length in (search_words.MAX_WORD, 100_000):
+        word = "b" * (length - 1) + "k"
+        assert text_checks._form(f"{word}s") == search_rank.same_form(f"{word}s") == word
+    assert text_checks._short_form.cache_info().currsize == 2
 
 
 def test_stems_match_every_word_that_starts_with_them():
@@ -2027,7 +2141,7 @@ async def test_both_word_searches_cover_the_same_repositories(tree):  # noqa: F8
         about = area_authors._About("Park it.", home, "")
         scope = area_authors._word_scope(tree, frozenset({OWNER.sub}), READS, about)
         plan = area_authors._uses(tree, {"zephyr"}, scope)
-        request = area_authors.sparse_uses(tree, {"zephyr"}, scope)
+        (request,) = area_authors.sparse_uses(tree, {"zephyr"}, scope)
         assert set(plan["zephyr"]) == set(request["zephyr"]) == set(scope.live)
         assert len(scope.live) == {"example/backups": 4, "example/unknown": 3, "": 5}[home]
 
