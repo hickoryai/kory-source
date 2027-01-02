@@ -373,12 +373,15 @@ _SHORT = r"(?:[^aeiou]*qu|[^aeiouy]*|y)[aeiouy][^aeiouwxy]"
 _SHORT_BASE = re.compile(_SHORT)
 _SHORT_WITH_E = re.compile(_SHORT + "e")
 _VOWEL = re.compile("[aeiouy]")
-# An ending doubles the last letter of ``plan``. ``pass``, ``staff`` and ``call`` have their own
-# double, and so have longer words made from one like ``call``, such as ``recall``.
-_ADDED_DOUBLE = re.compile(r".*([^aeiouyfls])\1")
+# An ending doubles the last letter of ``plan``. ``pass``, ``staff``, ``fuzz`` and ``call`` have
+# their own double, and so have longer words made from one like ``call``, such as ``recall``.
+# A few words in ``z`` do get a second one, such as ``quiz``. ``control``, ``patrol`` and
+# ``carol`` are not made from ``roll``.
+_ADDED_DOUBLE = re.compile(r".*(?:([^aeiouyflsz])\1|(?:fe|qui|whi)zz)")
 _OWN_LL = re.compile(
     r"(?:[^aeiou]*qu|[^aeiouy]*)[aeiouy]ll"
-    "|.*(?:call|croll|fill|kill|nroll|pull|sell|spell|stall|still|tell|wall)"
+    "|.*(?:call|fill|grill|kill|pull|sell|spell|stall|still|tell|wall)"
+    "|.*(?<!ca)(?<!cont)(?<!pat)roll"
 )
 
 
@@ -408,6 +411,8 @@ def _uninflected(word: str) -> str:
     if word in _IRREGULAR_FORMS:
         return _IRREGULAR_FORMS[word]
     word = _singular(word)
+    if word in _IRREGULAR_FORMS:  # ``goings``
+        return _IRREGULAR_FORMS[word]
     if word in _WHOLE_WORDS:
         return word
     if word.endswith("ied") and len(word) > 4:

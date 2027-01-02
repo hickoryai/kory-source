@@ -1871,7 +1871,16 @@ async def test_a_common_topic_in_another_form_is_not_a_rare_word(tree):  # noqa:
     assert selected_by(tree, page).get(unrelated) != "indexed_rare_word"
 
 
-@pytest.mark.parametrize("said,ruled", [("sandboxes", "sandbox"), ("sandbox", "sandboxes")])
+@pytest.mark.parametrize(
+    "said,ruled",
+    [
+        ("sandboxes", "sandbox"),
+        ("sandbox", "sandboxes"),
+        ("fuzzing", "fuzz"),
+        ("reroll", "rerolled"),
+        ("goings", "going"),
+    ],
+)
 async def test_a_rare_topic_is_found_in_another_form(tree, said, ruled):  # noqa: F811
     spec = OLDER_UNLINKED_CASES["private_trial"]
     rule = spec["rule"].replace("sandbox", ruled)
@@ -2079,8 +2088,8 @@ async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(
         "vacate vacates vacated vacating",
         "comply complies complied complying",
         "supply supplies supplied supplying",
-        "do does doing",
-        "go goes going",
+        "do does doing doings",
+        "go goes going goings",
         "run runs running",
         "call calls called calling",
         "will wills willed willing",
@@ -2089,9 +2098,21 @@ async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(
         "staff staffs staffed staffing",
         "process processes processed processing",
         "discuss discusses discussed discussing",
-        "quiz quizzes quizzed",
+        "quiz quizzes quizzed quizzing",
+        "whiz whizzes whizzed whizzing",
+        "fez fezzes",
+        "fuzz fuzzes fuzzed fuzzing",
+        "buzz buzzes buzzed buzzing",
+        "jazz jazzes jazzed jazzing",
         "add adds added adding",
         "control controls controlled controlling",
+        "patrol patrols patrolled patrolling",
+        "carol carols caroled carolled carolling",
+        "roll rolls rolled rolling",
+        "reroll rerolls rerolled rerolling",
+        "enroll enrolls enrolled enrolling",
+        "scroll scrolls scrolled scrolling",
+        "chargrill chargrills chargrilled chargrilling",
         "cancel cancels canceled cancelled cancellation",
         "backfill backfills backfilled backfilling",
     ],
@@ -2131,6 +2152,11 @@ def test_forms_of_one_word_are_the_same(forms):
         "less les",
         "miss mis",
         "mass mas",
+        "fuzz fuse fuze",
+        "fuzzed fused fuzed",
+        "reroll role",
+        "rerolled controlled patrolled",
+        "goings goring",
         "press pres",
         "discuss discus",
         "new news",
