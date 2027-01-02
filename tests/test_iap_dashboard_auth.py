@@ -47,6 +47,7 @@ CONFIG = {
 }
 ENV = (*CONFIG, EXTRA, DOMAINS, "AUTH_IAP_ALLOWED_DOMAINS", "AUTH_GOOGLE_CLIENT_ID")
 HEADER = iap_auth.ASSERTION_HEADER
+FORWARDED = "X-Kory-Source-IAP-Assertion"
 OMIT = object()
 ADMIN_PASSWORD = secrets.token_urlsafe(16)
 # The dashboard sends this on every request; another site cannot.
@@ -515,6 +516,91 @@ def test_listed_domains_match_without_case(listed_client, signing_key):
 def test_an_audience_list_claim_is_not_the_own_audience(listed_client, signing_key):
     token = assertion(signing_key, aud=[AUDIENCE, LISTED[0]], email=SERVICE_ACCOUNT)
     assert me(listed_client, token).status_code == 401
+
+
+@pytest.mark.parametrize("audience", LISTED)
+def test_forwarded_assertion_signs_in_its_person(listed_client, signing_key, audience):
+    admin = me(listed_client, **{FORWARDED: assertion(signing_key, aud=audience)})
+    assert admin.status_code == 200
+    assert admin.json()["username"] == "owner@example.com"
+    assert admin.json()["is_admin"] is True
+    member = assertion(
+        signing_key, aud=audience, sub="accounts.google.com:1002", email="member@example.com"
+    )
+    response = me(listed_client, **{FORWARDED: member})
+    assert response.status_code == 200
+    assert response.json()["username"] == "member@example.com"
+    assert response.json()["is_admin"] is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"aud": AUDIENCE},
+        {"aud": UNLISTED},
+        {"aud": OMIT},
+        {"iss": "https://accounts.google.com"},
+        {"exp": int(time.time()) - 60},
+        {"sub": "securetoken.google.com/example-project:1001"},
+        {"email": SERVICE_ACCOUNT},
+        {"hd": OMIT},
+        {"hd": "other.example.net"},
+        {"email": "person@gmail.com"},
+    ],
+)
+def test_forwarded_assertion_keeps_every_check(listed_client, db, signing_key, overrides):
+    before = len(db.list_users())
+    token = assertion(signing_key, **{"aud": LISTED[0], **overrides})
+    response = me(listed_client, **{FORWARDED: token})
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid IAP assertion"}
+    assert len(db.list_users()) == before
+
+
+def test_forwarded_assertion_keeps_signature_and_cross_site_checks(listed_client, signing_key):
+    for bad in ("not-a-jwt", assertion(ec_key(), aud=LISTED[0])):
+        assert me(listed_client, **{FORWARDED: bad}).status_code == 401
+    signed = {FORWARDED: assertion(signing_key, aud=LISTED[0])}
+    assert listed_client.post("/api/auth/logout", headers=signed).status_code == 403
+    response = listed_client.post("/api/auth/logout", headers={**signed, **FROM_DASHBOARD})
+    assert response.status_code == 200
+
+
+def test_forwarded_assertion_needs_a_listed_audience(iap_client, signing_key):
+    for audience in (AUDIENCE, LISTED[0]):
+        token = assertion(signing_key, aud=audience)
+        assert me(iap_client, **{FORWARDED: token}).status_code == 401
+
+
+def test_the_own_audience_is_never_forwarded_even_when_listed(
+    db, iap_client, signing_key, monkeypatch
+):
+    monkeypatch.setenv(EXTRA, f"{AUDIENCE},{LISTED[0]}")
+    monkeypatch.setenv(DOMAINS, "example.com")
+    client = make_client(db)
+    for audience in (AUDIENCE, [AUDIENCE], [LISTED[0], AUDIENCE]):
+        token = assertion(signing_key, aud=audience)
+        refused = me(client, **{FORWARDED: token})
+        assert refused.status_code == 401
+        assert refused.json() == {"error": "Invalid IAP assertion"}
+        assert me(client, token).status_code == 200
+
+
+def test_the_iap_header_decides_alone_when_both_are_sent(listed_client, signing_key):
+    member = assertion(
+        signing_key, aud=LISTED[0], sub="accounts.google.com:1002", email="member@example.com"
+    )
+    both = me(listed_client, assertion(signing_key), **{FORWARDED: member})
+    assert both.json()["username"] == "owner@example.com"
+    assert me(listed_client, assertion(signing_key), **{FORWARDED: "bad"}).status_code == 200
+    assert me(listed_client, "bad", **{FORWARDED: member}).status_code == 401
+    # A proxy may leave an empty copy in front of the one that has a value.
+    repeated = [(HEADER, ""), (HEADER, "bad"), (FORWARDED, member)]
+    response = listed_client.get("/api/auth/me", headers=repeated)
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid IAP assertion"}
+    empty = [(HEADER, ""), (FORWARDED, member)]
+    assert listed_client.get("/api/auth/me", headers=empty).status_code == 200
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", " , "])

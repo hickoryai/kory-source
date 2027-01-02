@@ -11,6 +11,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A dry run of the scope backfill's `apply` and `undo`.** With `--dry-run` they check the
   owner's approval and each decision as the real commands do, print the same counts, and
   write nothing. See `docs/personal-scope-backfill.md`.
+- **A proxy can forward an IAP assertion in `X-Kory-Source-IAP-Assertion`.** Cloud Run
+  removes the standard IAP header from a proxy's request. The new header accepts only
+  audiences in `AUTH_IAP_EXTRA_AUDIENCES`, with the same checks and listed-domain rule.
+  Direct sign-in through IAP behaves as before. See `docs/sign-in.md`.
 
 ### Changed
 
