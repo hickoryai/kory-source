@@ -805,6 +805,76 @@ def reply_room(limit):
     return lambda page: limit - len(JSONResponse(_tool_success(1, page)).body)
 
 
+@pytest.mark.parametrize("words", ["plain ASCII", "Été 雪 🌲", 'A "quote"\\path\nsecond line'])
+def test_prompt_entry_budget_keeps_selection_at_reply_boundaries(monkeypatch, words):
+    def decision(index, body):
+        return {
+            "id": f"dec_{index:016x}",
+            "kind": "decision",
+            "title": f"Rule {index}",
+            "summary": "",
+            "body": body,
+            "author": "owner",
+            "source_url": "",
+            "decided_at": index,
+        }
+
+    first = decision(1, words * 180)
+    boundary = decision(2, words * 190)
+    blocker = decision(3, words * 300)
+    others = [decision(i, words * (191 + i % 3)) for i in range(4, 25)]
+    alias = {**first, "id": "dec_0000000000000025"}
+    small = decision(26, "A short independent rule.")
+    candidates = [first, blocker, boundary, *others, alias, small]
+
+    def pack(rows, limit):
+        payload = {
+            "single": True,
+            "multipart": True,
+            "kind": "plan",
+            "parts": [f"Exact proposal with {words}."],
+            "instructions": text_checks._current_instructions(),
+            "owner": "owner",
+            "corpus_total": len(candidates),
+        }
+        page = text_checks._pack_single(
+            "txt_test", payload, lambda: rows, set(), {}, set(), [], reply_room(limit), 1
+        )
+        return page, payload
+
+    # Locate the byte where the boundary decision first fits after the rejected blocker.
+    low, high = 100, 16_000
+    assert boundary["id"] not in pack([first, boundary], low)[1]["decisions"]
+    assert boundary["id"] in pack([first, boundary], high)[1]["decisions"]
+    while low < high:
+        middle = (low + high) // 2
+        if boundary["id"] in pack([first, boundary], middle)[1]["decisions"]:
+            high = middle
+        else:
+            low = middle + 1
+
+    entry = text_checks._prompt_entry
+    measured = []
+
+    def track_entry(key, statement):
+        measured.append(key)
+        return entry(key, statement)
+
+    for limit in range(low - 2, low + 3):
+        with monkeypatch.context() as patch:
+            patch.setattr(text_checks, "_prompt_entry", lambda key, statement: "")
+            expected_page, expected = pack(candidates, limit)
+        with monkeypatch.context() as patch:
+            patch.setattr(text_checks, "_prompt_entry", track_entry)
+            actual_page, actual = pack(candidates, limit)
+        assert actual_page == expected_page
+        assert list(actual["decisions"]) == list(expected["decisions"])
+        assert actual["same"] == expected["same"]
+        assert actual["prompt_slices"] == expected["prompt_slices"]
+        assert (boundary["id"] in actual["decisions"]) == (limit >= low)
+    assert measured
+
+
 def stored(tree, page):  # noqa: F811
     [(encoded,)] = tree.db.execute(
         "SELECT payload FROM registry_text_checks WHERE id = ?", (page["id"],)

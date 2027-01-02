@@ -1874,6 +1874,11 @@ def _left_out(payload: dict) -> int:
     return payload["corpus_total"] - len(payload["decisions"].keys() - set(others))
 
 
+def _prompt_entry(key: str, statement: str) -> str:
+    """The JSON object entry without the surrounding braces."""
+    return json.dumps({key: statement}, ensure_ascii=False)[1:-1]
+
+
 def _pack_single(
     job_id,
     payload,
@@ -1921,9 +1926,9 @@ def _pack_single(
         (cap + size - left) // 2 for cap, size, left in zip(full, empty, base, strict=True)
     )
 
-    def space(capacity: tuple[int, ...]) -> int:
+    def space(capacity: tuple[int, ...]) -> tuple[int, ...]:
         left = measured(_single_text(payload))
-        return min(
+        return tuple(
             cap - size + remaining
             for size, remaining, cap in zip(empty, left, capacity, strict=True)
         )
@@ -1931,7 +1936,7 @@ def _pack_single(
     def fit_citations() -> None:
         payload["sentences"] = [{f"s{index}": entry for index, entry in enumerate(sentences)}]
         payload["citation_omitted"] = 0
-        if space(priority_cap) < 0:
+        if min(space(priority_cap)) < 0:
             payload["sentences"] = []
             payload["citation_omitted"] = len(sentences)
 
@@ -1939,7 +1944,8 @@ def _pack_single(
     payload["has_matches"] = bool(candidates)
     if all(row["id"] in priority for row in candidates):
         priority_cap = full
-    ranked_room = None
+    ranked_room: tuple[int, ...] | None = None
+    ranked_overflow = False
     originals: dict[str, str] = {}
     citations_pending = bool(sentences)
     for row in candidates:
@@ -1953,8 +1959,19 @@ def _pack_single(
         if key not in priority:
             if ranked_room is None:
                 ranked_room = space(full)
-            if original is None and len(statement.encode()) > ranked_room:
-                continue
+            if original is None:
+                if len(statement.encode()) > min(ranked_room):
+                    continue
+                if ranked_overflow and key not in request_by_id:
+                    # A new ordinary entry adds at least its JSON fragment. Measuring
+                    # it through the reply envelope accounts for escaped characters
+                    # and repeated MCP payloads without rebuilding the full prompt.
+                    fragment = measured(_prompt_entry(key, statement))
+                    if any(
+                        before - after > left
+                        for before, after, left in zip(empty, fragment, ranked_room, strict=True)
+                    ):
+                        continue
         if original is None:
             batch[key] = statement
         else:
@@ -1970,11 +1987,13 @@ def _pack_single(
         if key in own_ticket:
             payload["same_ticket"].append(key)
         room = space(priority_cap if key in priority else full)
-        if room >= 0:
+        if min(room) >= 0:
             originals.setdefault(statement, key)
             if key not in priority:
                 ranked_room = room
             continue
+        if key not in priority:
+            ranked_overflow = True
         if original is None:
             del batch[key]
         else:
