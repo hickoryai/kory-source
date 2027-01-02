@@ -499,8 +499,12 @@ def _uses(reg: Registry, words: set[str], scope: WordScope) -> dict[str, list[st
     return found
 
 
-def sparse_uses(reg: Registry, words: Iterable[str], scope: WordScope) -> dict[str, list[str]]:
+def sparse_uses(
+    reg: Registry, words: Iterable[str], scope: WordScope
+) -> Iterator[dict[str, list[str]]]:
     """Like ``_uses``, for the words that at most ``GOAL_POSTINGS`` decisions use.
+
+    Each batch comes as soon as it is read in full, so running out of time keeps those before.
 
     Each word stops at the first posting over that, so a common one costs little. Only what
     counts is limited: a posting that is hidden or not in force never uses up the limit.
@@ -511,17 +515,17 @@ def sparse_uses(reg: Registry, words: Iterable[str], scope: WordScope) -> dict[s
         f"WHERE word = ? AND EXISTS (SELECT 1 FROM {_tables.table('decision')} "
         f"WHERE id = object_id AND {scope.where}) LIMIT {GOAL_POSTINGS + 1}) AS sparse"
     )
-    found: dict[str, list[str]] = {}
     ordered = sorted(words)
     for start in range(0, len(ordered), _WORD_BATCH):
         reg.db.check_search_deadline()
+        found: dict[str, list[str]] = {}
         batch = ordered[start : start + _WORD_BATCH]
         for word, object_id in reg.db.execute(
             " UNION ALL ".join([probe] * len(batch)),
             [value for each in batch for value in (each, *scope.params)],
         ):
             found.setdefault(word, []).append(object_id)
-    return {word: ids for word, ids in found.items() if len(ids) <= GOAL_POSTINGS}
+        yield {word: ids for word, ids in found.items() if len(ids) <= GOAL_POSTINGS}
 
 
 def _on_files(
