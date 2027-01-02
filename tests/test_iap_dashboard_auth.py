@@ -572,14 +572,18 @@ def test_forwarded_assertion_needs_a_listed_audience(iap_client, signing_key):
         assert me(iap_client, **{FORWARDED: token}).status_code == 401
 
 
-def test_listing_the_own_audience_keeps_the_person_check_when_forwarded(
+def test_the_own_audience_is_never_forwarded_even_when_listed(
     db, iap_client, signing_key, monkeypatch
 ):
-    monkeypatch.setenv(EXTRA, AUDIENCE)
+    monkeypatch.setenv(EXTRA, f"{AUDIENCE},{LISTED[0]}")
     monkeypatch.setenv(DOMAINS, "example.com")
     client = make_client(db)
-    token = assertion(signing_key, email=SERVICE_ACCOUNT)
-    assert me(client, **{FORWARDED: token}).status_code == 401
+    for audience in (AUDIENCE, [AUDIENCE], [LISTED[0], AUDIENCE]):
+        token = assertion(signing_key, aud=audience)
+        refused = me(client, **{FORWARDED: token})
+        assert refused.status_code == 401
+        assert refused.json() == {"error": "Invalid IAP assertion"}
+        assert me(client, token).status_code == 200
 
 
 def test_the_iap_header_decides_alone_when_both_are_sent(listed_client, signing_key):
@@ -590,6 +594,13 @@ def test_the_iap_header_decides_alone_when_both_are_sent(listed_client, signing_
     assert both.json()["username"] == "owner@example.com"
     assert me(listed_client, assertion(signing_key), **{FORWARDED: "bad"}).status_code == 200
     assert me(listed_client, "bad", **{FORWARDED: member}).status_code == 401
+    # A proxy may leave an empty copy in front of the one that has a value.
+    repeated = [(HEADER, ""), (HEADER, "bad"), (FORWARDED, member)]
+    response = listed_client.get("/api/auth/me", headers=repeated)
+    assert response.status_code == 401
+    assert response.json() == {"error": "Invalid IAP assertion"}
+    empty = [(HEADER, ""), (FORWARDED, member)]
+    assert listed_client.get("/api/auth/me", headers=empty).status_code == 200
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", " , "])

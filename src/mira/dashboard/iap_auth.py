@@ -113,7 +113,7 @@ class IapSettings:
             assertion,
             signing_key.key,
             algorithms=["ES256"],
-            audience=[*([] if forwarded else [self.audience]), *self.extra_audiences],
+            audience=[self.audience, *self.extra_audiences],
             issuer=ISSUER,
             options={"require": ["iss", "aud", "exp", "iat", "sub", "email"]},
             leeway=_CLOCK_SKEW_SECONDS,
@@ -126,9 +126,12 @@ class IapSettings:
         if not isinstance(email, str) or not _EMAIL.fullmatch(email):
             raise ValueError("Invalid IAP email")
         email = email.lower()
-        # Only the deployment's own audience, exactly, straight from IAP, skips
-        # the person check.
-        if forwarded or claims["aud"] != self.audience:
+        audience = claims["aud"]
+        # A proxy never receives the deployment's own audience, listed twice or not.
+        if forwarded and self.audience in (audience if isinstance(audience, list) else [audience]):
+            raise ValueError("The deployment audience cannot be forwarded")
+        # Only the deployment's own audience, exactly, skips the person check.
+        if audience != self.audience:
             self._require_listed_person(email, claims.get("hd"))
         return match.group(1), email, email in self.admins
 

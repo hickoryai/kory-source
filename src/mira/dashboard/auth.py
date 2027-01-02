@@ -450,8 +450,8 @@ class AuthMiddleware:
         """
         if self.iap is None:
             return JSONResponse(status_code=503, content={"error": "Sign-in is unavailable"})
-        assertion = request.headers.get(iap_auth.ASSERTION_HEADER, "")
-        # IAP's own header decides alone when present, even if it is invalid.
+        # IAP's own header decides alone when any copy has a value, even an invalid one.
+        assertion = next(filter(None, request.headers.getlist(iap_auth.ASSERTION_HEADER)), "")
         forwarded = not assertion
         if forwarded:
             assertion = request.headers.get(iap_auth.FORWARDED_ASSERTION_HEADER, "")
