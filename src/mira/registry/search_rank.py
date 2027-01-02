@@ -332,8 +332,9 @@ def split_words(text: str) -> list[str]:
 
 # Words that only look like a form of another word.
 _WHOLE_WORDS = frozenset(
-    {
+    [
         "alias",
+        "always",
         "atlas",
         "bias",
         "canvas",
@@ -342,14 +343,25 @@ _WHOLE_WORDS = frozenset(
         "foundation",
         "lens",
         "news",
+        "this",
         "vacation",
-    }
+    ]
 )
 # Plurals of words in ``u``. Other words in ``us`` are singular, such as ``status``.
 _U_PLURALS = frozenset({"cpus", "gpus", "menus"})
-_EE_PAST = frozenset({"agreed", "decreed", "freed", "guaranteed"})
-# Past forms of verbs in ``i``. Others in ``ied`` come from ``y``, such as ``copied``.
-_I_PAST = frozenset({"skied", "taxied"})
+# Forms that the rules would take to another word.
+_IRREGULAR_FORMS = {
+    "agreed": "agree",
+    "decreed": "decree",
+    "does": "do",
+    "doing": "do",
+    "freed": "free",
+    "goes": "go",
+    "going": "go",
+    "guaranteed": "guarantee",
+    "skied": "ski",
+    "taxied": "taxi",
+}
 # Words that are another word without their last ``e``, such as ``local``.
 _KEEP_E = frozenset(
     {"envelope", "humane", "locale", "morale", "paste", "range", "rationale", "unite"}
@@ -361,7 +373,13 @@ _SHORT = r"(?:[^aeiou]*qu|[^aeiouy]*|y)[aeiouy][^aeiouwxy]"
 _SHORT_BASE = re.compile(_SHORT)
 _SHORT_WITH_E = re.compile(_SHORT + "e")
 _VOWEL = re.compile("[aeiouy]")
-_DOUBLED_END = re.compile(r"([^aeiouy])\1\Z")
+# An ending doubles the last letter of ``plan``. ``pass``, ``staff`` and ``call`` have their own
+# double, and so have longer words made from one like ``call``, such as ``recall``.
+_ADDED_DOUBLE = re.compile(r".*([^aeiouyfls])\1")
+_OWN_LL = re.compile(
+    r"(?:[^aeiou]*qu|[^aeiouy]*)[aeiouy]ll"
+    "|.*(?:call|croll|fill|kill|nroll|pull|sell|spell|stall|still|tell|wall)"
+)
 
 
 def _singular(word: str) -> str:
@@ -372,30 +390,31 @@ def _singular(word: str) -> str:
     if word.endswith("ies") and len(word) > 4 and word not in _NOT_Y_PLURAL:
         return word[:-3] + "y"
     if word.endswith("es") and len(word) > 4 and word[:-2].endswith(_ES_AFTER):
-        return _with_e(word[:-2])
+        return _base(word[:-2])
     return word[:-1]
 
 
-def _with_e(base: str) -> str:
-    """The word that lost its ending, with the ``e`` that a short one lost too."""
-    if base in _IRREGULAR_BASES:
-        return _IRREGULAR_BASES[base]
-    return base + "e" if _SHORT_BASE.fullmatch(base) else base
+def _base(cut: str) -> str:
+    """The word that lost its ending, without what the ending added or with what it took."""
+    if cut in _IRREGULAR_BASES:
+        return _IRREGULAR_BASES[cut]
+    if _SHORT_BASE.fullmatch(cut):
+        return cut + "e"
+    added = cut.endswith("ll") and not _OWN_LL.fullmatch(cut)
+    return cut[:-1] if len(cut) > 3 and (added or _ADDED_DOUBLE.fullmatch(cut)) else cut
 
 
 def _uninflected(word: str) -> str:
+    if word in _IRREGULAR_FORMS:
+        return _IRREGULAR_FORMS[word]
     word = _singular(word)
     if word in _WHOLE_WORDS:
         return word
-    if word in _EE_PAST:
-        return word[:-1]
-    if word in _I_PAST:
-        return word[:-2]
     if word.endswith("ied") and len(word) > 4:
         return word[:-3] + "y"
     if word.endswith("ation") and len(word) > 7 and not word.endswith("station"):
         # ``rotation`` is from ``rotate``, and ``installation`` from ``install``.
-        return word[:-3] if len(word) == 8 else _with_e(word[:-5])
+        return word[:-3] if len(word) == 8 else _base(word[:-5])
     if word.endswith("ly") and len(word) > 5 and word[-3] not in "abiopu":
         return word[:-2]
     for suffix in ("ing", "ed"):
@@ -403,7 +422,7 @@ def _uninflected(word: str) -> str:
         if base == word or word.endswith("eed") or not _VOWEL.search(base):
             continue
         if len(base) > 2 or _SHORT_BASE.fullmatch(base):
-            return _with_e(base)
+            return _base(base)
     return word
 
 
@@ -425,8 +444,8 @@ def same_form(word: str) -> str:
         and base not in _KEEP_E
         and not _SHORT_WITH_E.fullmatch(base)
     ):
-        base = base[:-1]
-    return base[:-1] if len(base) > 3 and _DOUBLED_END.search(base) else base
+        return base[:-1]
+    return base
 
 
 def rank_passages(
