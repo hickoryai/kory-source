@@ -76,8 +76,12 @@ _SYSTEM = (
 )
 
 
+def judge_statement_prefix(kind: str) -> str:
+    return f"[{kind}] "
+
+
 def judge_statement(obj: dict) -> str:
-    parts = [f"[{obj['kind']}] {obj['title']}"]
+    parts = [judge_statement_prefix(obj["kind"]) + obj["title"]]
     if obj.get("summary"):
         parts.append(obj["summary"])
     if obj.get("body"):

@@ -19,6 +19,7 @@ from tests.test_registry_text_check import (  # noqa: F401
     CHILD,
     EPIC,
     FRESH,
+    OTHER_TICKET,
     OWNER,
     READS,
     addition,
@@ -1293,7 +1294,7 @@ OLDER_UNLINKED_CASES = {
 }
 
 
-async def seed_older_unlinked_case(registry, spec):
+async def seed_older_unlinked_case(registry, spec, *, varied=False):
     key = await record(registry, body=spec["rule"])
     related = await record(registry, body=spec["related"])
     with registry.db.transaction():
@@ -1317,6 +1318,8 @@ async def seed_older_unlinked_case(registry, spec):
                 if i < 400
                 else "Proofread training illustrations and update the glossary for workshop attendees."
             )
+            if varied:
+                body = f"{body} File workshop example {i}."
             registry.db.execute(
                 "INSERT INTO registry_decisions (id,title,body,author,author_kind,authority_tier,wording_source,scope,created_at) "
                 "VALUES (?, ?, ?, ?, 'human', 'explicit_human', 'bot_steering', 'org', ?)",
@@ -1324,6 +1327,114 @@ async def seed_older_unlinked_case(registry, spec):
             )
     search_words.reindex(registry.db, [key, related] + [f"dec_{i:016x}" for i in range(2000)])
     return key
+
+
+def unpack_decision_prefix(prompt):
+    prefix = prompt.pop("decision_prefix", "")
+    prompt["decisions"] = {key: prefix + value for key, value in prompt["decisions"].items()}
+    return prompt
+
+
+@pytest.mark.parametrize("theme", OLDER_UNLINKED_CASES)
+async def test_scoped_goal_uses_shared_prefix_without_displacing_a_rule(
+    tree,  # noqa: F811
+    theme,
+    monkeypatch,
+):
+    spec = OLDER_UNLINKED_CASES[theme]
+    target = await seed_older_unlinked_case(tree, spec, varied=True)
+    goal_text = {
+        "private_trial": "Review whether isolated testing respects the team rollout boundary.",
+        "unified_app": "Exercise the test host on an authorized machine before recording the migration.",
+    }[theme]
+    goal = await record(tree, body=goal_text, ticket=EPIC)
+    room = reply_room(16_000)
+    text = spec["zero"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(text_checks, "_pack_goal_match", lambda *args: None)
+        page = start(tree, text, bytes_left=room)
+        baseline = shown(page, assembled(tree, page, bytes_left=room))
+        before = stored(tree, page)
+    assert target not in before["decisions"]
+
+    page = start(tree, text, bytes_left=room)
+    raw = shown(page, assembled(tree, page, bytes_left=room))
+    assert raw["decision_prefix"] == "[decision] "
+    assert raw["text"] == text
+    assert raw["request"] == baseline["request"]
+    assert set(raw["request"]) == {goal}
+    sent = unpack_decision_prefix(raw)
+    payload = stored(tree, page)
+    assert list(payload["decisions"]) == [*before["decisions"], target]
+    assert sent["decisions"] == baseline["decisions"] | {
+        target: text_checks._statement(tree.get(target))
+    }
+    assert set(payload["comparison_omitted"]) == set(before["comparison_omitted"]) - {target}
+    assert payload["snapshot"] == before["snapshot"]
+    assert payload["settlement_dates"] == before["settlement_dates"] | {target: 1}
+    [entry] = [row for row in payload["comparison_coverage"] if row["decision_id"] == target]
+    assert entry["selected_by"] == "indexed_owner_goal"
+    assert entry["comparison_revision"] == text_checks.comparison_revision(tree.get(target))
+
+    done = finish(tree, page, prompt="\n\n" + json.dumps(sent, ensure_ascii=False))[
+        "decision_check"
+    ]
+    later = start(tree, text, bytes_left=room)
+    assert later["state"] == "succeeded"
+    assert later["decision_check"]["coverage_receipt"] == done["coverage_receipt"]
+    assert done["checked_input"]["text"] == text
+
+    for ticket in ("", OTHER_TICKET):
+        denied = text_checks.submit(
+            tree,
+            {"session": FRESH.session, "text": text, "ticket": ticket},
+            AGENT,
+            FRESH,
+            READS,
+            bytes_left=room,
+        )
+        prompt = shown(denied, assembled(tree, denied, bytes_left=room))
+        assert "decision_prefix" not in prompt and target not in prompt["decisions"]
+
+
+async def test_goal_prompt_preserves_literal_prefixes_aliases_and_dates(tree):  # noqa: F811
+    text = '[decision] Preserve "Café" and \\windows\\paths.\nKeep 雪 and 🌲.'
+    first = await record(tree, session="previous", body=text)
+    alias = await record(tree, session="second", body=text)
+    grant = await record(tree, body="Retain today's records.", ticket=CHILD)
+    tree.db.execute("UPDATE registry_decisions SET decided_at = ? WHERE id = ?", (18.25, first))
+    tree.db.execute("UPDATE registry_decisions SET decided_at = ? WHERE id = ?", (19.75, alias))
+    room = reply_room(16_000)
+    page = start(tree, bytes_left=room)
+    baseline = shown(page, assembled(tree, page, bytes_left=room))
+    payload = stored(tree, page)
+    assert set(baseline["same_ticket"]) == {grant}
+    canonical = next(
+        key for key, ids in baseline["aliases"].items() if {key, *ids} == {first, alias}
+    )
+    assert baseline["dates"][first] == 18.25 and baseline["dates"][alias] == 19.75
+
+    # Exercise the wire format in isolation. Use an unselected candidate for the extra entry.
+    other = await record(tree, body="Check the receipts for this quarter.")
+    extra = tree.get(other)
+    augmented, packed = text_checks._pack_goal_match(
+        page["id"], payload, extra, room, page["revision"]
+    )
+    assert room(packed) >= 0
+    sent = shown(packed, "".join(augmented["prompt_slices"]))
+    assert sent["decisions"][canonical] == text
+    restored = unpack_decision_prefix(sent)
+    assert restored == {
+        **baseline,
+        "decisions": baseline["decisions"] | {other: text_checks._statement(extra)},
+        "dates": baseline["dates"] | {other: extra["decided_at"]},
+    }
+    assert augmented["decisions"].keys() == payload["decisions"].keys() | {other}
+    assert augmented["batches"][0][canonical] == "[decision] " + text
+    assert augmented["same"] == payload["same"]
+    mixed = {**extra, "kind": "work"}
+    assert text_checks._pack_goal_match(page["id"], payload, mixed, room, page["revision"]) is None
 
 
 @pytest.mark.parametrize("theme", OLDER_UNLINKED_CASES)

@@ -39,11 +39,16 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from mira import decision_checks
 from mira.registry import agent_requirements, area_authors, screening, search_rank, wording
 from mira.registry.access import AccessContext, context_for_actor
-from mira.registry.conflicts import MAX_CANDIDATES, judge_statement, parse_judgment
+from mira.registry.conflicts import (
+    MAX_CANDIDATES,
+    judge_statement,
+    judge_statement_prefix,
+    parse_judgment,
+)
 from mira.registry.decision_evidence import Evidence
 from mira.registry.model import Actor, Forbidden, NotFound, RegistryError
 from mira.registry.pair_comparisons import comparison_revision
-from mira.registry.service import Registry
+from mira.registry.service import Registry, _index_words, _words
 
 logger = logging.getLogger(__name__)
 
@@ -1069,7 +1074,8 @@ def _area_decisions(
     earlier: Iterable[str] = (),
     session: str = "",
     replacement_lookup: Callable[[Registry], set[str]] | None = None,
-    indexed_words: Callable[[dict[str, list[str]], int], None] | None = None,
+    indexed_words: area_authors._IndexedWords | None = None,
+    goal_words: frozenset[str] = frozenset(),
 ) -> tuple[list[dict], bool, set[str], str | None, set[str], set[str] | None]:
     """Other authors' shared decisions in the areas ``text`` would change, whether the
     search finished, and which of ``earlier`` may still be live.
@@ -1108,6 +1114,7 @@ def _area_decisions(
                     platform,
                     file_decisions,
                     indexed_words,
+                    goal_words,
                 ):
                     areas.append(area)
                     reader.db.check_search_deadline()
@@ -1290,12 +1297,23 @@ def submit(
 
     own = {row["id"] for row in owned}
     word_clues: dict[str, list[tuple[int, str]]] = {}
+    goal_clues: dict[str, list[tuple[int, str]]] = {}
+    request, tickets, scope = (
+        _owner_request(reg, ticket.strip(), owned, access)
+        if owned
+        else ([], [], "no_owner_decisions")
+    )
+    goal_words = frozenset()
+    if strict and not scope:
+        excerpts = " ".join(entry["text"][:1024] for entry in request[:8])
+        goal_words = frozenset(_index_words(_words(excerpts))) - search_rank.STOPWORDS
 
-    def indexed_words(uses: dict[str, list[str]], total: int) -> None:
+    def indexed_words(uses: dict[str, list[str]], total: int, goal: frozenset[str]) -> None:
         # Investigation accepts a lone rare word. Reuse the area search's
         # readable postings to keep those clues beside the aggregate ranking.
         limit = search_rank.rare_document_limit(total)
         hits: dict[str, list[tuple[int, str]]] = {}
+        context: dict[str, list[tuple[int, str]]] = {}
         for word, ids in uses.items():
             if (
                 len(ids) <= limit
@@ -1303,10 +1321,12 @@ def submit(
                 and search_rank.stem(word) not in _GENERIC_CHECK_TERMS
                 and word not in ("no", "not", "never")
             ):
+                clues = context if word in goal else hits
                 for key in ids:
                     if key in own:
-                        hits.setdefault(key, []).append((len(ids), word))
+                        clues.setdefault(key, []).append((len(ids), word))
         word_clues.update(hits)
+        goal_clues.update(context)
 
     area, area_finished, standing, repo, file_decisions, replacements = _area_decisions(
         reg,
@@ -1317,6 +1337,7 @@ def submit(
         evidence.session,
         replacement_lookup if amendments else None,
         indexed_words if strict and own else None,
+        goal_words,
     )
     replacement_lookup_failed = replacements is None
     replacements = replacements or set()
@@ -1328,25 +1349,19 @@ def submit(
         "status": "ran" if area_finished else "not_run",
         "reason": "" if area_finished else "area_lookup_failed",
     }
-    request: list[dict] = []
-    tickets: list[str] = []
-    if owned:
-        request, tickets, scope = _owner_request(reg, ticket.strip(), owned, access)
-    else:
-        scope = "no_owner_decisions"
-        # A check that found something needs a new job to say what became of it.
-        if not (sentences or area or earlier_findings):
-            return _result_page(
-                job_id,
-                {
-                    **_decision_check(reasons=[scope]),
-                    "selected": 0,
-                    "corpus_total": 0,
-                    "area": {**searched, "compared": 0},
-                },
-                0,
-                bytes_left,
-            )
+    # A check that found something needs a new job to say what became of it.
+    if not (owned or sentences or area or earlier_findings):
+        return _result_page(
+            job_id,
+            {
+                **_decision_check(reasons=[scope]),
+                "selected": 0,
+                "corpus_total": 0,
+                "area": {**searched, "compared": 0},
+            },
+            0,
+            bytes_left,
+        )
     linked = reg.decisions_of_tickets(tickets) if scope else {entry["id"] for entry in request}
     live = owned
     told = _current_instructions()
@@ -1459,6 +1474,22 @@ def submit(
         bytes_left,
         revision,
     )
+    if page is not None and area_finished and not replacement_lookup_failed and goal_clues:
+        existing = priority | anchored_ids | payload["decisions"].keys()
+        existing.update(row["id"] for row in [*indexed, *contextual, *recent])
+        candidate = next(
+            (
+                row
+                for row in _indexed_owner_candidates(live, goal_clues)
+                if row["id"] not in existing
+            ),
+            None,
+        )
+        if candidate is not None and (
+            augmented := _pack_goal_match(job_id, payload, candidate, bytes_left, revision)
+        ):
+            payload, page = augmented
+            prose[candidate["id"]] = "indexed_owner_goal"
     payload["comparison_coverage"] = [
         {
             "decision_id": row["id"],
@@ -1879,6 +1910,32 @@ def _prompt_entry(key: str, statement: str) -> str:
     return json.dumps({key: statement}, ensure_ascii=False)[1:-1]
 
 
+def _pack_goal_match(
+    job_id: str, payload: dict, row: dict, bytes_left: _BytesLeft, revision: int
+) -> tuple[dict, dict] | None:
+    """Try one extra complete decision after the ordinary pack is frozen."""
+    prefix = judge_statement_prefix(row["kind"])
+    if not payload["batches"]:
+        return None
+    [batch] = payload["batches"]
+    # Stored statements include their generated kind. Factor it only if shared.
+    if any(not statement.startswith(prefix) for statement in batch.values()):
+        return None
+    key = row["id"]
+    augmented = {
+        **payload,
+        "decision_prefix": prefix,
+        "batches": [{**batch, key: _statement(row)}],
+        "decisions": {**payload["decisions"], key: [row["author"], row["source_url"]]},
+    }
+    if row["decided_at"]:
+        augmented["settlement_dates"] = {**payload["settlement_dates"], key: row["decided_at"]}
+    page = _issue_prompt(job_id, augmented, bytes_left, revision)
+    if page is None or len(augmented["prompt_slices"]) > len(payload["prompt_slices"]):
+        return None
+    return augmented, page
+
+
 def _pack_single(
     job_id,
     payload,
@@ -2288,7 +2345,19 @@ def _single_text(payload: dict) -> str:
         shown.update(json.loads(sentences))
     if history:
         shown["request_history"] = history
-    return "\n\n".join(sections) + "\n\n" + json.dumps(shown, ensure_ascii=False)
+    separators = None
+    if prefix := payload.get("decision_prefix"):
+        shown["decision_prefix"] = prefix
+        shown["decisions"] = {key: statement[len(prefix) :] for key, statement in decisions.items()}
+        sections.append(
+            "The generated prefix in decision_prefix applies to each decision statement."
+        )
+        separators = (",", ":")
+    return (
+        "\n\n".join(sections)
+        + "\n\n"
+        + json.dumps(shown, ensure_ascii=False, separators=separators)
+    )
 
 
 def _single_size_limit(job_id, payload, bytes_left, revision, *, changed=False) -> dict:
