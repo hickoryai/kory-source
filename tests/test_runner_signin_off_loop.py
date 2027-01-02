@@ -545,7 +545,9 @@ async def test_slow_sign_in_read_does_not_hold_other_requests(db, monkeypatch, p
         monkeypatch.setenv("AUTH_IAP_AUDIENCE", "/projects/1/global/backendServices/1")
         monkeypatch.setattr("mira.dashboard.iap_auth.start_key_refresh", lambda: None)
         monkeypatch.setattr(
-            IapSettings, "identity", lambda _self, _assertion: ("1001", "owner@example.com", True)
+            IapSettings,
+            "identity",
+            lambda _self, _assertion, *, forwarded: ("1001", "owner@example.com", True),
         )
         headers[ASSERTION_HEADER] = "assertion"
         gate = Gate(monkeypatch, db, "iap_user")
