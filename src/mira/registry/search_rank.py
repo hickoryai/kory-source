@@ -332,11 +332,24 @@ def split_words(text: str) -> list[str]:
 
 # Words that only look like a form of another word.
 _WHOLE_WORDS = frozenset(
-    {"alias", "atlas", "bias", "canvas", "collation", "embed", "foundation", "lens", "news"}
+    {
+        "alias",
+        "atlas",
+        "bias",
+        "canvas",
+        "collation",
+        "embed",
+        "foundation",
+        "lens",
+        "news",
+        "vacation",
+    }
 )
 # Plurals of words in ``u``. Other words in ``us`` are singular, such as ``status``.
 _U_PLURALS = frozenset({"cpus", "gpus", "menus"})
 _EE_PAST = frozenset({"agreed", "decreed", "freed", "guaranteed"})
+# Past forms of verbs in ``i``. Others in ``ied`` come from ``y``, such as ``copied``.
+_I_PAST = frozenset({"skied", "taxied"})
 # Words that are another word without their last ``e``, such as ``local``.
 _KEEP_E = frozenset(
     {"envelope", "humane", "locale", "morale", "paste", "range", "rationale", "unite"}
@@ -376,6 +389,8 @@ def _uninflected(word: str) -> str:
         return word
     if word in _EE_PAST:
         return word[:-1]
+    if word in _I_PAST:
+        return word[:-2]
     if word.endswith("ied") and len(word) > 4:
         return word[:-3] + "y"
     if word.endswith("ation") and len(word) > 7 and not word.endswith("station"):

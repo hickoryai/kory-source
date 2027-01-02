@@ -2073,6 +2073,12 @@ async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(
         "station stations",
         "embed embeds embedded embedding",
         "private privately",
+        "ski skis skied skiing",
+        "taxi taxis taxied taxiing",
+        "vacation vacations",
+        "vacate vacates vacated vacating",
+        "comply complies complied complying",
+        "supply supplies supplied supplying",
     ],
 )
 def test_forms_of_one_word_are_the_same(forms):
@@ -2099,6 +2105,10 @@ def test_forms_of_one_word_are_the_same(forms):
         "found foundation",
         "cols collation",
         "read ready",
+        "skied sky",
+        "vacation vacate",
+        "vacations vacated",
+        "reapply reap",
         "new news",
         "string stringent",
         "server serve",
