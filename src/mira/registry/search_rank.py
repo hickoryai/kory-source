@@ -378,7 +378,7 @@ _VOWEL = re.compile("[aeiouy]")
 # their own double, and so have longer words made from one like ``call``, such as ``recall``.
 # A few words in ``z`` do get a second one, such as ``quiz``. ``control``, ``patrol``,
 # ``petrol`` and ``carol`` are not made from ``roll``.
-_ADDED_DOUBLE = re.compile(r".*([^aeiouyflsz])\1|(?:bi|fe|qui|spa|whi|wi)zz")
+_ADDED_DOUBLE = re.compile(r".*([^aeiouyflsz])\1|(?:bi|fe|(?:pre|re)?qui|spa|whi|wi)zz")
 _OWN_LL = re.compile(
     r"(?:[^aeiou]*qu|[^aeiouy]*)[aeiouy]ll"
     "|.*(?:call|fill|grill|kill|pull|sell|spell|stall|still|tell|wall)"

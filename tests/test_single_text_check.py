@@ -1879,6 +1879,8 @@ async def test_a_common_topic_in_another_form_is_not_a_rare_word(tree):  # noqa:
         ("fuzzing", "fuzz"),
         ("reroll", "rerolled"),
         ("goings", "going"),
+        ("prequiz", "prequizzes"),
+        ("requizzing", "requiz"),
     ],
 )
 async def test_a_rare_topic_is_found_in_another_form(tree, said, ruled):  # noqa: F811
@@ -2099,6 +2101,8 @@ async def test_a_longer_word_that_begins_alike_does_not_make_a_rare_word_common(
         "process processes processed processing",
         "discuss discusses discussed discussing",
         "quiz quizzes quizzed quizzing",
+        "prequiz prequizzes prequizzed prequizzing",
+        "requiz requizzes requizzed requizzing",
         "whiz whizz whizzes whizzed whizzing",
         "fez fezzes",
         "wiz wizzes",
@@ -2160,6 +2164,7 @@ def test_forms_of_one_word_are_the_same(forms):
         "mass mas",
         "fuzz fuse fuze",
         "fuzzed fused fuzed",
+        "quizzes prequizzes requizzes",
         "reroll role",
         "rerolled controlled patrolled",
         "goings goring",
