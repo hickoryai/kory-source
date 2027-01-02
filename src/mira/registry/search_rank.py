@@ -375,13 +375,13 @@ _SHORT_WITH_E = re.compile(_SHORT + "e")
 _VOWEL = re.compile("[aeiouy]")
 # An ending doubles the last letter of ``plan``. ``pass``, ``staff``, ``fuzz`` and ``call`` have
 # their own double, and so have longer words made from one like ``call``, such as ``recall``.
-# A few words in ``z`` do get a second one, such as ``quiz``. ``control``, ``patrol`` and
-# ``carol`` are not made from ``roll``.
-_ADDED_DOUBLE = re.compile(r".*(?:([^aeiouyflsz])\1|(?:fe|qui|whi)zz)")
+# A few words in ``z`` do get a second one, such as ``quiz``. ``control``, ``patrol``,
+# ``petrol`` and ``carol`` are not made from ``roll``.
+_ADDED_DOUBLE = re.compile(r".*(?:([^aeiouyflsz])\1|(?:bi|fe|qui|spa|whi|wi)zz)")
 _OWN_LL = re.compile(
     r"(?:[^aeiou]*qu|[^aeiouy]*)[aeiouy]ll"
     "|.*(?:call|fill|grill|kill|pull|sell|spell|stall|still|tell|wall)"
-    "|.*(?<!ca)(?<!cont)(?<!pat)roll"
+    "|.*(?<!ca)(?<!cont)(?<!pat)(?<!pet)roll"
 )
 
 
