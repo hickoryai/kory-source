@@ -137,6 +137,7 @@ DEFAULT_DECISION_LIMIT = 5
 # A free-text question with no repository still gets this many decision matches.
 QUESTION_MATCHES = 5
 _DETAIL_TOOLS = {"search_decisions", "get_live_decisions", "get_context", "ask_source_question"}
+_CONTEXT_PAGE = 50
 _SEARCH_CONCURRENCY = 3
 _SEARCH_SLOT_WAIT_SECONDS = 1.5
 _search_slots = BoundedSemaphore(_SEARCH_CONCURRENCY)
@@ -591,7 +592,11 @@ TOOLS = [
         "confidence. Every answer adds stale and stale_sources: stale is true when an in-scope "
         "source input is behind its threshold or freshness could not be read. For a "
         "ticket, records are short rows and only the newest comments come back, each "
-        'cut; pass detail="full" for whole records and every comment.',
+        'cut; pass detail="full" for whole records and every comment. Repository '
+        "context returns short rows or whole records with full detail. A full record "
+        "that exceeds the reply limit by itself can be marked shortened. A record with "
+        "oversized metadata may contain only its ID and the shortened marker. When next_offset "
+        "is present, pass it as offset with the same filters and detail to continue.",
         {
             "detail": _DETAIL,
             "work_id": _STR,
@@ -601,6 +606,7 @@ TOOLS = [
             "paths": _STRS,
             "symbols": _STRS,
             "concepts": _STRS,
+            "offset": {"type": "integer", "minimum": 0},
         },
         [],
     ),
@@ -1216,14 +1222,22 @@ async def _bounded_id_read(reg: Any, args: dict, actor: Actor, access: Any) -> _
 
 
 def _context(reg: Any, args: dict, access: Any) -> dict:
-    return reg.context_for_paths(
+    offset = args.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    rows = reg.context_for_paths(
         str(args.get("repo") or ""),
         args.get("paths") or [],
         platform=str(args.get("platform") or ""),
         symbols=args.get("symbols") or [],
         concepts=args.get("concepts") or [],
         access=access,
+        page=slice(offset, offset + _CONTEXT_PAGE + 1),
     )
+    payload: dict = {"items": rows[:_CONTEXT_PAGE]}
+    if len(rows) > _CONTEXT_PAGE:
+        payload["next_offset"] = offset + _CONTEXT_PAGE
+    return payload
 
 
 def _work_context(
@@ -1801,9 +1815,40 @@ async def _tool_reply(
 async def _context_reply(
     msg_id: Any, args: dict, payload: dict, actor: Actor, claims: dict | None, limit: int
 ) -> dict:
-    """Add ``guidance`` to a repository-scoped answer, unless it fails or would not fit."""
+    """Fit a repository page to the wire limit, then add guidance if it fits too."""
     from mira.registry import get_registry
 
+    if "items" in payload and "work" not in payload and _reply_size(msg_id, payload) > limit:
+        items = payload["items"]
+        offset = args.get("offset", 0)
+        # A full record can be large. Keep the largest prefix that fits and
+        # calculate the continuation from the rows actually sent.
+        low, high = 1, len(items) - 1
+        fitted = None
+        while low <= high:
+            count = (low + high) // 2
+            page = {**payload, "items": items[:count], "next_offset": offset + count}
+            if _reply_size(msg_id, page) <= limit:
+                fitted = page
+                low = count + 1
+            else:
+                high = count - 1
+        if fitted is None:
+            first = {**payload, "items": items[:1]}
+            if len(items) > 1 or "next_offset" in payload:
+                first["next_offset"] = offset + 1
+            if items and compact_results.wants_full(args):
+                short = compact_results.repository_context(first)
+                short["items"][0]["shortened"] = True
+                if _reply_size(msg_id, short) <= limit:
+                    fitted = short
+            if fitted is None and items:
+                identity = {**first, "items": [{"id": items[0]["id"], "shortened": True}]}
+                if _reply_size(msg_id, identity) <= limit:
+                    fitted = identity
+            if fitted is None:
+                return _oversize_reply(msg_id, "get_context", _reply_size(msg_id, first), limit)
+        payload = fitted
     reply = _tool_success(msg_id, payload)
     try:
         summary = await _on_thread(
@@ -1848,10 +1893,15 @@ def _shape(name: str, args: dict, payload: dict) -> dict:
         if full or args.get("ids") is not None:
             return compact_results.dedupe_full(payload)
         return compact_results.live_groups(payload)
-    if name == "get_context" and "work" in payload and "comments" in payload:
-        return (
-            compact_results.dedupe_full(payload) if full else compact_results.work_context(payload)
-        )
+    if name == "get_context":
+        if "work" in payload and "comments" in payload:
+            return (
+                compact_results.dedupe_full(payload)
+                if full
+                else compact_results.work_context(payload)
+            )
+        if "items" in payload and not full:
+            return compact_results.repository_context(payload)
     if name == "ask_source_question":
         return payload if full else compact_results.answer(payload)
     return payload

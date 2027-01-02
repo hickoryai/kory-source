@@ -1432,8 +1432,8 @@ def text_stamps(db: Any, ids: list[str]) -> dict[str, tuple]:
     for chunk in _chunks(ids, _STAMP_BATCH):
         m, bound = _id_list(chunk)
         rows = db.execute(
-            # The approving messages of relationships, which are few. No index names
-            # them by record, so they are read once and not for each record.
+            # Read approving messages once per batch, using the partial indexes
+            # on the two endpoints when the background build has finished.
             "WITH links AS MATERIALIZED ("
             "SELECT source_object_id AS a, target_object_id AS b, approving_evidence_id AS eid, "
             f"{_version('l')} AS version FROM registry_relationship_evidence l "

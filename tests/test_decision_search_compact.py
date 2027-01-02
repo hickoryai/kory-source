@@ -528,6 +528,93 @@ def test_get_context_full_detail_returns_every_comment(reg, client):
     assert len(full["comments"]) == 30 and "body" in full["children"][0]
 
 
+@pytest.mark.parametrize("detail", ["short", "full"])
+def test_repository_context_walks_every_visible_match_within_the_wire_budget(
+    reg, client, monkeypatch, detail
+):
+    from mira.registry import mcp_limits
+
+    repo = "example/widgets"
+    path = "src/widgets.py"
+    body = "Detailed widget policy with accented text é. " * 160
+    ids = []
+    for number in range(103):
+        row = reg._blank("decision", HUMAN)
+        row.update(
+            title=f"Widget policy {number}", body=body, repo=repo, wording_source="bot_steering"
+        )
+        reg._write(row, insert=True)
+        reg.link_anchor(row["id"], {"path": path}, HUMAN)
+        ids.append(row["id"])
+    reg.db.execute("UPDATE registry_decisions SET confidence = 0.9, created_at = 1000")
+    ids.sort()
+    # Tied records arrive from different context groups and must interleave by ID.
+    reg.db.execute("DELETE FROM registry_anchors WHERE object_id = ?", (ids[1],))
+    reg.db.execute("UPDATE registry_decisions SET scope = 'org' WHERE id = ?", (ids[1],))
+    oversized = ids[57]
+    reg.db.execute("UPDATE registry_decisions SET body = ? WHERE id = ?", (body * 15, oversized))
+    reg._add_rel(ids[0], ids[1], "conflicts_with", HUMAN)
+    expected = reg.context_for_paths(repo, [path])
+    assert len(expected) == len(ids)
+    first = next(row for row in expected if row["id"] == ids[0])
+    assert first["unresolved"] == [f"conflicts_with {ids[1]}"]
+
+    # A full page is too large at this budget, so its continuation must use
+    # the number of rows actually sent, including after the first page.
+    budget = 100_000
+    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, str(budget))
+    args = {"repo": repo, "paths": [path], "detail": detail}
+    seen = []
+    for _ in range(len(expected)):
+        result = tool(client, "get_context", args)
+        assert result["isError"] is False, result
+        assert mcp._reply_size(1, result["structuredContent"]) <= budget
+        page = result["structuredContent"]
+        assert page["items"]
+        seen.extend(page["items"])
+        if "next_offset" not in page:
+            break
+        assert page["next_offset"] == len(seen)
+        args["offset"] = page["next_offset"]
+    assert [row["id"] for row in seen] == ids
+    for row, original in zip(seen, expected, strict=True):
+        assert row["anchors"] == original["anchors"]
+        assert row["unresolved"] == original["unresolved"]
+        if detail == "full" and row["id"] != oversized:
+            assert row["body"] == body
+            assert "shortened" not in row
+        else:
+            assert "body" not in row
+            assert row.get("shortened", False) is (detail == "full")
+
+
+@pytest.mark.parametrize("detail", ["short", "full"])
+def test_repository_context_continues_past_oversized_metadata(reg, client, monkeypatch, detail):
+    from mira.registry import mcp_limits
+
+    repo = "example/widgets"
+    path = "src/widgets.py"
+    ids = []
+    for number in range(2):
+        row = reg._blank("decision", HUMAN)
+        row.update(title=f"Widget policy {number}", repo=repo, wording_source="bot_steering")
+        reg._write(row, insert=True)
+        reg.link_anchor(row["id"], {"path": path}, HUMAN)
+        ids.append(row["id"])
+    reg.db.execute("UPDATE registry_decisions SET confidence = 0.9 WHERE id = ?", (ids[0],))
+    for number in range(40):
+        reg.link_anchor(ids[0], {"path": f"src/{number}/" + "widget/" * 35 + "part.py"}, HUMAN)
+
+    monkeypatch.setenv(mcp_limits.MAX_RESPONSE_BYTES_ENV, "10000")
+    args = {"repo": repo, "paths": [path], "detail": detail}
+    first = ok(client, "get_context", args)
+    assert first["items"] == [{"id": ids[0], "shortened": True}]
+    assert first["next_offset"] == 1
+    second = ok(client, "get_context", {**args, "offset": first["next_offset"]})
+    assert [row["id"] for row in second["items"]] == ids[1:]
+    assert "next_offset" not in second
+
+
 def test_a_free_text_question_gets_short_matches(reg, client):
     ids = corpus.seed(reg, fillers=20)
     answer = ok(client, "ask_source_question", {"question": "history imports never expire"})

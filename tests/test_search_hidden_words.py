@@ -1676,6 +1676,58 @@ def test_a_stamp_skips_the_import_rows_of_a_source(make):
     assert wording.text_stamps(reg.db, [object_id]) not in (before, changed)
 
 
+def test_stamp_indexes_find_approvals_from_either_endpoint(make, monkeypatch):
+    reg = make([("Gauge A", "Plain."), ("Gauge B", "Plain.")])
+    if not reg.db.postgres:
+        pytest.skip("only PostgreSQL has row versions")
+    ids = [
+        oid
+        for (oid,) in reg.db.execute(
+            "SELECT id FROM registry_decisions WHERE title IN ('Gauge A', 'Gauge B') ORDER BY id"
+        )
+    ]
+    source(reg, "ev_1", human=True)
+    approve_link(reg, *ids)
+    reg.db.execute(
+        "INSERT INTO registry_relationship_evidence "
+        "(id, relationship_id, relation_type, status, source_object_id, target_object_id, "
+        "approving_evidence_id, corpus_id) "
+        "SELECT 'history' || n, 'rel' || n, 'relates', 'active', 'dec_left' || n, "
+        "'dec_right' || n, CASE WHEN n <= 1000 THEN 'ev_1' ELSE '' END, 'c' "
+        "FROM generate_series(1, 20000) n"
+    )
+    reg.db.execute("ANALYZE registry_relationship_evidence")
+    before = wording.text_stamps(reg.db, ids)
+    live_indexes.build(reg.db)
+
+    execute = RegistryDB.execute
+    queries = []
+
+    def capture(db, sql, params=()):
+        queries.append((sql, params))
+        return execute(db, sql, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RegistryDB, "execute", capture)
+        assert wording.text_stamps(reg.db, ids) == before
+    [(sql, params)] = queries
+    [(plan,)] = reg.db.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, params)
+
+    def evidence_rows(node: dict) -> int:
+        here = 0
+        if node.get("Relation Name") == "registry_relationship_evidence":
+            here = node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
+        return here + sum(evidence_rows(child) for child in node.get("Plans", ()))
+
+    assert evidence_rows(plan[0]["Plan"]) == 1
+
+    reg.db.execute(
+        "UPDATE registry_relationship_evidence SET approving_evidence_id = '' WHERE id = 'rev_1'"
+    )
+    after = wording.text_stamps(reg.db, ids)
+    assert all(after[oid] != before[oid] for oid in ids)
+
+
 def test_a_search_logs_where_its_time_went(make, caplog):
     reg = make([("Gauge B", "So {said}."), *FILLER])
     with caplog.at_level("INFO", logger=search_words.logger.name):
